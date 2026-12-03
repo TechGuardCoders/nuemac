@@ -2,6 +2,20 @@
 
 Speeds are from `nuemac bench`: a base Mac mini M4 (10-core GPU, 16 GB) at 96K context unless a line says otherwise.
 
+## 0.7.4 - 2026-12-02: errors are errors
+
+- A request that fails is answered as a failure, never as the model's reply. Before, a streaming request that failed
+  (Metal "Insufficient Memory" when two engines shared a Mac) got a 200 and `[error: ...]` as assistant content with
+  finish reason `length`: proxies such as LiteLLM didn't retry or fail over, and agents saved the error as output.
+  - Before any output: an HTTP error with an OpenAI-style body. Out of GPU memory is a 503 (`"code":
+    "out_of_memory"`), a full context a 400, anything else a 500. The stream's 200 and role chunk now go out with
+    the first output instead of before the prompt is read; the bytes sent on success are unchanged.
+  - After output has started: the stream ends with an error event, `data: {"error": {...}}`, and no `[DONE]`.
+  - Non-streaming and `/completion` requests out of memory: 503 (was 500).
+- A failed request on a kept-alive connection that had already answered one got no reply; it now gets its error.
+- `tests/`: the server's HTTP behaviour with a scripted engine, no GPU or model needed
+  (`python3 -m unittest discover tests`).
+
 ## 0.7.3 - 2026-11-23: room for macOS on 16 GB Macs
 
 - The engine plans its memory within RAM minus 3 GiB (`--mem-headroom-gb`), not just the GPU limit. GPU memory is
