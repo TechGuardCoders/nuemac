@@ -38,7 +38,7 @@ from mlx_lm.sample_utils import make_sampler  # noqa: E402
 
 from families import ContextFull, for_model  # noqa: E402
 
-__version__ = "0.7.3"
+__version__ = "0.7.4"
 log = logging.getLogger("nuemac")
 
 BANDS = (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288)
@@ -688,6 +688,23 @@ class BadRequest(Exception):
     pass
 
 
+OUT_OF_MEMORY = ("insufficient memory", "outofmemory", "out of memory", "unable to allocate", "metal::malloc")
+
+
+def api_error(e):
+    """(HTTP status, OpenAI-style error body) for a failed request. Running out of GPU memory (Metal's "Insufficient
+    Memory", an MLX allocation that failed) is a 503: the same request can work later or on another server, so
+    clients and proxies retry or fail over instead of taking the error as the model's answer."""
+    if isinstance(e, ContextFull):
+        return 400, {"error": {"message": str(e), "type": "exceed_context_size_error"}}
+    if isinstance(e, BadRequest):
+        return 400, {"error": {"message": str(e), "type": "invalid_request_error"}}
+    msg = f"{type(e).__name__}: {e}"
+    if isinstance(e, MemoryError) or any(k in str(e).lower() for k in OUT_OF_MEMORY):
+        return 503, {"error": {"message": msg, "type": "server_error", "code": "out_of_memory"}}
+    return 500, {"error": {"message": msg, "type": "server_error"}}
+
+
 MAX_IMAGE_BYTES = 20 * 2**20
 MAX_IMAGE_TOKENS = 2304          # 40 px blocks per image; larger images are scaled down (2304 = 1920x1920 px area)
 
@@ -810,6 +827,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(404, {"error": {"message": "not found"}})
 
     def do_POST(self):
+        self._started = self._streaming = False     # per request: a keep-alive connection reuses the handler
         try:
             body = self._body()
         except Exception as e:  # noqa: BLE001
@@ -820,16 +838,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self.completion(body)
             if path in ("/v1/chat/completions", "/chat/completions"):
                 return self.chat(body)
-        except ContextFull as e:
-            return self._json(400, {"error": {"message": str(e), "type": "exceed_context_size_error"}})
-        except BadRequest as e:
-            return self._json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
         except Exception as e:  # noqa: BLE001  answer with an error instead of dropping the connection
-            log.exception("request failed")
-            if not getattr(self, "_started", False):
-                return self._json(500, {"error": {"message": f"{type(e).__name__}: {e}", "type": "server_error"}})
+            code, err = api_error(e)
+            if code >= 500:
+                log.exception("request failed")
+            if not self._started:
+                return self._json(code, err)
+            if self._streaming:                     # a stream already under way ends with an error event
+                self._sse_error(err)
             return None
         return self._json(404, {"error": {"message": "not found"}})
+
+    def _sse_error(self, err):
+        """End a started stream with an OpenAI-style error event (no [DONE]): clients raise it as an error rather
+        than keep the partial reply as a finished answer."""
+        try:
+            self.wfile.write(f"data: {json.dumps(err)}\n\n".encode())
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     # llama-server style raw completion (used by the bench)
     def completion(self, body):
@@ -864,17 +891,44 @@ class Handler(BaseHTTPRequestHandler):
         cid = "chatcmpl-" + uuid.uuid4().hex[:24]
         created = int(time.time())
         parts = {"reasoning": [], "content": []}
-        state = {"broken": False}
+        state = {"broken": False, "open": False}
 
-        def send_chunk(delta, finish=None):
-            obj = {"id": cid, "object": "chat.completion.chunk", "created": created,
-                   "model": MODEL_ID,
-                   "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        def write(data):
             try:
-                self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode())
+                self.wfile.write(data)
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 state["broken"] = True
+
+        def chunk(delta, finish=None):
+            obj = {"id": cid, "object": "chat.completion.chunk", "created": created,
+                   "model": MODEL_ID,
+                   "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+            return f"data: {json.dumps(obj)}\n\n".encode()
+
+        def open_stream():
+            """The 200 and the role chunk go out with the first output, not before the prompt is read: a request
+            that fails before then (out of memory reading the prompt, context full) gets a real error status."""
+            if state["open"]:
+                return
+            state["open"] = True
+            self._started = self._streaming = True
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError):
+                state["broken"] = True
+            self.close_connection = True
+            if not state["broken"]:
+                write(chunk({"role": "assistant", "content": ""}))
+
+        def send_chunk(delta, finish=None):
+            open_stream()
+            if not state["broken"]:
+                write(chunk(delta, finish))
 
         req = None
 
@@ -902,15 +956,6 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             return True
 
-        if stream:
-            self._started = True
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.close_connection = True
-            send_chunk({"role": "assistant", "content": ""})
         req = Request(ids, max(1, max_tokens), sampler_from(body),
                       cache_prompt=bool(body.get("cache_prompt", True)), on_token=on_token, images=images)
         ENGINE.submit(req)
@@ -926,9 +971,10 @@ class Handler(BaseHTTPRequestHandler):
                 st = rest[1]
             else:
                 e = rest[0]
-                if not stream:
-                    raise e
-                send_chunk({"content": f"[error: {e}]"}, "length")
+                if not state["open"]:
+                    raise e                         # nothing sent yet: do_POST answers with an error status
+                log.warning("stream ended by an error after it started: %s", e)
+                self._sse_error(api_error(e)[1])
                 return
         fin = parser.finalize()
         if fin.visible_text:
@@ -947,11 +993,9 @@ class Handler(BaseHTTPRequestHandler):
             obj = {"id": cid, "object": "chat.completion.chunk", "created": created,
                    "model": MODEL_ID, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
                    "usage": usage, "timings": timings(st)}
-            try:
-                self.wfile.write(f"data: {json.dumps(obj)}\n\ndata: [DONE]\n\n".encode())
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            open_stream()                           # a reply with no visible text still gets its 200 and role chunk
+            if not state["broken"]:
+                write(f"data: {json.dumps(obj)}\n\ndata: [DONE]\n\n".encode())
             return
         msg = {"role": "assistant", "content": "".join(parts["content"]).strip()}
         reasoning = "".join(parts["reasoning"]).strip()
