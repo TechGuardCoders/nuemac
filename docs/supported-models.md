@@ -29,3 +29,7 @@ Families with sliding-window or hybrid attention benefit most from Nuemac's cach
 model gets a row here only after its recipe passes the quality gate (token match, known-answer questions,
 needle at depth) and an end-to-end A/B against the best existing engine. See
 [adding a family](recipes/adding-a-family.md).
+
+In progress: **Qwen4-35B-A3B** (`qwen4_moe`, oQ6e MLX) on a 64 GB Mac Studio. It loads and runs, with 78 tok/s decode, 12/12
+known-answer questions and the needle found at 32K. The token match, concurrent requests and installer support are
+still to do; see [its recipe](recipes/qwen4-35b-a3b.md).

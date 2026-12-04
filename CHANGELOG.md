@@ -2,6 +2,20 @@
 
 Speeds are from `nuemac bench`: a base Mac mini M4 (10-core GPU, 16 GB) at 96K context unless a line says otherwise.
 
+## Unreleased: Qwen4-35B-A3B family (experimental)
+
+- New family `qwen4` for `qwen4_moe` (Qwen4-35B-A3B): oMLX's vendored model code (its Qwen3.8 Flash-Next path)
+  adapted to the engine. Text only, one request at a time. The model's own caches; snapshots trim the QSA K/V caches
+  and keep references to the linear-attention state. Prefill projects only the last position (248K-entry
+  vocabulary). Qwen tool calls are parsed with mlx-vlm's qwen3_coder parser, and the open `<think>` the prompt ends
+  with is passed on.
+- `models/qwen4-35b-a3b-oq6e.conf`: mlx-community's oQ6e build, pinned. Needs a 64 GB Mac and oMLX 0.8.5 + xgrammar
+  (manual setup; the installer doesn't do it yet).
+- Mac Studio M4 Max 64 GB: 78.4 tok/s decode, prefill 641/613 tok/s at 4K/16K, needle found at 32K, quality check
+  12/12. Against Sushi's Qwen3.8-Flash-Next 3bpw with MTP on the same Mac: prose 81.4 vs 63.2, code 81.1 vs 95.3, JSON
+  79.4 vs 105.9, and 68.1 vs 56.4 tok/s after a 24K-token prompt.
+  [Recipe](docs/recipes/qwen4-35b-a3b.md).
+
 ## 0.7.3 - 2026-11-23: room for macOS on 16 GB Macs
 
 - The engine plans its memory within RAM minus 3 GiB (`--mem-headroom-gb`), not just the GPU limit. GPU memory is

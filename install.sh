@@ -81,6 +81,7 @@ CONF="$SRC_IN/models/$MODEL.conf"
 [ -f "$CONF" ] || die "unknown model '$MODEL' (supported: $(ls "$SRC_IN/models" | sed 's/\.conf$//' | tr '\n' ' '))"
 # shellcheck disable=SC1090
 . "$CONF"
+[ -z "${EXPERIMENTAL:-}" ] || die "$MODEL is experimental and needs a manual setup: $EXPERIMENTAL"
 DEST="$PREFIX/models/$MODEL_DIR"
 [ "$MEM_MB" -ge "${MIN_MEM_MB:-15000}" ] || die "$MODEL needs a Mac with $(( ${MIN_MEM_MB:-15000} / 1000 + 1 )) GB of memory or more"
 

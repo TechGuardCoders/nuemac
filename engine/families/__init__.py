@@ -10,9 +10,9 @@ class ContextFull(Exception):
 
 
 def _families():
-    from . import inkling2
+    from . import inkling2, qwen4
 
-    return [inkling2]
+    return [inkling2, qwen4]
 
 
 def for_model(model_path):

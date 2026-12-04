@@ -1,0 +1,263 @@
+"""Qwen4 MoE (model type ``qwen4_moe``): Qwen4-35B-A3B, hybrid Gated DeltaNet + QSA sparse attention.
+
+Runs on oMLX's vendored mlx-vlm ``qwen4_exp`` model code (oMLX serves it as its Qwen3.8 Flash-Next family):
+- 40 layers: 30 Gated DeltaNet (linear attention, a fixed-size recurrent state per sequence) and 10 full-attention
+  layers with a sparse-attention indexer (QSA), whose KV cache grows with the context;
+- 256-expert MoE, 3B parameters active a token, plus a per-layer n-gram embedding table (PLE) that oMLX keeps
+  memory-mapped.
+
+This family adapts that model to the Nuemac engine. Text only for now (no vision tower, no MTP drafts), one
+sequence at a time (no batch_cache yet).
+"""
+import json
+import logging
+import threading
+from pathlib import Path
+
+import mlx.core as mx
+
+log = logging.getLogger("nuemac.qwen4")
+
+NAME = "qwen4"
+MODEL_TYPES = frozenset({"qwen4_moe"})
+TESTED_OMLX = ("0.8.5",)
+
+
+def check_omlx(expect):
+    import importlib.metadata as md
+
+    have = md.version("omlx")
+    tested = tuple(expect.replace(",", " ").split()) if isinstance(expect, str) else tuple(expect or ())
+    if tested and have not in tested:
+        log.warning("oMLX %s installed; Nuemac was tested with %s", have, " / ".join(tested))
+    return have
+
+
+class TextModel:
+    """The engine's view of the language model.
+
+    model.model(ids, cache) runs the layers and returns the last position's logits (the engine only ever reads the
+    last row of a prefill chunk, so the vocabulary projection is skipped for the rest); logits_from_hidden passes
+    them through. model(x, cache=cache) returns logits for every row (draft verification).
+    """
+
+    def __init__(self, lm, config):
+        self.lm = lm
+        self.config = config
+
+    def model(self, ids, cache, input_embeddings=None):
+        if ids is None:
+            raise ValueError("qwen4: image input is not supported yet")
+        return self.lm(ids, cache=cache, logits_to_keep=1).logits
+
+    @staticmethod
+    def logits_from_hidden(h):
+        return h
+
+    def __call__(self, x, cache=None):
+        return self.lm(x, cache=cache).logits
+
+    def parameters(self):
+        return self.lm.parameters()
+
+
+class Tokenizer:
+    """encode/decode/apply_chat_template over the checkpoint's own Qwen4 tokenizer and chat renderer.
+
+    The renderer (oMLX's segment chat) returns the prompt text together with the token ids it encoded; encode()
+    hands those ids back instead of re-tokenizing the text, so special tokens stay exactly as rendered.
+    The generation prompt ends with an open <think>; `opens_think` records that for the request's output parser
+    (per thread: the server renders the prompt and builds the parser on the same request thread).
+    """
+
+    def __init__(self, processor, model_path):
+        self.local = threading.local()
+        self.processor = processor
+        self.tokenizer = processor.tokenizer
+        self.eos_token_id = getattr(self.tokenizer, "eos_token_id", None)
+        try:
+            gen = json.load(open(Path(model_path) / "generation_config.json"))
+            eos = gen.get("eos_token_id")
+            self.eos_token_ids = [eos] if isinstance(eos, int) else list(eos or [])
+        except (OSError, ValueError):
+            self.eos_token_ids = []
+
+    def encode(self, text, add_special_tokens=True):
+        ids = getattr(text, "token_ids", None)
+        if ids is not None:
+            return list(ids)
+        return list(self.tokenizer.encode(str(text), add_special_tokens=add_special_tokens))
+
+    def decode(self, ids, **kwargs):
+        return self.tokenizer.decode(list(ids), **kwargs)
+
+    def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=False, **kwargs):
+        out = self.processor.apply_chat_template(messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                                 tokenize=tokenize, **kwargs)
+        if not tokenize:
+            self.local.opens_think = str(out).rstrip().endswith("<think>")
+        return out
+
+
+def load(model_path, options):
+    """Load with oMLX's own sequence for qwen4_moe: its mlx-vlm compatibility patch, the sanitize-on-load
+    context and a lazy mlx-vlm load (the checkpoint ships its tokenizer and chat renderer as code)."""
+    check_omlx(options.get("expect_omlx") or TESTED_OMLX)
+    from mlx_vlm.utils import load as vlm_load
+    from omlx.engine.vlm import _force_qwen4_exp_sanitize_on_load, install_segment_chat
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+        configure_qwen4_exp_runtime,
+    )
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    configure_qwen4_exp_runtime(model_path, mtp_enabled=bool(options.get("mtp", False)))
+    with _force_qwen4_exp_sanitize_on_load(Path(model_path)):
+        model, processor = vlm_load(model_path, lazy=True, trust_remote_code=True)
+    install_segment_chat(processor)
+    lm = model.language_model
+    vision = getattr(model, "vision_tower", None)
+    if vision is not None:                    # text only: don't read the vision tower's weights
+        model.vision_tower = None
+    mx.eval(lm.parameters())
+    log.info("qwen4: %d layers (%d linear-attention), %.2f GiB resident", len(lm.model.layers),
+             sum(1 for l in lm.model.layers if getattr(l, "is_linear", False)), mx.get_active_memory() / 2**30)
+    return TextModel(lm, model.config), Tokenizer(processor, model_path)
+
+
+def make_cache(model, ctx):
+    """One cache per layer from the model itself: ArraysCache (conv + recurrent state, plus the n-gram window on
+    PLE layers) for linear layers, QSAKVCache (K/V + indexer keys) for full-attention layers. `ctx` is advisory:
+    the QSA caches grow as keys arrive."""
+    return model.lm.make_cache()
+
+
+def _is_kv(c):
+    return hasattr(c, "offset") and hasattr(c, "trim")
+
+
+def snapshot(cache):
+    """KV caches: the offset (keys below it are never rewritten). Linear-attention caches: references to their
+    state arrays (each step replaces them with new arrays, so the old ones stay valid)."""
+    return [c.offset if _is_kv(c) else list(c.cache) for c in cache]
+
+
+def restore(cache, state):
+    for c, s in zip(cache, state):
+        if _is_kv(c):
+            if c.offset > s:
+                c.trim(c.offset - s)
+        else:
+            c.cache = list(s)
+
+
+def fit_cache(cache, max_len):
+    """QSA caches grow on append; linear-attention state is fixed-size. Nothing to do."""
+    return
+
+
+def cache_bytes(model, max_len):
+    """Estimated bytes for one sequence's caches at `max_len` keys: bf16 K/V and indexer keys on the
+    full-attention layers, plus the fixed linear-attention state."""
+    text = getattr(model.config, "text_config", model.config)
+    n_layers = text.num_hidden_layers
+    interval = text.full_attention_interval
+    n_full = sum(1 for i in range(n_layers) if i % interval == interval - 1)
+    per_token = n_full * (2 * text.num_key_value_heads * text.head_dim + text.indexer_n_heads * text.indexer_head_dim) * 2
+    try:
+        state = (n_layers - n_full) * text.linear_num_value_heads * text.linear_key_head_dim * text.linear_value_head_dim * 4
+    except AttributeError:
+        state = 64 * 2**20
+    return per_token * max_len + state
+
+
+def stop_ids(tok):
+    ids = set()
+    for v in (getattr(tok, "eos_token_id", None), getattr(tok, "eos_token_ids", None)):
+        if isinstance(v, int):
+            ids.add(v)
+        elif v:
+            ids.update(int(x) for x in v)
+    return {i for i in ids if i >= 0}
+
+
+class OutputParser:
+    """Per-request parser: streams text, holds back Qwen's <tool_call>...</tool_call> blocks and parses them at
+    the end with mlx-vlm's qwen3_coder parser (the one oMLX uses for this model)."""
+
+    START, END = "<tool_call>", "</tool_call>"
+
+    def __init__(self, tok, opens_think=False):
+        from mlx_lm.tokenizer_utils import NaiveStreamingDetokenizer
+        from omlx.adapter.output_parser import OutputParserFinalizeResult, OutputParserTokenResult
+
+        self._Token, self._Final = OutputParserTokenResult, OutputParserFinalizeResult
+        self.detok = NaiveStreamingDetokenizer(tok.tokenizer)
+        self.buf = ""            # text not yet routed (may hold the start of a marker)
+        self.call = None         # text inside an open tool call
+        self.calls = []
+        self.lead = "<think>" if opens_think else ""   # the prompt opened it: the server's think router needs it
+
+    def _route(self, text, final=False):
+        self.buf += text
+        out = ""
+        while self.buf:
+            marker = self.END if self.call is not None else self.START
+            i = self.buf.find(marker)
+            if i >= 0:
+                piece, self.buf = self.buf[:i], self.buf[i + len(marker):]
+                if self.call is not None:
+                    self.calls.append(self.call + piece)
+                    self.call = None
+                else:
+                    out += piece
+                    self.call = ""
+                continue
+            keep = 0
+            if not final:
+                for k in range(min(len(marker) - 1, len(self.buf)), 0, -1):
+                    if marker.startswith(self.buf[-k:]):
+                        keep = k
+                        break
+            piece, self.buf = self.buf[: len(self.buf) - keep], self.buf[len(self.buf) - keep:]
+            if self.call is not None:
+                self.call += piece
+            else:
+                out += piece
+            break
+        return out
+
+    def process_token(self, token_id):
+        self.detok.add_token(token_id)
+        seg = self.detok.last_segment
+        vis = self._route(seg)
+        if self.lead and vis:
+            vis, self.lead = self.lead + vis, ""
+        return self._Token(stream_text=seg, visible_text=vis)
+
+    def finalize(self):
+        from mlx_vlm.tools.parsers import qwen3_coder
+
+        self.detok.finalize()
+        visible = self._route(self.detok.last_segment, final=True)
+        if self.lead and visible:
+            visible, self.lead = self.lead + visible, ""
+        if self.call is not None:            # unterminated: parse what arrived
+            self.calls.append(self.call)
+            self.call = None
+        tool_calls, failed = [], False
+        for raw in self.calls:
+            try:
+                c = qwen3_coder.parse_tool_call(raw.strip())
+                args = c.get("arguments", {})
+                tool_calls.append({"name": c["name"],
+                                   "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)})
+            except (ValueError, KeyError) as e:
+                log.warning("qwen4: unparsed tool call (%s): %.200s", e, raw)
+                visible += self.START + raw + self.END
+                failed = True
+        return self._Final(visible_text=visible, tool_calls=tool_calls, tool_call_failed=failed)
+
+
+def output_parser(tok, model_path):
+    return OutputParser(tok, opens_think=getattr(tok.local, "opens_think", False))
