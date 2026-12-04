@@ -21,6 +21,10 @@ log = logging.getLogger("nuemac.qwen4")
 NAME = "qwen4"
 MODEL_TYPES = frozenset({"qwen4_moe"})
 TESTED_OMLX = ("0.8.5",)
+# Prompt reading (engine): keep 4 GiB of freed buffers between 2048-token chunks instead of clearing them each chunk.
+# 24K-token prompt on a 64 GB M4 Max: 36.4 s -> 29.0 s, +1.5 GiB peak (8 GiB with 8192 chunks: 26.3 s, +3.7 GiB).
+PREFILL_POOL_GB = 4.0
+PREFILL_CHUNK_ALONE = 2048
 
 
 def check_omlx(expect):
@@ -155,13 +159,19 @@ def load(model_path, options):
     with _force_qwen4_exp_sanitize_on_load(Path(model_path)):
         model, processor = vlm_load(model_path, lazy=True, trust_remote_code=True)
     install_segment_chat(processor)
-    if options.get("kernel_patches", True):
-        apply_kernel_patches(model)
+    fast = options.get("kernel_patches", True)
     lm = model.language_model
     vision = getattr(model, "vision_tower", None)
     if vision is not None:                    # text only: don't read the vision tower's weights
         model.vision_tower = None
     mx.eval(lm.parameters())
+    if fast:
+        # as oMLX after materializing: each MoE layer's routed gate and up experts regrouped into one gate_up_proj
+        # (bit-exact; 2 expert launches a layer instead of 3, and the layout its fused routed-expert decode needs)
+        from omlx.patches.moe_gate_up_fusion import apply_moe_gate_up_fusion
+
+        log.info("qwen4: MoE gate/up fused in %d layers", apply_moe_gate_up_fusion(model))
+        apply_kernel_patches(model)
     log.info("qwen4: %d layers (%d linear-attention), %.2f GiB resident", len(lm.model.layers),
              sum(1 for l in lm.model.layers if getattr(l, "is_linear", False)), mx.get_active_memory() / 2**30)
     return TextModel(lm, model.config), Tokenizer(processor, model_path)

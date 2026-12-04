@@ -21,6 +21,14 @@ Speeds are from `nuemac bench`: a base Mac mini M4 (10-core GPU, 16 GB) at 96K c
   JSON 89.4, 83.0 after a 24K prompt. Quality check 12/12, needle found at 32K.
 - `--ple mmap|resident`: where the n-gram embedding table lives. `resident` decodes ~6% faster for ~17 GB more
   memory; the default keeps it memory-mapped, leaving that memory for conversations.
+- The family fuses the MoE gate and up projections at load (oMLX's `moe_gate_up_fusion`), which the fused routed-expert
+  decode kernel needs to engage. Decode 88.1 -> 101.8 tok/s; same client: prose 104.1, code 104.0, JSON 101.6, 92.5
+  after a 24K prompt.
+- Faster prompt reading on big Macs: a family can keep a pool of freed buffers between prompt chunks instead of
+  clearing it after each one (`PREFILL_POOL_GB`, `--prefill-pool-gb`), and choose its chunk size when nothing else
+  is decoding (`PREFILL_CHUNK_ALONE`). Only with a GPU limit of 20 GiB or more; the pool is taken out of the cache
+  budget. qwen4 uses 4 GiB and 2048-token chunks: prefill 641/613 -> 804/752 tok/s at 4K/16K, first token after a
+  24K prompt 41 -> 28.4 s (Sushi: 36 s), after a 32K prompt 57 -> 42 s. Other families and 16 GB Macs are unchanged.
 
 ## 0.7.3 - 2026-11-23: room for macOS on 16 GB Macs
 

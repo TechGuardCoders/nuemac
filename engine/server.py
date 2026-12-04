@@ -197,6 +197,13 @@ class Engine:
         # 512 MB of them squeezed macOS into swap; 128 MB keeps the reuse that matters.
         mx.set_cache_limit((128 if small else 512) * 2**20)
         self.family = for_model(model_path)
+        # While a prompt is read, a family may keep a bigger pool of freed buffers between chunks instead of clearing
+        # it after each one: on Qwen4-35B-A3B (64 GB Studio) re-allocating each chunk's workspaces cost ~40% of the
+        # prompt time. Only with a GPU limit of 20 GiB or more; the pool is counted in the memory plan below.
+        pool = float(options.get("prefill_pool_gb", -1))
+        if pool < 0:
+            pool = 0.0 if small else float(getattr(self.family, "PREFILL_POOL_GB", 0.0))
+        self.prefill_pool = int(pool * 2**30)
         log.info("nuemac %s, family %s", __version__, self.family.NAME)
         self.model_path = model_path
         self.model, self.tok = self.family.load(model_path, options)
@@ -212,7 +219,8 @@ class Engine:
         # prompt ran out of GPU memory, so "auto" (<= 0) keeps 256 below a 20 GiB GPU limit.
         alone = int(options.get("prefill_chunk_alone", 0))
         if alone <= 0:
-            alone = 1024 if self.limit >= 20 * 2**30 else prefill_chunk
+            alone = (getattr(self.family, "PREFILL_CHUNK_ALONE", 1024) if self.limit >= 20 * 2**30
+                     else prefill_chunk)
         self.chunk_alone = max(prefill_chunk, alone)
         self.family_hint("prefill_chunk", self.chunk_alone)
         self.slots = max(1, int(options.get("slots", 4)))
@@ -235,7 +243,7 @@ class Engine:
         reserve = float(options.get("reserve_gb", -1))
         if reserve < 0:
             reserve = 0.8 if small else 1.5
-        self.budget = plan - weights - int(reserve * 2**30)
+        self.budget = plan - weights - int(reserve * 2**30) - self.prefill_pool
         full = self._bytes(band_for(ctx, ctx)) if hasattr(self, "family") else 0
         if self.budget < full:                  # one full-context conversation must always fit
             log.warning("memory plan leaves %.2f GiB for caches, a full %d-token context needs %.2f GiB: using that "
@@ -247,9 +255,9 @@ class Engine:
         self.idle = []                   # finished sequences kept for prompt reuse, oldest first
         self.decode_credit = 0.0         # decode time owed before the next prefill chunk
         log.info("loaded %s: %.2f GiB weights, ctx %d, %d slots, memory plan %.1f of %.1f GiB (GPU limit %.1f), "
-                 "cache budget %.2f GiB, prefill chunk %d (%d alone), stop ids %s", model_path, weights / 2**30, ctx,
-                 self.slots, plan / 2**30, mem / 2**30, self.limit / 2**30, self.budget / 2**30, self.chunk,
-                 self.chunk_alone, sorted(self.stop_ids))
+                 "cache budget %.2f GiB, prefill chunk %d (%d alone, pool %.1f GiB), stop ids %s", model_path,
+                 weights / 2**30, ctx, self.slots, plan / 2**30, mem / 2**30, self.limit / 2**30, self.budget / 2**30,
+                 self.chunk, self.chunk_alone, self.prefill_pool / 2**30, sorted(self.stop_ids))
 
     def family_hint(self, name, value):
         """Tell the family an engine setting its cache sizing depends on (if it cares)."""
@@ -336,6 +344,8 @@ class Engine:
     # -- prefill --------------------------------------------------------------------------------------------------
     def _prefill_chunk(self, req):
         t = time.time()
+        if self.prefill_pool:
+            mx.set_cache_limit(self.prefill_pool)
         part = req.todo[: self.chunk if self.decoding else self.chunk_alone]
         if req.images and any(t < 0 for t in part):
             h = self.model.model(None, req.cache, input_embeddings=self._image_embeds(req, part))
@@ -344,7 +354,8 @@ class Engine:
         logits = self.model.logits_from_hidden(h[:, -1:, :])[:, -1, :]
         mx.eval(logits)
         del h
-        mx.clear_cache()                      # prefill workspaces are large; don't let the pool keep them
+        if not self.prefill_pool:
+            mx.clear_cache()                  # prefill workspaces are large; don't let the pool keep them
         req.tokens.extend(part)
         req.todo = req.todo[len(part):]
         dt = time.time() - t
@@ -352,6 +363,7 @@ class Engine:
         self.decode_credit = dt               # decoding sequences get as much time before the next chunk
         if req.cancelled:
             self.prefilling.remove(req)
+            self._pool_off()
             self._finish(req, "stop")
             return
         if not req.todo:
@@ -367,7 +379,13 @@ class Engine:
             req.t1 = time.time()
             self.prefilling.remove(req)
             self.decoding.append(req)
+            self._pool_off()
             mx.clear_cache()
+
+    def _pool_off(self):
+        """No prompt left to read: back to the small buffer pool (freed buffers are released at the next clear)."""
+        if self.prefill_pool and not self.prefilling:
+            mx.set_cache_limit((128 if self.limit < 20 * 2**30 else 512) * 2**20)
 
     def _image_embeds(self, req, part):
         """Prompt embeddings for a chunk holding image stand-ins: token embeddings, with each image's features (run
@@ -976,8 +994,11 @@ def main():
     ap.add_argument("--prefill-chunk", type=int, default=256,
                     help="prompt tokens per step while other requests are generating (they wait about one step)")
     ap.add_argument("--prefill-chunk-alone", type=int, default=0,
-                    help="prompt tokens per step when no request is generating; 0 = auto (1024 with a GPU limit of "
-                         "20 GiB or more, else --prefill-chunk)")
+                    help="prompt tokens per step when no request is generating; 0 = auto (1024, or the family's "
+                         "choice, with a GPU limit of 20 GiB or more, else --prefill-chunk)")
+    ap.add_argument("--prefill-pool-gb", type=float, default=-1,
+                    help="freed buffers kept between prompt chunks instead of clearing them each chunk; -1 = auto "
+                         "(the family's choice with a GPU limit of 20 GiB or more, else 0)")
     ap.add_argument("--expect-omlx", default="", help="oMLX version the model's recipe was tested with")
     ap.add_argument("--slots", type=int, default=4,
                     help="most sequences decoding at once (continuous batching); 1 = one request at a time")
@@ -1017,7 +1038,7 @@ def main():
                            "compiled_decode": not a.no_compiled_decode, "slots": a.slots, "draft": a.draft,
                            "keep_caches": a.keep_caches, "reply_reserve": a.reply_reserve,
                            "headroom_gb": a.mem_headroom_gb,
-                           "prefill_chunk_alone": a.prefill_chunk_alone,
+                           "prefill_chunk_alone": a.prefill_chunk_alone, "prefill_pool_gb": a.prefill_pool_gb,
                            "vision_bits": a.vision_bits, "vision": a.vision,
                            "ple": "" if a.ple == "auto" else a.ple})
     WORKER.start()

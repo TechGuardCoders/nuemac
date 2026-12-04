@@ -38,16 +38,18 @@ as its Qwen3.8 Flash-Next family. There are no new kernels yet.
 
 ## Results
 
-`nuemac bench --depth 32768` ([raw](../../results/2026-12-04-nuemac-0.7.3-qwen4-35b-a3b-oq6e-m4max.json)):
+`nuemac bench --depth 32768`, first build ([raw](../../results/2026-12-04-nuemac-0.7.3-qwen4-35b-a3b-oq6e-m4max.json))
+and with oMLX's kernel patches, the MoE gate/up fusion and the prefill buffer pool
+([raw](../../results/2026-12-04-nuemac-qwen4-fusion-prefill-pool.json)):
 
-| | |
-| --- | --- |
-| Decode, median of 5 | **78.4 tok/s** (77.6-79.2) |
-| Prefill, 4K / 16K tokens | 641 / 613 tok/s |
-| 32K-token prompt | prefill 576 tok/s, first token after 57 s, needle found |
-| Quality check | 12/12 |
+| | First build | Now |
+| --- | --- | --- |
+| Decode, median of 5 | 78.4 tok/s (77.6-79.2) | **101.8 tok/s** (101.2-101.9) |
+| Prefill, 4K / 16K tokens | 641 / 613 tok/s | **804 / 752 tok/s** |
+| 32K-token prompt | 576 tok/s, first token after 57 s, needle found | **787 tok/s, 42 s**, needle found |
+| Quality check | 12/12 | 12/12 |
 
-The bench's decode figure at 32K (25.6 tok/s) comes from the needle answer, which is only a few tokens long, so it
+The bench's decode figure at 32K (25.6 and 77.9 tok/s) comes from the needle answer, which is only a few tokens long, so it
 isn't a decode measurement. The 24K row below is.
 
 ### Against Sushi on the same Mac
@@ -57,17 +59,22 @@ client: streaming chat, temperature 0, 700 reply tokens, `reasoning_effort` low,
 time. Decode tok/s counts from the first streamed token to the last
 ([raw](../../results/2026-12-04-qwen4-vs-sushi-m4max.jsonl)):
 
-| Test | Sushi, Qwen3.8-Flash-Next 3bpw, MTP | Nuemac, Qwen4-35B-A3B oQ6e |
-| --- | --- | --- |
-| Prose | 63.2 | **81.4** |
-| Code | **95.3** | 81.1 |
-| JSON | **105.9** | 79.4 |
-| 300 tokens after a 24K-token prompt | 56.4 | **68.1** |
-| First token after a 24K-token prompt | **36 s** | 41 s |
+| Test | Sushi, Qwen3.8-Flash-Next 3bpw, MTP | Nuemac, first build | Nuemac now |
+| --- | --- | --- | --- |
+| Prose | 63.2 | 81.4 | **104.1** |
+| Code | 95.3 | 81.1 | **104.0** |
+| JSON | **105.9** | 79.4 | 101.6 |
+| 300 tokens after a 24K-token prompt | 56.4 | 68.1 | **92.5** |
+| First token after a 24K-token prompt | 36 s | 41 s | **28.4 s** |
 
-These are different models at different precisions: a 6-bit Qwen4 against a 3-bit Qwen3.8. Nuemac is faster on
-prose and at depth. Sushi wins on code and JSON, where its MTP drafts accept long runs; Nuemac decodes one token
-a step here.
+These are different models at different precisions: a 6-bit Qwen4 against a 3-bit Qwen3.8. Nuemac now leads on
+everything except JSON, where Sushi's MTP drafts accept long runs; Nuemac decodes one token a step here. oMLX's own
+server, same model and client, MTP off: prose 107.6, JSON 107.4, 95.3 at depth.
+
+Where the speed came from: oMLX's load-time kernel patches (78 -> 88 tok/s), fusing the MoE gate and up projections
+so the fused routed-expert decode kernel engages (88 -> 102), and keeping a 4 GiB buffer pool between 2048-token
+prompt chunks instead of clearing MLX's pool after each chunk (24K prompt 36.4 -> 29.0 s in isolation; 8 GiB with
+8192-token chunks reached 26.3 s for 3.7 GiB more peak memory, `--prefill-pool-gb 8 --prefill-chunk-alone 8192`).
 
 ## Not done yet
 
@@ -81,7 +88,9 @@ a step here.
   The target is a 1M-token pool across slots; with bf16 caches that is about 32 GB, more than the 29.9 GiB cache
   budget at this weight size. It needs quantized QSA caches (oMLX has `QSAQuantizedKVCache`), and the 256K and 1M
   rows have to be measured.
-- **Drafts:** the checkpoint carries MTP heads. MTP drafting would target the code and JSON gap.
+- **Drafts:** the checkpoint carries MTP heads. oMLX's server with MTP on decodes 128-140 tok/s on this model;
+  wiring its MTP path into the engine is the next decode step. The copy drafter accepts little here (14 checks, 9
+  accepted per 700-token reply) and should be measured off against on.
 - **Installer:** add an oMLX 0.8.5 + xgrammar route. Today's setup is manual.
 
 ## How to run it
