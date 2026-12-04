@@ -15,6 +15,12 @@ Speeds are from `nuemac bench`: a base Mac mini M4 (10-core GPU, 16 GB) at 96K c
   12/12. Against Sushi's Qwen3.8-Flash-Next 3bpw with MTP on the same Mac: prose 81.4 vs 63.2, code 81.1 vs 95.3, JSON
   79.4 vs 105.9, and 68.1 vs 56.4 tok/s after a 24K-token prompt.
   [Recipe](docs/recipes/qwen4-35b-a3b.md).
+- The family applies oMLX's load-time kernel patches for this model family, as oMLX's own server does: fused Gated
+  DeltaNet decode prework, the MoE router / routed-decode / weighted-sum kernels, chunked GDN prefill and the
+  256-dim attention kernels (A8 prefill stays off). Decode 78.4 -> 88.1 tok/s; same client: prose 91.0, code 91.1,
+  JSON 89.4, 83.0 after a 24K prompt. Quality check 12/12, needle found at 32K.
+- `--ple mmap|resident`: where the n-gram embedding table lives. `resident` decodes ~6% faster for ~17 GB more
+  memory; the default keeps it memory-mapped, leaving that memory for conversations.
 
 ## 0.7.3 - 2026-11-23: room for macOS on 16 GB Macs
 

@@ -1002,6 +1002,9 @@ def main():
     ap.add_argument("--vision-bits", type=int, default=-1, choices=(-1, 0, 4, 8),
                     help="inkling2: quantize the vision tower's linear layers (0: as stored; -1 auto: 8 below a "
                          "20 GiB GPU limit, else 0)")
+    ap.add_argument("--ple", default="auto", choices=("auto", "mmap", "resident"),
+                    help="qwen4: keep the n-gram embedding table memory-mapped (mmap) or in memory (resident: "
+                         "~6%% faster decode, ~17 GB more); auto = mmap when the checkpoint is over 70%% of RAM")
     ap.add_argument("--max-image-tokens", type=int, default=MAX_IMAGE_TOKENS,
                     help="40 px blocks per image; larger images are scaled down to fit")
     a = ap.parse_args()
@@ -1015,7 +1018,8 @@ def main():
                            "keep_caches": a.keep_caches, "reply_reserve": a.reply_reserve,
                            "headroom_gb": a.mem_headroom_gb,
                            "prefill_chunk_alone": a.prefill_chunk_alone,
-                           "vision_bits": a.vision_bits, "vision": a.vision})
+                           "vision_bits": a.vision_bits, "vision": a.vision,
+                           "ple": "" if a.ple == "auto" else a.ple})
     WORKER.start()
     WORKER.ready.wait()
     if WORKER.error is not None:

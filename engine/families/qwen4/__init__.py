@@ -99,9 +99,45 @@ class Tokenizer:
         return out
 
 
+# oMLX's load-time kernel patches for the Qwen3.5/Qwen4 hybrid family, in the order its VLM engine applies them
+# (omlx/engine/vlm.py, VLMBatchedEngine.start), with its defaults: fused Gated DeltaNet decode prework and norm-gate,
+# the MoE router / routed-decode / weighted-sum kernels, chunked GDN prefill and the 256-dim attention kernels.
+# Without them the same model decoded 82 tok/s on an M4 Max where oMLX's server did 107. A8 prefill stays off, as
+# in oMLX (it changes numerics). Each patch is class-level and idempotent; one that doesn't apply is skipped.
+OMLX_KERNEL_PATCHES = (
+    ("sdpa256_attention", "apply_sdpa256_attention_patch", False),
+    ("qwen35_fa256_attention", "apply_qwen35_fa256_attention_patch", False),
+    ("qwen35_gdn_prework", "apply_qwen35_gdn_prework_patch", False),
+    ("qwen35_verify_sdpa_split", "apply_qwen35_verify_sdpa_split_patch", False),
+    ("qwen35_gdn_chunked", "apply_qwen35_gdn_prefill_patch", False),
+    ("qwen35_q4_mlp", "apply_qwen35_q4_mlp_patch", False),
+    ("qwen35_q4_mlp", "apply_qwen35_q4_prefill_linear_patch", True),
+    ("qwen35_moe_router", "apply_qwen35_moe_router_patch", False),
+    ("qwen35_moe_routed_decode", "apply_qwen35_moe_routed_decode_patch", False),
+    ("qwen35_moe_weighted_sum", "apply_qwen35_moe_weighted_sum_patch", False),
+    ("qwen35_ragged_decode", "apply_qwen35_ragged_decode_patch", False),
+    ("qwen35_padded_row_attention", "apply_qwen35_padded_row_attention_patch", False),
+)
+
+
+def apply_kernel_patches(vlm_model):
+    import importlib
+
+    applied = []
+    for module, fn, takes_model in OMLX_KERNEL_PATCHES:
+        try:
+            f = getattr(importlib.import_module("omlx.patches." + module), fn)
+            f(vlm_model) if takes_model else f()
+            applied.append(fn[len("apply_"):-len("_patch")])
+        except Exception as e:  # noqa: BLE001  as oMLX: a patch that doesn't fit this build is skipped
+            log.warning("qwen4: oMLX kernel patch %s not applied: %s", fn, e)
+    log.info("qwen4: oMLX kernel patches: %s", ", ".join(applied))
+
+
 def load(model_path, options):
-    """Load with oMLX's own sequence for qwen4_moe: its mlx-vlm compatibility patch, the sanitize-on-load
-    context and a lazy mlx-vlm load (the checkpoint ships its tokenizer and chat renderer as code)."""
+    """Load with oMLX's own sequence for qwen4_moe: its pre-load patches and mlx-vlm compatibility patch, the
+    sanitize-on-load context, a lazy mlx-vlm load (the checkpoint ships its tokenizer and chat renderer as code),
+    then its load-time kernel patches."""
     check_omlx(options.get("expect_omlx") or TESTED_OMLX)
     from mlx_vlm.utils import load as vlm_load
     from omlx.engine.vlm import _force_qwen4_exp_sanitize_on_load, install_segment_chat
@@ -109,12 +145,18 @@ def load(model_path, options):
         apply_mlx_vlm_qwen4_exp_compat_patch,
         configure_qwen4_exp_runtime,
     )
+    from omlx.utils.model_loading import maybe_apply_pre_load_patches
 
+    maybe_apply_pre_load_patches(str(model_path), model_settings=None, for_vlm=True)
     apply_mlx_vlm_qwen4_exp_compat_patch()
-    configure_qwen4_exp_runtime(model_path, mtp_enabled=bool(options.get("mtp", False)))
+    ple = configure_qwen4_exp_runtime(model_path, mode=options.get("ple") or None,
+                                      mtp_enabled=bool(options.get("mtp", False)))
+    log.info("qwen4: n-gram (PLE) table %s", ple)
     with _force_qwen4_exp_sanitize_on_load(Path(model_path)):
         model, processor = vlm_load(model_path, lazy=True, trust_remote_code=True)
     install_segment_chat(processor)
+    if options.get("kernel_patches", True):
+        apply_kernel_patches(model)
     lm = model.language_model
     vision = getattr(model, "vision_tower", None)
     if vision is not None:                    # text only: don't read the vision tower's weights
@@ -128,8 +170,18 @@ def load(model_path, options):
 def make_cache(model, ctx):
     """One cache per layer from the model itself: ArraysCache (conv + recurrent state, plus the n-gram window on
     PLE layers) for linear layers, QSAKVCache (K/V + indexer keys) for full-attention layers. `ctx` is advisory:
-    the QSA caches grow as keys arrive."""
-    return model.lm.make_cache()
+    the QSA caches grow as keys arrive. Their sparse-attention indexer is sized for `ctx` keys up front (as oMLX's
+    scheduler does before a prefill), so it isn't regrown by doubling while a prompt is read."""
+    cache = model.lm.make_cache()
+    _reserve(cache, ctx)
+    return cache
+
+
+def _reserve(cache, n):
+    for c in cache:
+        reserve = getattr(c, "reserve_index_capacity", None)
+        if reserve is not None and n > 0:
+            reserve(int(n))
 
 
 def _is_kv(c):
@@ -152,8 +204,9 @@ def restore(cache, state):
 
 
 def fit_cache(cache, max_len):
-    """QSA caches grow on append; linear-attention state is fixed-size. Nothing to do."""
-    return
+    """QSA caches grow on append (their indexer is reserved to the new length); linear-attention state is
+    fixed-size."""
+    _reserve(cache, max_len)
 
 
 def cache_bytes(model, max_len):
