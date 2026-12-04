@@ -1,0 +1,15 @@
+{"server": "omlx-mtp-off", "concurrent": 1, "done": 1, "tokens": 400, "aggregate_tok_s": 105.3, "decode_window_tok_s": 108.3, "per_request_tok_s": 108.0, "ttft_s": 0.1}
+{"server": "omlx-mtp-off", "concurrent": 4, "done": 4, "tokens": 1600, "aggregate_tok_s": 224.2, "decode_window_tok_s": 231.2, "per_request_tok_s": 58.8, "ttft_s": 0.3}
+{"server": "omlx-mtp-off", "concurrent": 8, "done": 8, "tokens": 3200, "aggregate_tok_s": 293.3, "decode_window_tok_s": 299.4, "per_request_tok_s": 39.3, "ttft_s": 0.68}
+{"server": "omlx-mtp-on", "concurrent": 1, "done": 1, "tokens": 400, "aggregate_tok_s": 123.3, "decode_window_tok_s": 127.2, "per_request_tok_s": 126.9, "ttft_s": 0.1}
+{"server": "omlx-mtp-on", "concurrent": 4, "done": 4, "tokens": 1600, "aggregate_tok_s": 203.9, "decode_window_tok_s": 209.6, "per_request_tok_s": 54.2, "ttft_s": 0.4}
+{"server": "omlx-mtp-on", "concurrent": 8, "done": 8, "tokens": 3200, "aggregate_tok_s": 272.2, "decode_window_tok_s": 277.4, "per_request_tok_s": 36.6, "ttft_s": 0.69}
+{"server": "nuemac-qwen4-serial", "concurrent": 1, "done": 1, "tokens": 400, "aggregate_tok_s": 105.0, "decode_window_tok_s": 107.9, "per_request_tok_s": 107.6, "ttft_s": 0.1}
+{"server": "nuemac-qwen4-serial", "concurrent": 4, "done": 4, "tokens": 1600, "aggregate_tok_s": 102.3, "decode_window_tok_s": 102.9, "per_request_tok_s": 101.5, "ttft_s": 6.24}
+{"server": "nuemac-qwen4-serial", "concurrent": 8, "done": 8, "tokens": 3200, "aggregate_tok_s": 99.5, "decode_window_tok_s": 99.9, "per_request_tok_s": 102.3, "ttft_s": 14.35}
+{"server": "nuemac-qwen4-batch", "concurrent": 1, "done": 1, "tokens": 400, "aggregate_tok_s": 104.9, "decode_window_tok_s": 107.8, "per_request_tok_s": 107.6, "ttft_s": 0.1}
+{"server": "nuemac-qwen4-batch", "concurrent": 4, "done": 4, "tokens": 1600, "aggregate_tok_s": 195.6, "decode_window_tok_s": 198.0, "per_request_tok_s": 52.3, "ttft_s": 0.43}
+{"server": "nuemac-qwen4-batch", "concurrent": 8, "done": 8, "tokens": 3200, "aggregate_tok_s": 256.3, "decode_window_tok_s": 258.6, "per_request_tok_s": 35.1, "ttft_s": 0.83}
+{"server": "nuemac-qwen4-batch", "concurrent": 1, "done": 1, "tokens": 400, "aggregate_tok_s": 104.9, "decode_window_tok_s": 107.8, "per_request_tok_s": 107.6, "ttft_s": 0.1}
+{"server": "nuemac-qwen4-batch", "concurrent": 4, "done": 4, "tokens": 1600, "aggregate_tok_s": 195.6, "decode_window_tok_s": 198.0, "per_request_tok_s": 52.3, "ttft_s": 0.43}
+{"server": "nuemac-qwen4-batch", "concurrent": 8, "done": 8, "tokens": 3200, "aggregate_tok_s": 256.3, "decode_window_tok_s": 258.6, "per_request_tok_s": 35.1, "ttft_s": 0.83}

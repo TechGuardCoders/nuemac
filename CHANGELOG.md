@@ -35,6 +35,14 @@ Speeds are from `nuemac bench`: a base Mac mini M4 (10-core GPU, 16 GB) at 96K c
   the head's draft in one pass. Same client: prose 104.1 -> 115.5, code 104.0 -> 128.5, JSON 101.6 -> 137.8, 92.5 ->
   105.8 after a 24K prompt; bench decode 113.1 tok/s, quality check 12/12, needle found at 32K. The head adds
   0.66 GiB. Greedy replies can differ from plain decode at bf16 near-ties (top-2 logit gap 0.0-0.4).
+- Concurrent requests for qwen4: a family can keep a persistent decode batch (`decode_batch`) instead of per-step
+  batch views (`batch_cache`, as inkling2 does). qwen4's is one left-padded batch of oMLX's batched caches: a
+  request joining is merged in, one leaving (finished, paused, or decoding alone with MTP) is extracted back into its
+  own caches, so a step with the same requests copies nothing. The engine keeps the longest requests out of the
+  batch when padding them to the longest row would not fit in free memory. 64 GB M4 Max, 400-token replies: 1 / 4 / 8
+  requests at once 108 / 196 / 256 tok/s in all (one at a time before: 108 / 102 / 100; oMLX's server 108 / 224 /
+  293); first token with 8 at once 14.4 -> 0.8 s. Batched rows agree with decoding alone on 95.6-95.8% of next
+  tokens, every disagreement at a top-2 logit gap under 0.9 (median gap 3.5). One request alone: unchanged.
 
 ## 0.7.3 - 2026-11-23: room for macOS on 16 GB Macs
 

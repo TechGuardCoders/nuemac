@@ -226,7 +226,10 @@ class Engine:
         self.chunk_alone = max(prefill_chunk, alone)
         self.family_hint("prefill_chunk", self.chunk_alone)
         self.slots = max(1, int(options.get("slots", 4)))
-        if not hasattr(self.family, "batch_cache"):
+        # several sequences decode in one step: per-step batch views over their caches (family.batch_cache) or a
+        # persistent batch the family keeps across steps (family.decode_batch)
+        self.group = self.family.decode_batch(self.model) if hasattr(self.family, "decode_batch") else None
+        if not hasattr(self.family, "batch_cache") and self.group is None:
             self.slots = 1
         self.keep = max(0, int(options.get("keep_caches", 2)))
         self.reply_reserve = max(256, int(options.get("reply_reserve", 8192)))
@@ -429,8 +432,31 @@ class Engine:
         return pieces[0] if len(pieces) == 1 else mx.concatenate(pieces, axis=1)
 
     # -- decode ---------------------------------------------------------------------------------------------------
+    def _unbatch(self, r):
+        """Give r its own caches back if it is in the family's persistent decode batch."""
+        if self.group is not None:
+            self.group.release(r)
+
+    def _batch_plan(self, step):
+        """Which of `step` go in the persistent batch, which decode on their own. A left-padded batch holds every row
+        at the longest row's length, so the longest rows stay out when the padding would not fit in free memory."""
+        per_tok = (self._bytes(1 << 16) - self._bytes(0)) / (1 << 16)
+        spare = self.budget - self._in_use()
+        take = []
+        for r in sorted(step, key=lambda x: len(x.tokens)):
+            longest = len(r.tokens) + self.GROW_MARGIN
+            pad = per_tok * sum(longest - len(x.tokens) for x in take + [r])
+            if take and pad > spare:
+                break
+            take.append(r)
+        if len(take) < 2:
+            return [], list(step)
+        return take, [r for r in step if r not in take]
+
     def _use_decoder(self, req):
         """Hand the compiled decoder to req (or to nobody)."""
+        if req is not None:
+            self._unbatch(req)
         if self.decoder is None or self.dec_seq is req:
             return
         if self.dec_seq is not None:
@@ -445,6 +471,7 @@ class Engine:
         if r.drafter is None:
             r.drafter = CopyDrafter()
         dr = r.drafter
+        self._unbatch(r)
         dr.extend(r.tokens[len(dr.seq):])       # catch up with tokens decoded normally since the last check
         # room: the reply's token budget and the cache (prompt + max_tokens keys)
         limit = min(r.max_tokens - len(r.out) - 3, r.max_len - len(r.tokens) - 3, CopyDrafter.MAX)
@@ -494,6 +521,7 @@ class Engine:
         if r.drafter is None:
             r.drafter = self.family.mtp_drafter(self.model, self.mtp_depth)
         md = r.drafter
+        self._unbatch(r)
         if md.at != len(r.tokens):              # plain steps ran since the drafts were made: they're stale
             md.drafts = []
         room = min(r.max_tokens - len(r.out) - 3, r.max_len - len(r.tokens) - 3)
@@ -547,7 +575,8 @@ class Engine:
                 continue
             if self.dec_seq is r:
                 self._use_decoder(None)       # the compiled decoder holds the buffers; give them back first
-            self.family.fit_cache(r.cache, need)
+            if r.cache is not None:           # a batched row's caches grow as keys arrive
+                self.family.fit_cache(r.cache, need)
             log.info("reply at %d tokens: cache %d -> %d keys", len(r.out), r.max_len, need)
             r.max_len, r.paused = need, False
 
@@ -576,6 +605,19 @@ class Engine:
             if len(step) == 1 and self.decoder is not None:
                 self._use_decoder(step[0])
                 logits = self.decoder.step(step[0].y.reshape(1, 1))
+            elif self.group is not None:
+                self._use_decoder(None)
+                together, alone = self._batch_plan(step)
+                for r in alone:
+                    self._unbatch(r)
+                parts = []
+                if together:
+                    cache, together = self.group.cache_for(together)
+                    ys = mx.concatenate([r.y.reshape(1, 1) for r in together], axis=0)
+                    parts.append(self.model(ys, cache=cache)[:, -1, :])
+                parts += [self.model(r.y.reshape(1, 1), cache=r.cache)[:, -1, :] for r in alone]
+                step = together + alone
+                logits = mx.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
             else:
                 self._use_decoder(None)
                 ys = mx.concatenate([r.y.reshape(1, 1) for r in step], axis=0)
@@ -629,6 +671,7 @@ class Engine:
                      time.time() - req.t1)
         if self.dec_seq is req:
             self._use_decoder(None)
+        self._unbatch(req)
         req.on_token = None
         if req.cache_prompt and req.cache is not None and self.keep:
             self.idle.append(req)
@@ -667,6 +710,8 @@ class Engine:
                     except Exception:  # noqa: BLE001
                         pass
                     self.dec_seq = None
+                if self.group is not None:
+                    self.group.rows, self.group.cache = [], None
                 for r in self.prefilling + self.decoding:
                     r.cache = None
                     r.events.put(("error", e))

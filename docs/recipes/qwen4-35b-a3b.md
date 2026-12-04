@@ -1,8 +1,8 @@
 # Qwen4-35B-A3B (`qwen4_moe`) on a 64 GB Mac Studio (experimental)
 
 **Status: experimental, not yet a supported model.** It loads, answers and passes the known-answer and needle
-checks below, but the greedy token match against oMLX's own path is still to do, it serves one request at a time,
-and the installer can't set it up yet (it needs oMLX 0.8.5). The steps are under [how to run it](#how-to-run-it).
+checks below and serves up to 8 requests at once, but the greedy token match against oMLX's own path is still to
+do and the installer can't set it up yet (it needs oMLX 0.8.5). The steps are under [how to run it](#how-to-run-it).
 
 Qwen's Qwen4-35B-A3B is a 35B-parameter MoE with 3B parameters active per token. It has 40 layers: 30 are Gated
 DeltaNet (linear attention, a fixed-size state per sequence) and 10 are full attention with a sparse-attention
@@ -85,13 +85,40 @@ so the fused routed-expert decode kernel engages (88 -> 102), and keeping a 4 Gi
 prompt chunks instead of clearing MLX's pool after each chunk (24K prompt 36.4 -> 29.0 s in isolation; 8 GiB with
 8192-token chunks reached 26.3 s for 3.7 GiB more peak memory, `--prefill-pool-gb 8 --prefill-chunk-alone 8192`).
 
+### Concurrent requests
+
+`--slots 8`, 400-token replies, temperature 0, distinct prompts sent at once
+([raw](../../results/2026-12-04-qwen4-concurrency-m4max.jsonl)); total tok/s across all requests:
+
+| Requests at once | Nuemac, one at a time | Nuemac, batched | oMLX 0.8.5 server, MTP off | oMLX, MTP on |
+| --- | --- | --- | --- | --- |
+| 1 | 105.0 | 104.9 | 105.3 | 123.3 |
+| 4 | 102.3 | 195.6 | 224.2 | 203.9 |
+| 8 | 99.5 | 256.3 | 293.3 | 272.2 |
+| First token, 8 at once | 14.35 s | 0.83 s | 0.68 s | 0.69 s |
+
+How it works: each request reads its prompt into its own caches. Requests decoding together then live in one
+persistent left-padded batch of oMLX's batched caches (`BatchQSAKVCache`, batched `ArraysCache`): joining merges a
+request in (0.03 s for 4), leaving extracts it back into its own caches (0.002 s) and filters the batch (0.004 s),
+so steps with the same requests copy nothing. The alternative, per-step views over each request's own caches (how
+inkling2 batches), would restack every request's linear-attention state (60 MiB each, 30 layers) on every step.
+The single-request 1-row figures here are lower than the MTP rows above because these prompts are short and mixed;
+the bench and same-client numbers are unchanged with batching on.
+
+Batched rows agree with decoding alone on 95.6% (4 rows) and 95.8% (8 rows) of next tokens when fed the same
+tokens; every disagreement was at a top-2 logit gap under 0.9, where the median gap is 3.5. For scale, Splash
+reports llama.cpp agreeing with itself on 97.95% of next tokens between single and batched decode on a related
+35B-A3B model.
+
 ## Not done yet
 
 - **Token match:** compare greedy tokens against oMLX's own server on the same prompts (the quality gate in
   [adding a family](adding-a-family.md)).
-- **Concurrent requests:** the family has no `batch_cache`, so the engine serves one request at a time.
-  oMLX ships batched caches for this model (`BatchQSAKVCache`, batched `ArraysCache`); the next step is wiring
-  them into a `batch_cache`. The target is 8 slots.
+- **Batch speed:** 256 tok/s with 8 requests against oMLX's 293. The engine samples each row on its own and
+  reads each row's token back; a batched sampler for greedy rows is the next step there. MTP drafts don't run in
+  a batch (oMLX's MTP was slower than plain batching at 4 and 8 requests too).
+- **Padding:** a left-padded batch holds every row at the longest row's length. The engine keeps the longest rows
+  out when that wouldn't fit, but a paged cache (as Splash has) would not pad at all.
 - **Long context:** caches are sized by an estimate: bf16 K/V plus indexer keys on 10 layers (about 31 KB a token)
   plus the linear-attention state. A 24K-token prompt peaked at 32.1 GiB of GPU memory against 28.2 GiB idle.
   The target is a 1M-token pool across slots; with bf16 caches that is about 32 GB, more than the 29.9 GiB cache

@@ -7,7 +7,7 @@ Runs on oMLX's vendored mlx-vlm ``qwen4_exp`` model code (oMLX serves it as its 
   memory-mapped.
 
 This family adapts that model to the Nuemac engine. Text only for now (no vision tower, no MTP drafts), one
-sequence at a time (no batch_cache yet).
+sequence at a time, or several in a persistent decode batch (DecodeBatch).
 """
 import json
 import logging
@@ -244,6 +244,56 @@ class MTPDrafter:
                 c.trim(extra)
         self.drafts = out.tolist()
         return self.drafts
+
+
+class DecodeBatch:
+    """The sequences decoding together, as one left-padded batch of oMLX's batched caches (BatchQSAKVCache for the
+    attention layers, a batched ArraysCache for the linear-attention and n-gram state). It persists across steps:
+    a sequence joining is merged in, one leaving (paused, finished, decoding alone) is extracted back into its own
+    caches and filtered out, so a step with unchanged membership copies nothing. Measured on a 64 GB M4 Max: join
+    0.03 s for 4 sequences, leave 0.004 s, extract 0.002 s.
+
+    The engine owns the rows: `rows` are its request objects, whose `.cache` is None while they are in the batch."""
+
+    def __init__(self):
+        self.rows = []
+        self.cache = None
+
+    def cache_for(self, reqs):
+        """The batch holding exactly reqs (merging in and extracting out as needed). Returns (cache, rows in batch
+        order)."""
+        for r in [r for r in self.rows if r not in reqs]:
+            self.release(r)
+        new = [r for r in reqs if r not in self.rows]
+        if new:
+            merged = [type(layer[0]).merge(list(layer)) for layer in zip(*[r.cache for r in new])]
+            if self.cache is None:
+                self.cache = merged
+            else:
+                for a, b in zip(self.cache, merged):
+                    a.extend(b)
+            for r in new:
+                r.cache = None
+            self.rows += new
+        return self.cache, list(self.rows)
+
+    def release(self, r):
+        """Give r its own caches back (no-op when it is not in the batch)."""
+        if r not in self.rows:
+            return
+        k = self.rows.index(r)
+        r.cache = [c.extract(k) for c in self.cache]
+        self.rows.pop(k)
+        if not self.rows:
+            self.cache = None
+        else:
+            keep = [i for i in range(len(self.rows) + 1) if i != k]
+            for c in self.cache:
+                c.filter(keep)
+
+
+def decode_batch(model):
+    return DecodeBatch()
 
 
 def mtp_drafter(model, depth=1):
