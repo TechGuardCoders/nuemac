@@ -44,7 +44,7 @@ and with oMLX's kernel patches, the MoE gate/up fusion and the prefill buffer po
 
 | | First build | Now |
 | --- | --- | --- |
-| Decode, median of 5 | 78.4 tok/s (77.6-79.2) | **101.8 tok/s** (101.2-101.9) |
+| Decode, median of 5 | 78.4 tok/s (77.6-79.2) | 101.8 tok/s (101.2-101.9); **113.1 with MTP drafts** |
 | Prefill, 4K / 16K tokens | 641 / 613 tok/s | **804 / 752 tok/s** |
 | 32K-token prompt | 576 tok/s, first token after 57 s, needle found | **787 tok/s, 42 s**, needle found |
 | Quality check | 12/12 | 12/12 |
@@ -59,17 +59,26 @@ client: streaming chat, temperature 0, 700 reply tokens, `reasoning_effort` low,
 time. Decode tok/s counts from the first streamed token to the last
 ([raw](../../results/2026-12-04-qwen4-vs-sushi-m4max.jsonl)):
 
-| Test | Sushi, Qwen3.8-Flash-Next 3bpw, MTP | Nuemac, first build | Nuemac now |
-| --- | --- | --- | --- |
-| Prose | 63.2 | 81.4 | **104.1** |
-| Code | 95.3 | 81.1 | **104.0** |
-| JSON | **105.9** | 79.4 | 101.6 |
-| 300 tokens after a 24K-token prompt | 56.4 | 68.1 | **92.5** |
-| First token after a 24K-token prompt | 36 s | 41 s | **28.4 s** |
+| Test | Sushi, Qwen3.8-Flash-Next 3bpw, MTP | Nuemac, first build | Nuemac, no drafts | Nuemac, MTP drafts |
+| --- | --- | --- | --- | --- |
+| Prose | 63.2 | 81.4 | 104.1 | **115.5** |
+| Code | 95.3 | 81.1 | 104.0 | **128.5** |
+| JSON | 105.9 | 79.4 | 101.6 | **137.8** |
+| 300 tokens after a 24K-token prompt | 56.4 | 68.1 | 92.5 | **105.8** |
+| First token after a 24K-token prompt | 36 s | 41 s | 28.4 s | **28.7 s** |
 
-These are different models at different precisions: a 6-bit Qwen4 against a 3-bit Qwen3.8. Nuemac now leads on
-everything except JSON, where Sushi's MTP drafts accept long runs; Nuemac decodes one token a step here. oMLX's own
-server, same model and client, MTP off: prose 107.6, JSON 107.4, 95.3 at depth.
+These are different models at different precisions: a 6-bit Qwen4 against a 3-bit Qwen3.8. With MTP drafts
+([raw](../../results/2026-12-04-nuemac-qwen4-mtp.json)) Nuemac leads on every row. oMLX's own server, same model
+and client: prose 107.6, JSON 107.4, 95.3 at depth with MTP off, 128-140 with MTP on.
+
+**MTP drafts.** The checkpoint carries a one-layer MTP head (oMLX's Lightning MTP). While one request decodes
+alone, each cycle verifies the pending token and the head's draft in one backbone pass through oMLX's row-exact
+verify call, rolls the caches back to the accepted prefix with the model's own speculative-cache transaction
+(K/V trimmed, linear-attention and n-gram state replayed), folds the committed tokens into the head's history and
+drafts the next token. Accepted: 95% of drafts on the bench's prose reply, 71% after a 24K prompt. Depth 1 was the
+fastest overall in a lab run (prose 113.9 / 100.1 / 84.6 tok/s at depth 1 / 2 / 3, code 126.5 / 121.3 / 108.3, JSON
+139.0 / 140.1 / 122.0). Greedy replies match plain decode until the first bf16 near-tie: the first difference came
+after 17-78 tokens, each where plain decode's top two logits were 0.0-0.4 apart (median gap 3-14).
 
 Where the speed came from: oMLX's load-time kernel patches (78 -> 88 tok/s), fusing the MoE gate and up projections
 so the fused routed-expert decode kernel engages (88 -> 102), and keeping a 4 GiB buffer pool between 2048-token
@@ -88,9 +97,8 @@ prompt chunks instead of clearing MLX's pool after each chunk (24K prompt 36.4 -
   The target is a 1M-token pool across slots; with bf16 caches that is about 32 GB, more than the 29.9 GiB cache
   budget at this weight size. It needs quantized QSA caches (oMLX has `QSAQuantizedKVCache`), and the 256K and 1M
   rows have to be measured.
-- **Drafts:** the checkpoint carries MTP heads. oMLX's server with MTP on decodes 128-140 tok/s on this model;
-  wiring its MTP path into the engine is the next decode step. The copy drafter accepts little here (14 checks, 9
-  accepted per 700-token reply) and should be measured off against on.
+- **Drafts:** MTP drafts run one request at a time. The head's history starts at the first reply token (oMLX
+  also primes it over the prompt), and the draft is read back before the next verify (oMLX overlaps them).
 - **Installer:** add an oMLX 0.8.5 + xgrammar route. Today's setup is manual.
 
 ## How to run it

@@ -75,7 +75,7 @@ class Request:
         self.paused = False              # waiting for memory to grow its cache
         self.t1 = 0.0
         self.t_prompt = 0.0
-        self.drafter = None              # CopyDrafter while this request decodes alone
+        self.drafter = None              # CopyDrafter or the family's MTP drafter while this request decodes alone
 
     def cancel(self):
         self.cancelled = True
@@ -206,6 +206,8 @@ class Engine:
         self.prefill_pool = int(pool * 2**30)
         log.info("nuemac %s, family %s", __version__, self.family.NAME)
         self.model_path = model_path
+        draft = "off" if os.environ.get("NUEMAC_NO_DRAFT") else options.get("draft", "auto")
+        options = dict(options, mtp=draft in ("auto", "mtp") and hasattr(self.family, "mtp_drafter"))
         self.model, self.tok = self.family.load(model_path, options)
         self.decoder = None
         if options.get("compiled_decode", True) and hasattr(self.family, "make_decoder"):
@@ -228,7 +230,13 @@ class Engine:
             self.slots = 1
         self.keep = max(0, int(options.get("keep_caches", 2)))
         self.reply_reserve = max(256, int(options.get("reply_reserve", 8192)))
-        self.draft = options.get("draft", "copy") == "copy" and not os.environ.get("NUEMAC_NO_DRAFT")
+        # drafts while one request decodes alone: the checkpoint's MTP head where the family has one ("auto" or
+        # "mtp"), else copying from the context ("auto" or "copy")
+        self.mtp_depth = max(1, int(options.get("mtp_depth", 1)))
+        self.mtp = options["mtp"] and self.family.mtp_drafter(self.model, self.mtp_depth) is not None
+        if draft == "mtp" and not self.mtp:
+            log.warning("--draft mtp: this model has no MTP head; drafting is off")
+        self.draft = draft == "copy" or (draft == "auto" and not self.mtp)
         weights = mx.get_active_memory()
         # Plan for what macOS needs too, not just the GPU limit: GPU memory is wired, so whatever the engine takes
         # macOS can't page out, and on a 16 GB Mac (limit 14.5 GB) it was left ~1.5 GB: logged-in apps ran from
@@ -255,9 +263,10 @@ class Engine:
         self.idle = []                   # finished sequences kept for prompt reuse, oldest first
         self.decode_credit = 0.0         # decode time owed before the next prefill chunk
         log.info("loaded %s: %.2f GiB weights, ctx %d, %d slots, memory plan %.1f of %.1f GiB (GPU limit %.1f), "
-                 "cache budget %.2f GiB, prefill chunk %d (%d alone, pool %.1f GiB), stop ids %s", model_path,
+                 "cache budget %.2f GiB, prefill chunk %d (%d alone, pool %.1f GiB), drafts %s, stop ids %s", model_path,
                  weights / 2**30, ctx, self.slots, plan / 2**30, mem / 2**30, self.limit / 2**30, self.budget / 2**30,
-                 self.chunk, self.chunk_alone, self.prefill_pool / 2**30, sorted(self.stop_ids))
+                 self.chunk, self.chunk_alone, self.prefill_pool / 2**30,
+                 f"mtp (depth {self.mtp_depth})" if self.mtp else "copy" if self.draft else "off", sorted(self.stop_ids))
 
     def family_hint(self, name, value):
         """Tell the family an engine setting its cache sizing depends on (if it cares)."""
@@ -478,6 +487,44 @@ class Engine:
                 return True
         return True
 
+    def _mtp_step(self, r):
+        """One MTP cycle for r, decoding alone: verify the pending token and the head's drafts in one pass, keep the
+        matching prefix, draft the next ones. Sampled tokens are compared with the drafts, so the reply follows the
+        request's own sampler."""
+        if r.drafter is None:
+            r.drafter = self.family.mtp_drafter(self.model, self.mtp_depth)
+        md = r.drafter
+        if md.at != len(r.tokens):              # plain steps ran since the drafts were made: they're stale
+            md.drafts = []
+        room = min(r.max_tokens - len(r.out) - 3, r.max_len - len(r.tokens) - 3)
+        d = md.drafts[:max(0, room)]
+        self._use_decoder(None)
+        tok0 = r.y.item()
+        t0 = time.perf_counter()
+        s = r.sampler(md.verify(r.cache, tok0, d))
+        mx.eval(s)
+        s = s.reshape(-1).tolist()
+        t1 = time.perf_counter()
+        m = 0
+        while m < len(d) and d[m] == s[m]:
+            m += 1
+        md.commit(r.cache, d, m, s[m])
+        md.secs[0] += t1 - t0
+        md.secs[1] += time.perf_counter() - t1
+        emitted = [tok0] + d[:m]
+        r.tokens.extend(emitted)
+        md.at = len(r.tokens)
+        r.y = mx.array([s[m]], dtype=mx.int32)
+        for tok in emitted:
+            r.out.append(tok)
+            stop = (tok in self.stop_ids and not r.ignore_eos) or r.cancelled
+            if not stop and r.on_token is not None and r.on_token(tok) is False:
+                stop = True
+            if stop:
+                self.decoding.remove(r)
+                self._finish(r, "stop")
+                return
+
     GROW_MARGIN = 64                     # grow a cache this many keys before it fills (drafts need room too)
 
     def _grow(self):
@@ -511,8 +558,13 @@ class Engine:
         if not running:                       # every reply waits for memory: let the prompts being read go on
             self.decode_credit = 0
             return
-        if (self.draft and len(self.decoding) == 1 and running and not self.prefilling and not self.waiting
-                and len(self.decoding[0].out) + 3 < self.decoding[0].max_tokens):
+        alone = (len(self.decoding) == 1 and running and not self.prefilling and not self.waiting
+                 and len(self.decoding[0].out) + 3 < self.decoding[0].max_tokens)
+        if alone and self.mtp:
+            self._mtp_step(self.decoding[0])
+            self.decode_credit -= time.time() - t
+            return
+        if alone and self.draft:
             if self._draft_step(self.decoding[0]):
                 self.decode_credit -= time.time() - t
                 return
@@ -565,7 +617,12 @@ class Engine:
                 "draft_accepted": req.drafter.stats[2] if req.drafter else 0}
 
     def _finish(self, req, finish):
-        if req.drafter is not None and req.drafter.stats[0]:
+        if req.drafter is not None and req.drafter.stats[0] and not isinstance(req.drafter, CopyDrafter):
+            st, sc = req.drafter.stats, req.drafter.secs
+            log.info("mtp drafts: %d checks, %d drafted, %d accepted (%.0f%%); verify %.2f s, commit+draft %.2f s, "
+                     "%d tokens in %.2f s", st[0], st[1], st[2], 100 * st[2] / max(st[1], 1), sc[0], sc[1],
+                     len(req.out), time.time() - req.t1)
+        elif req.drafter is not None and req.drafter.stats[0]:
             st, sc = req.drafter.stats, req.drafter.secs
             log.info("copy drafts: %d checks, %d drafted, %d accepted; switch %.2f s, checks %.2f s, re-runs %d %.2f s,"
                      " %d tokens in %.2f s", st[0], st[1], st[2], sc[0], sc[1], sc[3], sc[2], len(req.out),
@@ -1009,8 +1066,12 @@ def main():
                          "(and the GPU limit). -1 = 3 GiB")
     ap.add_argument("--reply-reserve", type=int, default=8192,
                     help="reply tokens a request's cache starts with; it grows past this as the reply runs on")
-    ap.add_argument("--draft", default="copy", choices=("copy", "off"),
-                    help="copy: draft tokens from the context while one request decodes alone (rewrites, edits)")
+    ap.add_argument("--draft", default="auto", choices=("auto", "mtp", "copy", "off"),
+                    help="drafts while one request decodes alone: mtp = the checkpoint's own MTP head (families that "
+                         "support it), copy = tokens copied from the context (rewrites, edits); auto = mtp where "
+                         "available, else copy")
+    ap.add_argument("--mtp-depth", type=int, default=1,
+                    help="MTP drafts per cycle (1 was fastest overall on Qwen4-35B-A3B; 2 only helped JSON)")
     ap.add_argument("--no-compiled-decode", action="store_true",
                     help="decode eagerly (one MLX graph built per token) instead of the compiled decode step")
     ap.add_argument("--attn-bits", type=int, default=8, choices=(4, 5, 6, 8),
@@ -1035,7 +1096,7 @@ def main():
     MAX_IMAGE_TOKENS = max(1, a.max_image_tokens)
     WORKER = EngineThread(a.model, a.ctx, a.prefill_chunk,
                           {"expect_omlx": a.expect_omlx, "head_bits": a.head_bits, "attn_bits": a.attn_bits,
-                           "compiled_decode": not a.no_compiled_decode, "slots": a.slots, "draft": a.draft,
+                           "compiled_decode": not a.no_compiled_decode, "slots": a.slots, "draft": a.draft, "mtp_depth": a.mtp_depth,
                            "keep_caches": a.keep_caches, "reply_reserve": a.reply_reserve,
                            "headroom_gb": a.mem_headroom_gb,
                            "prefill_chunk_alone": a.prefill_chunk_alone, "prefill_pool_gb": a.prefill_pool_gb,

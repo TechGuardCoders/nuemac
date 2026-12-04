@@ -45,9 +45,10 @@ class TextModel:
     them through. model(x, cache=cache) returns logits for every row (draft verification).
     """
 
-    def __init__(self, lm, config):
+    def __init__(self, lm, config, owner=None):
         self.lm = lm
         self.config = config
+        self.owner = owner      # the outer model carries the MTP head; lm only holds a weak reference to it
 
     def model(self, ids, cache, input_embeddings=None):
         if ids is None:
@@ -164,7 +165,8 @@ def load(model_path, options):
     vision = getattr(model, "vision_tower", None)
     if vision is not None:                    # text only: don't read the vision tower's weights
         model.vision_tower = None
-    mx.eval(lm.parameters())
+    mtp = getattr(model, "mtp", None)
+    mx.eval(lm.parameters(), mtp.parameters() if mtp is not None else [])
     if fast:
         # as oMLX after materializing: each MoE layer's routed gate and up experts regrouped into one gate_up_proj
         # (bit-exact; 2 expert launches a layer instead of 3, and the layout its fused routed-expert decode needs)
@@ -174,7 +176,81 @@ def load(model_path, options):
         apply_kernel_patches(model)
     log.info("qwen4: %d layers (%d linear-attention), %.2f GiB resident", len(lm.model.layers),
              sum(1 for l in lm.model.layers if getattr(l, "is_linear", False)), mx.get_active_memory() / 2**30)
-    return TextModel(lm, model.config), Tokenizer(processor, model_path)
+    if mtp is not None:
+        log.info("qwen4: MTP head loaded")
+    return TextModel(lm, model.config, model if mtp is not None else None), Tokenizer(processor, model_path)
+
+
+class MTPDrafter:
+    """Drafts from the checkpoint's own MTP head (oMLX's Lightning MTP for this model family), for one request
+    decoding alone. A cycle verifies [pending token, drafts] in one backbone pass, rolls the caches back to the
+    accepted prefix (the model's own speculative-cache transaction: K/V trimmed, linear-attention and n-gram state
+    replayed), folds the committed tokens into the head's history and chains the next drafts on the head's output.
+
+    The verify pass runs through oMLX's backbone call, which arms its row-exact verify kernels. Greedy output can
+    still differ from plain decode where the top two tokens are a near-tie in bf16 (measured: first difference after
+    17-78 tokens, each at a top-2 logit gap of 0.0-0.4 where the median gap was 3-14)."""
+
+    def __init__(self, model, depth=1):
+        from omlx.patches.mlx_lm_mtp.batch_generator import _call_backbone
+
+        self._backbone = _call_backbone
+        self.lm = model.lm
+        self.head = self.lm.make_mtp_cache()
+        self.hist = 0                     # committed entries in the head's cache
+        self.depth = max(1, int(depth))
+        self.drafts = []                  # drafts for the token after the pending one
+        self.at = -1                      # len(request tokens) the drafts were made at
+        self.stats = [0, 0, 0]            # checks, drafted, accepted
+        self.secs = [0.0, 0.0, 0.0, 0]    # verify, commit+draft, unused, unused
+        self._hidden = self._trans = None
+        self._k = 0
+
+    def verify(self, cache, tok0, drafts):
+        """Logits for every row of [tok0] + drafts; the cache holds them all until commit()."""
+        x = mx.array([[tok0] + list(drafts)], dtype=mx.int32)
+        logits, self._hidden, self._trans = self._backbone(self.lm, x, cache, 1)
+        self._k = len(drafts)
+        return logits[0]
+
+    def commit(self, cache, drafts, m, nxt):
+        """Keep tok0 and the first m drafts in the cache; nxt is the token sampled after them. Drafts the next
+        cycle's tokens."""
+        k = self._k
+        if self._trans is not None:
+            self.lm.rollback_speculative_cache(cache, self._trans, [m], k + 1)
+        if k:
+            self.stats[0] += 1
+            self.stats[1] += k
+            self.stats[2] += m
+        committed = list(drafts[:m]) + [nxt]
+        logits, hh = self.lm.mtp_forward(self._hidden[:, :m + 1], mx.array([committed], dtype=mx.int32), self.head,
+                                         return_hidden=True, logits_keep=1)
+        self._hidden = self._trans = None
+        self.hist += m + 1
+        toks, h = [], hh[:, -1:]
+        for j in range(self.depth):
+            t = mx.argmax(logits[:, -1, :], axis=-1)
+            toks.append(t)
+            if j + 1 == self.depth:
+                break
+            logits, hh = self.lm.mtp_forward(h, t.reshape(1, 1), self.head, return_hidden=True)
+            h = hh[:, -1:]
+        out = mx.concatenate(toks)
+        mx.eval(out)
+        for c in self.head:              # chained steps are speculative: the head keeps committed entries only
+            extra = int(c.offset) - self.hist
+            if extra > 0:
+                c.trim(extra)
+        self.drafts = out.tolist()
+        return self.drafts
+
+
+def mtp_drafter(model, depth=1):
+    """An MTPDrafter, or None when the checkpoint's MTP head wasn't loaded."""
+    if getattr(model, "owner", None) is None or model.lm.get_mtp_module() is None:
+        return None
+    return MTPDrafter(model, depth)
 
 
 def make_cache(model, ctx):

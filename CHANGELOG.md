@@ -29,6 +29,12 @@ Speeds are from `nuemac bench`: a base Mac mini M4 (10-core GPU, 16 GB) at 96K c
   is decoding (`PREFILL_CHUNK_ALONE`). Only with a GPU limit of 20 GiB or more; the pool is taken out of the cache
   budget. qwen4 uses 4 GiB and 2048-token chunks: prefill 641/613 -> 804/752 tok/s at 4K/16K, first token after a
   24K prompt 41 -> 28.4 s (Sushi: 36 s), after a 32K prompt 57 -> 42 s. Other families and 16 GB Macs are unchanged.
+- MTP drafts: `--draft auto` (the new default) drafts with the checkpoint's own MTP head where the family has one,
+  else copies from the context as before; `--draft mtp|copy|off`, `--mtp-depth N` (default 1). qwen4 uses oMLX's
+  Lightning MTP head and its speculative-cache rollback; one request decoding alone verifies the pending token and
+  the head's draft in one pass. Same client: prose 104.1 -> 115.5, code 104.0 -> 128.5, JSON 101.6 -> 137.8, 92.5 ->
+  105.8 after a 24K prompt; bench decode 113.1 tok/s, quality check 12/12, needle found at 32K. The head adds
+  0.66 GiB. Greedy replies can differ from plain decode at bf16 near-ties (top-2 logit gap 0.0-0.4).
 
 ## 0.7.3 - 2026-11-23: room for macOS on 16 GB Macs
 
