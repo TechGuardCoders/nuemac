@@ -1006,6 +1006,8 @@ class Handler(BaseHTTPRequestHandler):
         max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or ENGINE.ctx)
         stream = bool(body.get("stream", False))
         parser = ENGINE.family.output_parser(ENGINE.tok, ENGINE.model_path)
+        if hasattr(parser, "tools"):         # families that type tool-call arguments from the request's schemas
+            parser.tools = body.get("tools") or None
         router = ThinkRouter()
         cid = "chatcmpl-" + uuid.uuid4().hex[:24]
         created = int(time.time())

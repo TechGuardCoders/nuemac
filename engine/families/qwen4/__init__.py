@@ -443,6 +443,7 @@ class OutputParser:
         self.detok = NaiveStreamingDetokenizer(tok.tokenizer)
         self.buf = ""            # text not yet routed (may hold the start of a marker)
         self.call = None         # text inside an open tool call
+        self.tools = None        # the request's tools (server sets it): argument types come from their schemas
         self.calls = []
         self.lead = "<think>" if opens_think else ""   # the prompt opened it: the server's think router needs it
 
@@ -496,7 +497,7 @@ class OutputParser:
         tool_calls, failed = [], False
         for raw in self.calls:
             try:
-                c = qwen3_coder.parse_tool_call(raw.strip())
+                c = self._parse_call(qwen3_coder, raw.strip())
                 args = c.get("arguments", {})
                 tool_calls.append({"name": c["name"],
                                    "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)})
@@ -505,6 +506,18 @@ class OutputParser:
                 visible += self.START + raw + self.END
                 failed = True
         return self._Final(visible_text=visible, tool_calls=tool_calls, tool_call_failed=failed)
+
+
+    def _parse_call(self, qwen3_coder, raw):
+        """Qwen writes every parameter as text; with the request's tools the parser converts each to its schema type
+        (integer, array, object...). A value that doesn't convert keeps the untyped parse rather than losing the call."""
+        if not self.tools:
+            return qwen3_coder.parse_tool_call(raw)
+        try:
+            return qwen3_coder.parse_tool_call(raw, self.tools)
+        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError) as e:
+            log.warning("qwen4: typed tool-call parse failed (%s), keeping text values", e)
+            return qwen3_coder.parse_tool_call(raw)
 
 
 def output_parser(tok, model_path):
