@@ -444,7 +444,10 @@ class Engine:
     def _batch_plan(self, step):
         """Which of `step` go in the persistent batch, which decode on their own. A left-padded batch holds every row
         at the longest row's length, so the longest rows stay out when the padding would not fit in free memory."""
-        per_tok = (self._bytes(1 << 16) - self._bytes(0)) / (1 << 16)
+        if hasattr(self.family, "pad_bytes"):          # what a padding token costs (less than a real one when the
+            per_tok = self.family.pad_bytes(self.model)  # family's batch keeps K/V unpadded)
+        else:
+            per_tok = (self._bytes(1 << 16) - self._bytes(0)) / (1 << 16)
         spare = self.budget - self._in_use()
         take = []
         for r in sorted(step, key=lambda x: len(x.tokens)):
@@ -1152,6 +1155,9 @@ def main():
     ap.add_argument("--vision-bits", type=int, default=-1, choices=(-1, 0, 4, 8),
                     help="inkling2: quantize the vision tower's linear layers (0: as stored; -1 auto: 8 below a "
                          "20 GiB GPU limit, else 0)")
+    ap.add_argument("--kv-bits", type=int, default=16, choices=(8, 16),
+                    help="qwen4: store the attention layers' K/V as 8-bit codes (~1.7x the context in the same memory, "
+                         "decode batches keep each row's K/V unpadded)")
     ap.add_argument("--ple", default="auto", choices=("auto", "mmap", "resident"),
                     help="qwen4: keep the n-gram embedding table memory-mapped (mmap) or in memory (resident: "
                          "~6%% faster decode, ~17 GB more); auto = mmap when the checkpoint is over 70%% of RAM")
@@ -1168,7 +1174,7 @@ def main():
                            "keep_caches": a.keep_caches, "reply_reserve": a.reply_reserve,
                            "headroom_gb": a.mem_headroom_gb,
                            "prefill_chunk_alone": a.prefill_chunk_alone, "prefill_pool_gb": a.prefill_pool_gb,
-                           "vision_bits": a.vision_bits, "vision": a.vision,
+                           "vision_bits": a.vision_bits, "vision": a.vision, "kv_bits": a.kv_bits,
                            "ple": "" if a.ple == "auto" else a.ple})
     WORKER.start()
     WORKER.ready.wait()

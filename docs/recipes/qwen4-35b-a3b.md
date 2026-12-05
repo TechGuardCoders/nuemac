@@ -110,6 +110,33 @@ tokens; every disagreement was at a top-2 logit gap under 0.9, where the median 
 reports llama.cpp agreeing with itself on 97.95% of next tokens between single and batched decode on a related
 35B-A3B model.
 
+## 8-bit K/V cache (`--kv-bits 8`)
+
+The 10 full-attention layers' K/V is stored as 8-bit affine codes (group 64), with the sparse-attention indexer kept
+in bf16 so it selects the same blocks (`engine/families/qwen4/q8kv.py`). Decode reads only the ~2K rows QSA selects,
+dequantizes just those, and runs oMLX's SDPA; prompt chunks dequantize the cache once per chunk for oMLX's
+gathered-prefill kernel. A decode batch keeps each row's K/V in one ragged pool per layer (no padding); only the
+small indexer state stays left-padded.
+
+Measured on the oQ4e build, M4 Max 64 GB:
+
+| | bf16 cache | 8-bit cache |
+| --- | --- | --- |
+| Attention cache per token (24K and 48K prompts) | 31.3 KB | 14.5 KB |
+| Context pool in the 21.1 GiB cache budget | ~720K tokens | ~1.56M tokens |
+| One request, decode at 6K / 24K / 48K | 111 / 108 / 104 tok/s | 109 / 105 / 103 tok/s |
+| Bench: MTP decode, prefill 4K / 16K | 134.8, 1166 / 920 | 132.2, 1167 / 919 |
+| 32K needle, decode at 32K, QA | pass, 92.1, 12/12 | pass, 90.5, 12/12 |
+| 8 rows 3K-24K: step, attention cache | 273 tok/s, 4.7 GiB | 288 tok/s, 1.8 GiB |
+| 8 rows, 7 x 2.5K + one 40K | 265 tok/s, 7.9 GiB | 277 tok/s, 1.7 GiB |
+| 16 rows 1K-30K | 308 tok/s, 11.5 GiB | 328 tok/s, 3.2 GiB |
+| 1 / 8 / 16 short agents (server, aggregate) | 134 / 329-344 / 392-404 | 129 / 338 / 394 |
+
+Quality, teacher-forced against the bf16 cache over 48 steps: mean KL 0.018 / 0.005 / 0.001 at 6K / 24K / 48K tokens,
+top-1 agreement 90% / 100% / 100%. For scale, batched against single decode in bf16 alone gives KL 0.005-0.011, and
+oQ4e against oQ6e weights 0.056. A batch with a row leaving and joining again matched each row decoding alone as
+closely as oMLX's bf16 batch does. MTP drafts over the 8-bit cache: 26 of 37 accepted (bf16: 27).
+
 ## Not done yet
 
 - **Token match:** compare greedy tokens against oMLX's own server on the same prompts (the quality gate in
@@ -117,13 +144,7 @@ reports llama.cpp agreeing with itself on 97.95% of next tokens between single a
 - **Batch speed:** 256 tok/s with 8 requests against oMLX's 293. The engine samples each row on its own and
   reads each row's token back; a batched sampler for greedy rows is the next step there. MTP drafts don't run in
   a batch (oMLX's MTP was slower than plain batching at 4 and 8 requests too).
-- **Padding:** a left-padded batch holds every row at the longest row's length. The engine keeps the longest rows
-  out when that wouldn't fit, but a paged cache (as Splash has) would not pad at all.
-- **Long context:** caches are sized by an estimate: bf16 K/V plus indexer keys on 10 layers (about 31 KB a token)
-  plus the linear-attention state. A 24K-token prompt peaked at 32.1 GiB of GPU memory against 28.2 GiB idle.
-  The target is a 1M-token pool across slots; with bf16 caches that is about 32 GB, more than the 29.9 GiB cache
-  budget at this weight size. It needs quantized QSA caches (oMLX has `QSAQuantizedKVCache`), and the 256K and 1M
-  rows have to be measured.
+- **Long context:** the 256K and 1M-token rows have to be measured.
 - **Drafts:** MTP drafts run one request at a time. The head's history starts at the first reply token (oMLX
   also primes it over the prompt), and the draft is read back before the next verify (oMLX overlaps them).
 - **Installer:** add an oMLX 0.8.5 + xgrammar route. Today's setup is manual.

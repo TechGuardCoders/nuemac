@@ -25,6 +25,7 @@ TESTED_OMLX = ("0.8.5",)
 # 24K-token prompt on a 64 GB M4 Max: 36.4 s -> 29.0 s, +1.5 GiB peak (8 GiB with 8192 chunks: 26.3 s, +3.7 GiB).
 PREFILL_POOL_GB = 4.0
 PREFILL_CHUNK_ALONE = 2048
+BF16_SLACK = 1.3          # see _per_token
 
 
 def check_omlx(expect):
@@ -45,10 +46,11 @@ class TextModel:
     them through. model(x, cache=cache) returns logits for every row (draft verification).
     """
 
-    def __init__(self, lm, config, owner=None):
+    def __init__(self, lm, config, owner=None, kv_bits=16):
         self.lm = lm
         self.config = config
         self.owner = owner      # the outer model carries the MTP head; lm only holds a weak reference to it
+        self.kv_bits = kv_bits  # 8: the attention layers' K/V is stored 8-bit (q8kv.py)
 
     def model(self, ids, cache, input_embeddings=None):
         if ids is None:
@@ -185,11 +187,21 @@ def load(model_path, options):
         from . import ple_fast
 
         ple_fast.install()
+    kv_bits = int(options.get("kv_bits") or 16)
+    if kv_bits == 8:
+        # K/V of the 10 attention layers stored as 8-bit codes; decode reads only the rows QSA selects, and a decode
+        # batch keeps each row's K/V unpadded (see q8kv.py)
+        from . import q8kv
+
+        q8kv.install()
+    elif kv_bits != 16:
+        raise ValueError(f"qwen4: kv_bits {kv_bits} (8 or 16)")
     log.info("qwen4: %d layers (%d linear-attention), %.2f GiB resident", len(lm.model.layers),
              sum(1 for l in lm.model.layers if getattr(l, "is_linear", False)), mx.get_active_memory() / 2**30)
     if mtp is not None:
         log.info("qwen4: MTP head loaded")
-    return TextModel(lm, model.config, model if mtp is not None else None), Tokenizer(processor, model_path)
+    return (TextModel(lm, model.config, model if mtp is not None else None, kv_bits),
+            Tokenizer(processor, model_path))
 
 
 class MTPDrafter:
@@ -320,15 +332,22 @@ def make_cache(model, ctx):
     the QSA caches grow as keys arrive. Their sparse-attention indexer is sized for `ctx` keys up front (as oMLX's
     scheduler does before a prefill), so it isn't regrown by doubling while a prompt is read."""
     cache = model.lm.make_cache()
+    if getattr(model, "kv_bits", 16) == 8:
+        from . import q8kv
+
+        cache = [q8kv.make() if _is_kv(c) else c for c in cache]
     _reserve(cache, ctx)
     return cache
 
 
 def _reserve(cache, n):
+    if n <= 0:
+        return
     for c in cache:
-        reserve = getattr(c, "reserve_index_capacity", None)
-        if reserve is not None and n > 0:
-            reserve(int(n))
+        for name in ("reserve_index_capacity", "reserve_kv"):
+            reserve = getattr(c, name, None)
+            if reserve is not None:
+                reserve(int(n))
 
 
 def _is_kv(c):
@@ -356,19 +375,44 @@ def fit_cache(cache, max_len):
     _reserve(cache, max_len)
 
 
-def cache_bytes(model, max_len):
-    """Estimated bytes for one sequence's caches at `max_len` keys: bf16 K/V and indexer keys on the
-    full-attention layers, plus the fixed linear-attention state."""
+def _per_token(model):
+    """(K/V bytes, indexer bytes) per token over all full-attention layers. Indexer: the raw key (bf16, one head),
+    its 3 MRoPE positions (int32) and the pooled-block bank (a quarter of the raw keys)."""
     text = getattr(model.config, "text_config", model.config)
     n_layers = text.num_hidden_layers
     interval = text.full_attention_interval
     n_full = sum(1 for i in range(n_layers) if i % interval == interval - 1)
-    per_token = n_full * (2 * text.num_key_value_heads * text.head_dim + text.indexer_n_heads * text.indexer_head_dim) * 2
+    elems = 2 * text.num_key_value_heads * text.head_dim
+    ix = getattr(text, "indexer_kv_heads", 1) * text.indexer_head_dim * 2
+    ix = ix + 12 + ix / max(1, getattr(text, "indexer_compress_ratio", 4))
+    if getattr(model, "kv_bits", 16) == 8:
+        # measured on Qwen4-35B-A3B at 24K and 48K tokens: 14.46 KB a token (this gives 14.2; capacity rounds to 4096)
+        return n_full * elems * (1 + 4 / 64), n_full * ix
+    # oMLX's bf16 cache reserves a spare 8192-token step on top of the prompt and grows the indexer bank in steps:
+    # measured 31.3 KB a token at 24K and 48K against 23.8 KB of content, so plan with that slack
+    return n_full * elems * 2 * BF16_SLACK, n_full * ix * BF16_SLACK
+
+
+def cache_bytes(model, max_len):
+    """Estimated bytes for one sequence's caches at `max_len` keys: K/V and indexer state on the full-attention
+    layers, plus the fixed linear-attention state."""
+    text = getattr(model.config, "text_config", model.config)
+    n_layers = text.num_hidden_layers
+    interval = text.full_attention_interval
+    n_full = sum(1 for i in range(n_layers) if i % interval == interval - 1)
+    kv, ix = _per_token(model)
     try:
         state = (n_layers - n_full) * text.linear_num_value_heads * text.linear_key_head_dim * text.linear_value_head_dim * 4
     except AttributeError:
         state = 64 * 2**20
-    return per_token * max_len + state
+    return int((kv + ix) * max_len) + state
+
+
+def pad_bytes(model):
+    """Bytes a decode batch spends per padding token (a row shorter than the batch's longest): the whole cache on the
+    bf16 path, only the indexer state with 8-bit K/V (its K/V pool is ragged)."""
+    kv, ix = _per_token(model)
+    return ix if getattr(model, "kv_bits", 16) == 8 else kv + ix
 
 
 def stop_ids(tok):
