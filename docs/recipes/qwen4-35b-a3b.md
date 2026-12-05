@@ -147,8 +147,13 @@ Measured on the oQ4e build, M4 Max 64 GB:
 | 1 / 8 / 16 short agents (server, aggregate) | 134 / 329-344 / 392-404 | 129 / 338 / 394 | 129 / 346 / 405 |
 
 Kernel steps: attend at 16 rows 1.19 -> 0.40 ms per layer; index scores 0.96 -> 0.43 ms at 32K and 2.0 -> 0.63 ms
-at 128K. A one-request MTP A/B at short context, alternating runs: bf16 133.6 tok/s, 8-bit 131.4 (-1.6%). Verify
-rows go through attend one at a time; one call for all verify rows is the open lever there.
+at 128K. A one-request MTP A/B on the server at short context, alternating runs: bf16 133.6 tok/s, 8-bit 131.4
+(-1.6%). Split per MTP cycle (verify, then commit + draft), the 8-bit verify step costs +0.23 ms at 300 tokens
+(10.85 vs 10.62 ms) and +0.14 ms at 1.5K, and saves 0.6 ms at 9K; commit is the same. Whole-run tok/s under MTP
+swings either way with acceptance, because bf16 and 8-bit greedy text part after 5-19 tokens (8-bit came out ahead
+at 300 and 9K in that run). Running all verify rows through one attend call gave identical logits and no speedup
+(134.1 vs 134.5 tok/s at 300 tokens; 1.2% slower at 9K, where oMLX's native top-k beats the score kernel plus
+argpartition for 2 rows), so it was not kept.
 
 Quality, teacher-forced against the bf16 cache over 48 steps: mean KL 0.018 / 0.005 / 0.001 at 6K / 24K / 48K tokens,
 top-1 agreement 90% / 100% / 100% (with the kernels: 0.014 / 0.004 / 0.003). For scale, batched against single
