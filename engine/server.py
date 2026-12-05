@@ -1155,9 +1155,9 @@ def main():
     ap.add_argument("--vision-bits", type=int, default=-1, choices=(-1, 0, 4, 8),
                     help="inkling2: quantize the vision tower's linear layers (0: as stored; -1 auto: 8 below a "
                          "20 GiB GPU limit, else 0)")
-    ap.add_argument("--kv-bits", type=int, default=16, choices=(8, 16),
-                    help="qwen4: store the attention layers' K/V as 8-bit codes (~1.7x the context in the same memory, "
-                         "decode batches keep each row's K/V unpadded)")
+    ap.add_argument("--kv-bits", type=int, default=0, choices=(0, 8, 16),
+                    help="qwen4: attention K/V as 8-bit codes (2.2x the context in the same memory, unpadded decode "
+                         "batches) or bf16; 0 = the family's default (8 for qwen4)")
     ap.add_argument("--ple", default="auto", choices=("auto", "mmap", "resident"),
                     help="qwen4: keep the n-gram embedding table memory-mapped (mmap) or in memory (resident: "
                          "~6%% faster decode, ~17 GB more); auto = mmap when the checkpoint is over 70%% of RAM")

@@ -110,38 +110,62 @@ tokens; every disagreement was at a top-2 logit gap under 0.9, where the median 
 reports llama.cpp agreeing with itself on 97.95% of next tokens between single and batched decode on a related
 35B-A3B model.
 
-## 8-bit K/V cache (`--kv-bits 8`)
+## 8-bit K/V cache (default; `--kv-bits 16` for bf16)
 
 The 10 full-attention layers' K/V is stored as 8-bit affine codes (group 64), with the sparse-attention indexer kept
-in bf16 so it selects the same blocks (`engine/families/qwen4/q8kv.py`). Decode reads only the ~2K rows QSA selects,
-dequantizes just those, and runs oMLX's SDPA; prompt chunks dequantize the cache once per chunk for oMLX's
-gathered-prefill kernel. A decode batch keeps each row's K/V in one ragged pool per layer (no padding); only the
-small indexer state stays left-padded.
+in bf16 so it selects the same blocks (`engine/families/qwen4/q8kv.py`). A decode batch keeps each row's K/V in one
+ragged pool per layer (no padding); only the small indexer state stays left-padded. Prompt chunks dequantize the
+cache once per chunk for oMLX's gathered-prefill kernel.
+
+Decode runs on three Metal kernels written for this layout (`engine/nuekernels/qsa8.py`):
+
+- **attend**: split-K flash decoding straight from the 8-bit codes at the ~2K rows QSA selected. Each lane owns 8
+  dims, a score is `simd_sum(scale*<q,codes> + bias*sum(q))`, the running max rescales only when it moves, and the
+  simdgroups of a threadgroup merge their partials in threadgroup memory before a second pass merges the chunks.
+  One index list (`-1` = skip) with row and head strides reads both the batch pool `[P,H,d]` and a single
+  request's cache `[1,H,cap,d]`. Config `chunk=256, sg=4, rt=2` (sg x rt x 1032 B must stay under 32 KB).
+- **index_scores**: the indexer's block scores for every row of a batch over the full bank buffer (blocks past a
+  row's completed count score -inf), then argpartition picks the top 512. Same blocks as oMLX's batched selection.
+- **gather_dequant**: the gathered rows as bf16, bit-identical to `take` + `mx.dequantize` (fallback and tests).
+
+`NUEMAC_QSA8_KERNEL=0` falls back to the MLX route (gather, dequantize, SDPA). Check the kernels without a model:
+`cd engine && python -m nuekernels.test_qsa8` (prints PASS; at 16 rows attend takes 0.42 ms against 1.24 ms).
 
 Measured on the oQ4e build, M4 Max 64 GB:
 
-| | bf16 cache | 8-bit cache |
-| --- | --- | --- |
-| Attention cache per token (24K and 48K prompts) | 31.3 KB | 14.5 KB |
-| Context pool in the 21.1 GiB cache budget | ~720K tokens | ~1.56M tokens |
-| One request, decode at 6K / 24K / 48K | 111 / 108 / 104 tok/s | 109 / 105 / 103 tok/s |
-| Bench: MTP decode, prefill 4K / 16K | 134.8, 1166 / 920 | 132.2, 1167 / 919 |
-| 32K needle, decode at 32K, QA | pass, 92.1, 12/12 | pass, 90.5, 12/12 |
-| 8 rows 3K-24K: step, attention cache | 273 tok/s, 4.7 GiB | 288 tok/s, 1.8 GiB |
-| 8 rows, 7 x 2.5K + one 40K | 265 tok/s, 7.9 GiB | 277 tok/s, 1.7 GiB |
-| 16 rows 1K-30K | 308 tok/s, 11.5 GiB | 328 tok/s, 3.2 GiB |
-| 1 / 8 / 16 short agents (server, aggregate) | 134 / 329-344 / 392-404 | 129 / 338 / 394 |
+| | bf16 cache | 8-bit, MLX route | 8-bit + kernels (default) |
+| --- | --- | --- | --- |
+| Attention cache per token (24K and 48K prompts) | 31.3 KB | 14.5 KB | 14.5 KB |
+| Context pool in the 21.1 GiB cache budget | ~720K tokens | ~1.56M tokens | ~1.56M tokens |
+| One request, decode at 6K / 24K / 48K | 111 / 109 / 104 | 109 / 105 / 103 | 114 / 111 / 107 |
+| Bench: MTP decode, prefill 4K / 16K | 134.8, 1166 / 920 | 132.2, 1167 / 919 | 128.9, 1167 / 919 |
+| 32K needle, decode at 32K, QA | pass, 92.1, 12/12 | pass, 90.5, 12/12 | pass, 96.8, 12/12 |
+| 8 rows 3K-24K (tok/s, attention cache) | 273, 4.7 GiB | 288, 1.8 GiB | 346, 1.8 GiB |
+| 8 rows, 7 x 2.5K + one 40K | 265, 7.9 GiB | 277, 1.7 GiB | 348, 1.7 GiB |
+| 8 rows, 7 x 8K + one 100K | not run | not run | 339, 4.2 GiB |
+| 16 rows 1K-30K | 308, 11.5 GiB | 328, 3.2 GiB | 421, 3.2 GiB |
+| 1 / 8 / 16 short agents (server, aggregate) | 134 / 329-344 / 392-404 | 129 / 338 / 394 | 129 / 346 / 405 |
+
+Kernel steps: attend at 16 rows 1.19 -> 0.40 ms per layer; index scores 0.96 -> 0.43 ms at 32K and 2.0 -> 0.63 ms
+at 128K. A one-request MTP A/B at short context, alternating runs: bf16 133.6 tok/s, 8-bit 131.4 (-1.6%). Verify
+rows go through attend one at a time; one call for all verify rows is the open lever there.
 
 Quality, teacher-forced against the bf16 cache over 48 steps: mean KL 0.018 / 0.005 / 0.001 at 6K / 24K / 48K tokens,
-top-1 agreement 90% / 100% / 100%. For scale, batched against single decode in bf16 alone gives KL 0.005-0.011, and
-oQ4e against oQ6e weights 0.056. A batch with a row leaving and joining again matched each row decoding alone as
-closely as oMLX's bf16 batch does. MTP drafts over the 8-bit cache: 26 of 37 accepted (bf16: 27).
+top-1 agreement 90% / 100% / 100% (with the kernels: 0.014 / 0.004 / 0.003). For scale, batched against single
+decode in bf16 alone gives KL 0.005-0.011, and oQ4e against oQ6e weights 0.056. A batch with a row leaving and
+joining again matched each row decoding alone as closely as oMLX's bf16 batch does. MTP drafts over the 8-bit cache:
+26 of 37 accepted (bf16: 27).
+
+What's left outside attention, measured at 16 rows: the 6-bit output head reads at ~500 GB/s up to 8 rows and takes
+1.47 ms at 16 (a skinny-matmul kernel would save ~0.65 ms of a 33 ms step, 2%); the MoE blocks take 15.5 ms of the
+step and already run at the memory roofline, so no kernel helps there.
 
 ## Not done yet
 
 - **Token match:** compare greedy tokens against oMLX's own server on the same prompts (the quality gate in
   [adding a family](adding-a-family.md)).
-- **Batch speed:** 256 tok/s with 8 requests against oMLX's 293. The engine samples each row on its own and
+- **Batch speed:** 8 requests now reach 338-346 tok/s on the server (256 when this item was written; oMLX's was
+  293). The engine samples each row on its own and
   reads each row's token back; a batched sampler for greedy rows is the next step there. MTP drafts don't run in
   a batch (oMLX's MTP was slower than plain batching at 4 and 8 requests too).
 - **Long context:** the 256K and 1M-token rows have to be measured.

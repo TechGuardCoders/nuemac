@@ -26,6 +26,10 @@ TESTED_OMLX = ("0.8.5",)
 PREFILL_POOL_GB = 4.0
 PREFILL_CHUNK_ALONE = 2048
 BF16_SLACK = 1.3          # see _per_token
+# Attention K/V stored 8-bit by default (q8kv.py): 14.5 KB a token against 31.3 (bf16), so ~2.2x the context in the
+# same memory; with the qsa8 kernels decode is also faster (16 mixed-length rows: 421 tok/s against 306) and the
+# teacher-forced KL against bf16 is 0.003-0.014, the size of batched-vs-single noise. --kv-bits 16 keeps bf16.
+KV_BITS = 8
 
 
 def check_omlx(expect):
@@ -187,7 +191,7 @@ def load(model_path, options):
         from . import ple_fast
 
         ple_fast.install()
-    kv_bits = int(options.get("kv_bits") or 16)
+    kv_bits = int(options.get("kv_bits") or KV_BITS)
     if kv_bits == 8:
         # K/V of the 10 attention layers stored as 8-bit codes; decode reads only the rows QSA selects, and a decode
         # batch keeps each row's K/V unpadded (see q8kv.py)

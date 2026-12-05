@@ -22,12 +22,18 @@ only stores K/V differently and routes attention over it.
 """
 import logging
 import math
+import os
 
 import mlx.core as mx
 
 log = logging.getLogger("nuemac.qwen4")
 
 GROUP, BITS = 64, 8
+# Decode/verify attention straight from the codes (nuekernels/qsa8.py: split-K flash decoding with dequantization in
+# the dot product): 16 rows x 2K keys 1.19 -> 0.40 ms a layer on an M4 Max. NUEMAC_QSA8_KERNEL=0: the MLX route
+# (gather, dequantize, SDPA).
+USE_KERNEL = os.environ.get("NUEMAC_QSA8_KERNEL", "1") != "0"
+KERNEL_CFG = dict(chunk=256, sg=4, rt=2)
 KV_STEP = 4096            # single-sequence growth past the reserved length
 ROW_SLACK = 1024          # spare keys a row gets in the batch pool on joining or growing
 _PATCHED = False
@@ -430,14 +436,23 @@ def _single(self, x, cache, position_ids, verify):
             n = past + row + 1
             cache.update_indexer(raw_keys[:, row: row + 1], text_pos[..., row: row + 1])
             qrow = mx.contiguous(queries[:, :, row: row + 1])
+            sel = None
             if n // ratio > ix.block_topk:
                 sel = _select_tokens(iq[:, row: row + 1], pooled(), n, indexer_head_dim=ix.head_dim,
                                      compress_ratio=ratio, token_budget=budget)[0]
-                k, v = _take_deq(kq, sel), _take_deq(vq, sel)
+            if USE_KERNEL:
+                from nuekernels import qsa8
+
+                at = (sel if sel is not None else mx.arange(n, dtype=mx.int32))[None]
+                o = qsa8.attend(qrow, cache.keys, cache.values, at, self.num_key_value_heads, 1, cache.capacity,
+                                self.scale, **KERNEL_CFG)
             else:
-                k, v = _deq(tuple(p[..., :n, :] for p in kq)), _deq(tuple(p[..., :n, :] for p in vq))
-            k, v = k.astype(qrow.dtype), v.astype(qrow.dtype)
-            outs.append(q._decode_qsa_sdpa(qrow, k, v, self.scale).transpose(0, 2, 1, 3))
+                if sel is not None:
+                    k, v = _take_deq(kq, sel), _take_deq(vq, sel)
+                else:
+                    k, v = _deq(tuple(p[..., :n, :] for p in kq)), _deq(tuple(p[..., :n, :] for p in vq))
+                o = q._decode_qsa_sdpa(qrow, k.astype(qrow.dtype), v.astype(qrow.dtype), self.scale)
+            outs.append(o.transpose(0, 2, 1, 3))
         out = outs[0] if length == 1 else mx.concatenate(outs, axis=1)
     else:
         raw_all, pos_all = cache.update_indexer(raw_keys, text_pos)
@@ -462,6 +477,21 @@ def _single(self, x, cache, position_ids, verify):
     return _target_verify_linear(self.o_proj, out) if verify else self.o_proj(out)
 
 
+def _select_batch(iq, bank, needed, visible, ratio, topk):
+    """oMLX's batched_causal_block_selection for one query a row, with the block scores from the qsa8 kernel (read
+    from the bf16 bank in place instead of an FP32 copy of it). Returns row-relative tokens [B, S] and validity."""
+    from nuekernels import qsa8
+
+    complete = visible // ratio
+    scores = qsa8.index_scores(iq, bank, needed, complete)
+    chosen = mx.sort(mx.argpartition(scores, kth=-topk, axis=-1)[..., -topk:].astype(mx.int32), axis=-1)
+    B = chosen.shape[0]
+    tokens = (chosen[..., None] * ratio + mx.arange(ratio, dtype=mx.int32)).reshape(B, topk * ratio)
+    tail = complete[:, None] * ratio + mx.arange(ratio - 1, dtype=mx.int32)
+    valid = mx.concatenate([mx.repeat(chosen < complete[:, None], ratio, axis=-1), tail < visible[:, None]], axis=-1)
+    return mx.where(valid, mx.concatenate([tokens, tail], axis=-1), 0), valid
+
+
 def _batch(self, x, cache, position_ids):
     """Q8Batch decode step: every row's selected keys gathered from the ragged pool, one SDPA."""
     from mlx_vlm.models.qwen4_exp import qsa_fast as q
@@ -483,18 +513,30 @@ def _batch(self, x, cache, position_ids):
     if any(n // ratio > ix.block_topk for n in lens):
         pooled = cache.pooled_indexer_rows(pads, ratio, ix.k_layernorm, ix._apply_rope, cache_tag=ix)
         visible = mx.array(lens, dtype=mx.int32)[:, None]
-        tokens, valid = q.batched_causal_block_selection(iq, pooled, visible, compress_ratio=ratio,
-                                                         block_topk=ix.block_topk, indexer_head_dim=ix.head_dim)
-        tokens, valid = tokens[:, 0], valid[:, 0]
+        bank = cache._pooled_bank.keys
+        if USE_KERNEL and bank is not None and bank.dtype == iq.dtype == mx.bfloat16:
+            tokens, valid = _select_batch(iq, bank, pooled.shape[1], visible[:, 0], ratio, ix.block_topk)
+        else:
+            tokens, valid = q.batched_causal_block_selection(iq, pooled, visible, compress_ratio=ratio,
+                                                             block_topk=ix.block_topk, indexer_head_dim=ix.head_dim)
+            tokens, valid = tokens[:, 0], valid[:, 0]
     else:
         width = max(lens)
         cols = mx.arange(width, dtype=mx.int32)[None]
         n = mx.array(lens, dtype=mx.int32)[:, None]
         valid = cols < n
         tokens = mx.where(valid, cols, 0)
-    k, v = kv.gather(tokens)
-    k, v = k.astype(queries.dtype), v.astype(queries.dtype)
-    out = mx.fast.scaled_dot_product_attention(queries, k, v, scale=self.scale, mask=valid[:, None, None])
+    if USE_KERNEL:
+        from nuekernels import qsa8
+
+        base, _ = kv._device()
+        at = mx.where(valid, base[:, None] + tokens, -1)
+        out = qsa8.attend(queries, kv.kp, kv.vp, at, self.num_key_value_heads, self.num_key_value_heads, 1,
+                          self.scale, **KERNEL_CFG)
+    else:
+        k, v = kv.gather(tokens)
+        k, v = k.astype(queries.dtype), v.astype(queries.dtype)
+        out = mx.fast.scaled_dot_product_attention(queries, k, v, scale=self.scale, mask=valid[:, None, None])
     out = out.transpose(0, 2, 1, 3).reshape(batch, length, -1)
     return self.o_proj(out * mx.sigmoid(gate))
 
