@@ -37,6 +37,9 @@ import mlx.core as mx  # noqa: E402
 from mlx_lm.sample_utils import make_sampler  # noqa: E402
 
 from families import ContextFull, for_model  # noqa: E402
+from nuekernels.sample import Sampler, available as sample_kernel_ok, sample_step  # noqa: E402
+
+PROFILE = os.environ.get("NUEMAC_PROFILE") == "1"
 
 __version__ = "0.7.3"
 log = logging.getLogger("nuemac")
@@ -265,6 +268,7 @@ class Engine:
         self.waiting, self.prefilling, self.decoding = [], [], []
         self.idle = []                   # finished sequences kept for prompt reuse, oldest first
         self.decode_credit = 0.0         # decode time owed before the next prefill chunk
+        self._prof = [0, 0.0, 0.0, 0.0, 0, time.perf_counter()]   # NUEMAC_PROFILE=1: per-step timing
         log.info("loaded %s: %.2f GiB weights, ctx %d, %d slots, memory plan %.1f of %.1f GiB (GPU limit %.1f), "
                  "cache budget %.2f GiB, prefill chunk %d (%d alone, pool %.1f GiB), drafts %s, stop ids %s", model_path,
                  weights / 2**30, ctx, self.slots, plan / 2**30, mem / 2**30, self.limit / 2**30, self.budget / 2**30,
@@ -601,6 +605,7 @@ class Engine:
         last = [r for r in running if len(r.out) + 1 >= r.max_tokens]
         step = [r for r in running if r not in last]
         nxts = []
+        tp0 = time.perf_counter()
         if step:
             if len(step) == 1 and self.decoder is not None:
                 self._use_decoder(step[0])
@@ -623,8 +628,14 @@ class Engine:
                 ys = mx.concatenate([r.y.reshape(1, 1) for r in step], axis=0)
                 cache = step[0].cache if len(step) == 1 else self.family.batch_cache([r.cache for r in step])
                 logits = self.model(ys, cache=cache)[:, -1, :]
-            nxts = [r.sampler(logits[i:i + 1]) for i, r in enumerate(step)]
+            if all(isinstance(r.sampler, Sampler) for r in step):
+                toks = sample_step([r.sampler for r in step], logits)     # one launch for every row
+                nxts = [toks[i:i + 1] for i in range(len(step))]
+            else:
+                nxts = [r.sampler(logits[i:i + 1]) for i, r in enumerate(step)]
+            tp1 = time.perf_counter()
             mx.async_eval(nxts)               # queue the next step before reading this one's tokens
+        tp2 = time.perf_counter()
         for r, nxt in zip(step, nxts):
             tok = r.y.item()
             r.tokens.append(tok)              # the queued step fed it: the cache holds it
@@ -645,6 +656,16 @@ class Engine:
             self.decoding.remove(r)
             self._finish(r, "stop" if tok in self.stop_ids and not r.ignore_eos else "length")
         self.decode_credit -= time.time() - t
+        if PROFILE and step:
+            # build: graph for this step (includes any sync the model forces, e.g. a host-side table lookup);
+            # queue: async_eval; tokens: previous step's tokens out to their requests (overlaps the GPU)
+            p = self._prof
+            p[0] += 1; p[1] += tp1 - tp0; p[2] += tp2 - tp1; p[3] += time.perf_counter() - tp2; p[4] += len(step)
+            if p[0] % 200 == 0:
+                log.info("step profile (last 200, %.1f rows): build %.2f ms, queue %.2f ms, tokens %.2f ms, wall %.2f ms",
+                         p[4] / 200, p[1] / 200 * 1e3, p[2] / 200 * 1e3, p[3] / 200 * 1e3,
+                         (time.perf_counter() - p[5]) / 200 * 1e3)
+                p[:] = [p[0], 0.0, 0.0, 0.0, 0, time.perf_counter()]
 
     # -- finish ---------------------------------------------------------------------------------------------------
     def _stats(self, req, finish):
@@ -720,10 +741,12 @@ class Engine:
 
 
 def sampler_from(body):
+    """The request's sampling: Nuemac's fused sampling kernel (nuekernels/sample.py, one launch for a whole decode step)
+    where it runs, else mlx-lm's sampler chain (same settings)."""
     temp = float(body.get("temperature", 0.0) if body.get("temperature") is not None else 0.0)
-    return make_sampler(temp=temp, top_p=float(body.get("top_p", 1.0) or 1.0),
-                        min_p=float(body.get("min_p", 0.0) or 0.0),
-                        top_k=int(body.get("top_k", 0) or 0))
+    kw = dict(temp=temp, top_p=float(body.get("top_p", 1.0) or 1.0), min_p=float(body.get("min_p", 0.0) or 0.0),
+              top_k=int(body.get("top_k", 0) or 0))
+    return Sampler(**kw) if sample_kernel_ok() else make_sampler(**kw)
 
 
 class ThinkRouter:
@@ -1151,6 +1174,7 @@ def main():
     WORKER.ready.wait()
     if WORKER.error is not None:
         raise SystemExit(f"model failed to load: {WORKER.error}")
+    ThreadingHTTPServer.request_queue_size = 128   # default 5: a burst of 16 agents' connects was reset
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     log.info("listening on http://%s:%d (model id %s)", a.host, a.port, MODEL_ID)
     srv.serve_forever()
