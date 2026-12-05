@@ -102,7 +102,22 @@ class Tokenizer:
     def decode(self, ids, **kwargs):
         return self.tokenizer.decode(list(ids), **kwargs)
 
+    # Qwen4's renderer knows off/low/high/xhigh and raises on anything else (and on enable_thinking=False with an
+    # effort): map the names OpenAI-style clients send instead of answering them with an error.
+    EFFORTS = {"none": "off", "minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh",
+               "max": "xhigh", "off": "off"}
+
     def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=False, **kwargs):
+        effort = kwargs.pop("reasoning_effort", None)
+        thinking = kwargs.pop("enable_thinking", None)
+        if effort is not None:
+            effort = self.EFFORTS.get(str(effort).strip().lower())      # unknown -> the model's default
+        if thinking is False:
+            effort = "off"
+        if effort is not None:
+            kwargs["reasoning_effort"] = effort
+        elif thinking is not None:
+            kwargs["enable_thinking"] = bool(thinking)
         out = self.processor.apply_chat_template(messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                                  tokenize=tokenize, **kwargs)
         if not tokenize:

@@ -13,6 +13,7 @@ API: /health, /completion (llama-server style, with "timings"), /v1/models and
 import argparse
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -792,6 +793,7 @@ class ThinkRouter:
 ENGINE = None
 WORKER = None
 MODEL_ID = "local"
+API_KEY = None          # --api-key-env: every route but /health needs it
 
 
 class EngineThread(threading.Thread):
@@ -945,9 +947,22 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n) or b"{}")
 
+    def _authorized(self):
+        """With an API key set, a request must carry it (Authorization: Bearer <key>, or x-api-key: <key>)."""
+        if not API_KEY:
+            return True
+        auth = self.headers.get("Authorization") or ""
+        got = auth[7:].strip() if auth[:7].lower() == "bearer " else (self.headers.get("x-api-key") or "").strip()
+        if got and hmac.compare_digest(got.encode(), API_KEY.encode()):
+            return True
+        self._json(401, {"error": {"message": "invalid or missing API key", "type": "authentication_error"}})
+        return False
+
     def do_GET(self):
         if self.path.rstrip("/") in ("/health", "/v1/health"):
             return self._json(200, {"status": "ok"})
+        if not self._authorized():
+            return None
         if self.path.rstrip("/") in ("/v1/models", "/models"):
             return self._json(200, {"object": "list", "data": [
                 {"id": MODEL_ID, "object": "model", "owned_by": "local",
@@ -956,6 +971,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(404, {"error": {"message": "not found"}})
 
     def do_POST(self):
+        if not self._authorized():
+            return None
         try:
             body = self._body()
         except Exception as e:  # noqa: BLE001
@@ -1114,10 +1131,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global ENGINE, MODEL_ID, MAX_IMAGE_TOKENS
+    global ENGINE, MODEL_ID, MAX_IMAGE_TOKENS, API_KEY
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--model", required=True, help="MLX model directory")
     ap.add_argument("--alias", default=MODEL_ID)
+    ap.add_argument("--api-key-env", default="",
+                    help="name of an environment variable holding an API key; then every route but /health needs "
+                         "it (Authorization: Bearer <key> or x-api-key). Kept out of argv on purpose")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--ctx", type=int, default=98304)
@@ -1169,6 +1189,10 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     global WORKER
     MODEL_ID = a.alias
+    if a.api_key_env:
+        API_KEY = os.environ.get(a.api_key_env, "").strip()
+        if not API_KEY:
+            ap.error(f"--api-key-env {a.api_key_env}: that environment variable is empty or unset")
     MAX_IMAGE_TOKENS = max(1, a.max_image_tokens)
     WORKER = EngineThread(a.model, a.ctx, a.prefill_chunk,
                           {"expect_omlx": a.expect_omlx, "head_bits": a.head_bits, "attn_bits": a.attn_bits,
