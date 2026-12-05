@@ -1,42 +1,66 @@
 # Qwen4-35B-A3B (`qwen4_moe`) on a 64 GB Mac Studio (experimental)
 
-**Status: experimental, not yet a supported model.** It loads, answers and passes the known-answer and needle
-checks below and serves up to 8 requests at once, but the greedy token match against oMLX's own path is still to
-do and the installer can't set it up yet (it needs oMLX 0.8.5). The steps are under [how to run it](#how-to-run-it).
+**Status: experimental, not yet a supported model, but in daily use.** Since 2026-12-05 it is the model server on Tech
+Guard's own Mac Studio (M4 Max, 64 GB), where it replaced Sushi's Qwen3.8-Flash-Next 3bpw after the
+[bake-off below](#against-sushi-quality-and-speed-bake-off-2026-12-05). It passes the known-answer, needle, reasoning,
+coding and tool-call checks and serves up to 16 requests at once. Still to do: the greedy token match against oMLX's own
+path and an installer route (it needs oMLX 0.8.5). The steps are under [how to run it](#how-to-run-it) and
+[as a server for other machines](#as-a-server-for-other-machines).
 
 Qwen's Qwen4-35B-A3B is a 35B-parameter MoE with 3B parameters active per token. It has 40 layers: 30 are Gated
 DeltaNet (linear attention, a fixed-size state per sequence) and 10 are full attention with a sparse-attention
-indexer (QSA). It also has a per-layer n-gram embedding table, MTP heads and a vision tower. Nuemac runs the
-mlx-community **oQ6e** build (6-bit experts, 8-bit attention). That build is near-lossless, and the 64 GB Mac
-Studio has room for it. This page covers [`engine/families/qwen4/`](../../engine/families/qwen4/) and
-[`models/qwen4-35b-a3b-oq6e.conf`](../../models/qwen4-35b-a3b-oq6e.conf).
+indexer (QSA). It also has a per-layer n-gram embedding table, MTP heads and a vision tower. This page covers
+[`engine/families/qwen4/`](../../engine/families/qwen4/), the kernels in
+[`engine/nuekernels/qsa8.py`](../../engine/nuekernels/qsa8.py) and two pinned mlx-community builds:
 
-Measured on a Mac Studio, M4 Max (40-core GPU), 64 GB, macOS 27.2.1, oMLX 0.8.5, 2026-12-04.
+- **oQ4e** ([`models/qwen4-35b-a3b-oq4e.conf`](../../models/qwen4-35b-a3b-oq4e.conf)): 4-bit experts (oQ mixed
+  precision). The one to run. Against oQ6e on the calibration text: perplexity 7.052 vs 7.047, KL 0.056, top-1
+  agreement 90.0%; decode +13% for one request and +25% at 8.
+- **oQ6e** ([`models/qwen4-35b-a3b-oq6e.conf`](../../models/qwen4-35b-a3b-oq6e.conf)): 6-bit experts, the
+  near-lossless reference the first results below were measured on.
+
+Measured on a Mac Studio, M4 Max (40-core GPU), 64 GB, macOS 27.2.1, oMLX 0.8.5, GPU wired limit 60,000 MB,
+2026-12-04 to 2026-12-05. The current build, in one table:
+
+| oQ4e, 8-bit K/V cache with Nuemac's kernels, MTP drafts, `--slots 16` | |
+| --- | --- |
+| One request, decode (`nuemac bench`, MTP) | **128.9 tok/s**; 96.8 tok/s 32K tokens deep |
+| Prompt reading, 4K / 16K tokens | 1167 / 919 tok/s |
+| 1 / 8 / 16 requests at once, server total | 129 / **346** / **405** tok/s |
+| Context | 262,144 tokens a request; ~1.56M tokens across requests in the 21.1 GiB cache pool |
+| Memory | 32 GiB of weights; memory plan 58.6 of 64 GiB at 16 slots |
+| Checks | 12/12 known-answer questions, needle found at 32K, two-hop recall at 99K, tool calls 18/18 |
 
 ## How it runs
 
 The family adapts oMLX's vendored mlx-vlm `qwen4_exp` model code to the Nuemac engine. oMLX serves the same code
-as its Qwen3.8 Flash-Next family. There are no new kernels yet.
+as its Qwen3.8 Flash-Next family.
 
 - **Load:** the family uses oMLX's own sequence for this model type: its mlx-vlm compatibility patch, the
-  sanitize-on-load context, a lazy mlx-vlm load and its segment chat renderer. MTP is off. The tokenizer and chat
-  renderer ship as code in the checkpoint (`trust_remote_code`) and need `xgrammar`.
+  sanitize-on-load context, a lazy mlx-vlm load, its segment chat renderer and its load-time kernel patches. The
+  tokenizer and chat renderer ship as code in the checkpoint (`trust_remote_code`) and need `xgrammar`.
 - **Text only:** the vision tower is dropped at load.
-- **Memory:** 27.2 GiB resident. The n-gram embedding table stays memory-mapped, so 45 GB on disk is not 45 GB
-  in memory.
-- **Caches:** the model's own caches. Gated DeltaNet layers keep their conv and recurrent state; the 10 QSA layers
-  keep K/V plus indexer keys and grow as keys arrive.
-- **Snapshots** (prompt reuse, copy-draft rollback):
+- **Memory:** the n-gram embedding table stays memory-mapped by default (`--ple mmap`), so the files on disk are not
+  all in memory. oQ6e holds 27.2 GiB; oQ4e 32 GiB, because oMLX keeps that build's n-gram table resident.
+- **Caches:** Gated DeltaNet layers keep their conv and recurrent state. The 10 QSA layers keep 8-bit K/V with the
+  indexer keys in bf16 ([8-bit K/V cache](#8-bit-kv-cache-default---kv-bits-16-for-bf16)); decode reads the
+  selected rows straight from the 8-bit codes with Nuemac's Metal kernels.
+- **Snapshots** (prompt reuse, draft rollback):
   - QSA caches record the offset and trim back to it.
   - Linear-attention caches keep references to their state arrays. Each step replaces those arrays rather than
     writing into them, so a held reference stays valid.
 - **Prefill:** only the last position goes through the vocabulary projection (`logits_to_keep=1`). The vocabulary
   has 248K entries.
+- **Drafts:** the checkpoint's one-layer MTP head drafts a token while one request decodes alone.
 - **Output:** Qwen's generation prompt ends with an open `<think>`, so the parser re-emits it for the server's
   think router. Tool calls (`<tool_call><function=...>`) are held back and parsed with mlx-vlm's `qwen3_coder`
-  parser, the one oMLX uses for this model.
+  parser, the one oMLX uses for this model, with the request's tool schemas, so integer, array and object arguments
+  arrive typed. If a value doesn't convert, the call falls back to the untyped parse.
+- **Thinking:** on by default (effort `high`). Qwen4's renderer knows `off`, `low`, `high` and `xhigh` and raises on
+  anything else; the family maps what OpenAI-style clients send (`none` -> off, `minimal` -> low, `medium` -> high,
+  `max` -> xhigh, `enable_thinking: false` -> off) instead of failing the request.
 
-## Results
+## Results (first builds, oQ6e)
 
 `nuemac bench --depth 32768`, first build ([raw](../../results/2026-12-04-nuemac-0.7.3-qwen4-35b-a3b-oq6e-m4max.json))
 and with oMLX's kernel patches, the MoE gate/up fusion and the prefill buffer pool
@@ -165,33 +189,91 @@ What's left outside attention, measured at 16 rows: the 6-bit output head reads 
 1.47 ms at 16 (a skinny-matmul kernel would save ~0.65 ms of a 33 ms step, 2%); the MoE blocks take 15.5 ms of the
 step and already run at the memory roofline, so no kernel helps there.
 
+## Against Sushi: quality and speed bake-off (2026-12-05)
+
+Sushi 1.3.0 serving Qwen3.8-Flash-Next 3bpw (MTP, 8-bit KV, 128K) on a second, identical Mac Studio, against Nuemac
+with Qwen4 oQ4e (8-bit K/V, MTP) on the first, at the same time. Same harness, same sampling from both models'
+generation configs (temperature 1.0, top-p 0.95, top-k 20) and `reasoning_effort: high` for both (Sushi doesn't
+think unless asked; for Qwen4 it is the default). Coding answers ran against unit tests; every reasoning answer was
+checked in Python first. Harness, grader and summary:
+[results/2026-12-05-qwen4-vs-sushi-bakeoff](../../results/2026-12-05-qwen4-vs-sushi-bakeoff/).
+
+| | Sushi, Qwen3.8-Flash-Next 3bpw | Nuemac, Qwen4-35B-A3B oQ4e |
+| --- | --- | --- |
+| 12 known-answer questions | 12/12 | 12/12 |
+| Reasoning, 14 problems x 2 | 28/28 | 28/28 |
+| Coding, 6 tasks x 2, unit-tested | 11/12 | 10/12 |
+| Tool calls, 6 tests x 2 (native, streamed, Cline XML, XML edit, agent loop, nested arguments) | 12/12 | 10/12, then **18/18** (6 x 3) after the typing fix |
+| Two-hop recall with a decoy, 59K / 99K tokens | 2/2 | 2/2 |
+| **All 66 requests, summed time** | 863 s | **394 s** |
+| Completion tokens, all requests | 44,060 | 27,421 |
+| Coding, median per task | 2,066 tokens, 28.6 s | 987 tokens, 7.1 s |
+| Reasoning, median per problem | 256 tokens, 3.8 s | 348 tokens, 2.5 s |
+| Tool call, median | 1.7 s | 0.7 s |
+| First token after 59K / 99K tokens | 86.8 / 136.5 s | 69.4 / 121.0 s |
+
+Reading: no measurable quality difference. The question sets were too easy to separate the two (both perfect), and 11
+vs 10 of 12 coding answers is within noise at temperature 1.0. Sushi's coding miss spent the whole 12,000-token
+budget thinking; Qwen4's two were careless (an unparenthesized generator argument, a nested function assigning an
+outer variable without `nonlocal`). Qwen4's first two tool-call misses were Nuemac's: the parser didn't get the
+request's tools, so `duration_minutes` came back as `"45"` and a list as a JSON string. Fixed; the re-run passed
+18/18. Qwen4 was ~2.2x faster end to end (~4x on coding, where Sushi also used twice the tokens) and holds twice the
+context a request. Images were not compared.
+
 ## Not done yet
 
 - **Token match:** compare greedy tokens against oMLX's own server on the same prompts (the quality gate in
   [adding a family](adding-a-family.md)).
-- **Batch speed:** 8 requests now reach 338-346 tok/s on the server (256 when this item was written; oMLX's was
-  293). The engine samples each row on its own and
-  reads each row's token back; a batched sampler for greedy rows is the next step there. MTP drafts don't run in
-  a batch (oMLX's MTP was slower than plain batching at 4 and 8 requests too).
-- **Long context:** the 256K and 1M-token rows have to be measured.
+- **Batch speed:** 8 requests reach 338-346 tok/s and 16 reach 405 on the server (oMLX's own server: 293 at 8 with
+  the oQ6e build). MTP drafts don't run in a batch (oMLX's MTP was slower than plain batching at 4 and 8 requests
+  too).
+- **Long context:** two-hop recall passes at 99K tokens; the 256K and 1M-token rows have to be measured.
 - **Drafts:** MTP drafts run one request at a time. The head's history starts at the first reply token (oMLX
   also primes it over the prompt), and the draft is read back before the next verify (oMLX overlaps them).
+- **Images:** the vision tower is dropped at load.
 - **Installer:** add an oMLX 0.8.5 + xgrammar route. Today's setup is manual.
 
 ## How to run it
 
 Use a uv venv with oMLX 0.8.5 (`uv pip install 'omlx @ git+https://github.com/jundot/omlx.git' xgrammar`). Download
-the pinned files in the conf, then:
+the pinned files in the oQ4e conf, then:
 
 ```bash
 cd nuemac/engine
-~/.nuemac/venv/bin/python -I server.py --model ~/.nuemac/models/Qwen4-35B-A3B-oQ6e-mtp \
-  --alias qwen4-35b-a3b --port 8421 --ctx 262144 --expect-omlx 0.8.5
+~/.nuemac/venv/bin/python -I server.py --model ~/.nuemac/models/Qwen4-35B-A3B-oQ4e-mtp \
+  --alias qwen4-35b-a3b --port 8421 --ctx 262144 --slots 16 --expect-omlx 0.8.5
 ```
 
-It needs a 64 GB Mac with the GPU wired limit at 52 GB or more. Stop any other model server first.
+It needs a 64 GB Mac with the GPU wired limit at 52 GB or more (the numbers on this page are at 60,000 MB:
+`sudo sysctl iogpu.wired_limit_mb=60000`). Stop any other model server first. Check the kernels without a model with
+`cd engine && python -m nuekernels.test_qsa8`, and the server with `nuemac qa`.
+
+## As a server for other machines
+
+How Tech Guard's Mac Studio serves it to the rest of the office. The server listens on the LAN and requires an API
+key, which it reads from an environment variable rather than the command line (`--api-key-env NAME`; `/health` stays
+open, every other route answers 401 without the key):
+
+```bash
+#!/bin/bash
+# ~/.nuemac/qwen4-serve.sh, run by a launchd agent (RunAtLoad, KeepAlive, ProcessType Interactive)
+NUEMAC_API_KEY="$(cat "$HOME/.nuemac/qwen4-api-key")" || exit 1   # a mode-600 file
+export NUEMAC_API_KEY
+cd "$HOME/.nuemac/qwen4-engine" || exit 1                          # a copy of engine/, not a working tree
+exec "$HOME/.nuemac/venv/bin/python" -I server.py --model "$HOME/.nuemac/models/Qwen4-35B-A3B-oQ4e-mtp" \
+  --alias qwen4-35b-a3b --host 0.0.0.0 --port 8450 --ctx 262144 --slots 16 --expect-omlx 0.8.5 \
+  --api-key-env NUEMAC_API_KEY
+```
+
+Clients send `Authorization: Bearer <key>` (or `x-api-key: <key>`). The server ignores the request's model name, so
+clients set up for the server it replaced kept working with no change; responses name `qwen4-35b-a3b`. It is ready
+about 20 s after launch with the model files in the page cache. Don't bind beyond loopback without a key.
 
 ## Credits
 
-- The model is by Qwen; the oQ6e MLX build is by mlx-community.
-- The model code, caches, chat renderer and loading sequence are oMLX's (jundot/omlx), built on mlx-vlm and MLX.
+- The model is by Qwen; the oQ4e and oQ6e MLX builds are by mlx-community.
+- The model code, caches, chat renderer, kernel patches, MTP head support and loading sequence are oMLX's
+  (jundot/omlx), built on mlx-vlm and MLX. The 8-bit K/V kernels use MLX's `mx.fast.metal_kernel` and its affine
+  quantization format, and select the same blocks as oMLX's batched path.
+- The tool-call parser is mlx-vlm's `qwen3_coder`.
+- The comparison model is Qwen's Qwen3.8-Flash-Next at 3 bpw, served by Sushi.

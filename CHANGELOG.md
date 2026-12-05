@@ -43,6 +43,31 @@ Speeds are from `nuemac bench`: a base Mac mini M4 (10-core GPU, 16 GB) at 96K c
   requests at once 108 / 196 / 256 tok/s in all (one at a time before: 108 / 102 / 100; oMLX's server 108 / 224 /
   293); first token with 8 at once 14.4 -> 0.8 s. Batched rows agree with decoding alone on 95.6-95.8% of next
   tokens, every disagreement at a top-2 logit gap under 0.9 (median gap 3.5). One request alone: unchanged.
+- Fused sampling kernel for batched decode (`engine/nuekernels/sample.py`): one Metal launch samples every row of a
+  step (temperature, top-p, min-p, top-k per row) in place of mlx-lm's per-row sampler chain; greedy is argmax.
+  +4-7% at 8 requests and +7-10% at 16 with temperature sampling. `NUEMAC_SAMPLE_KERNEL=0` falls back to mlx-lm.
+  The HTTP listen backlog is 128 (was 5: a burst of 16 clients' connects was reset). `NUEMAC_PROFILE=1` logs a
+  per-step timing breakdown.
+- qwen4 reads the n-gram embedding table with one vectorized gather per file (same bytes, bit-identical output):
+  decode +4-6% at 1 request, +5% at 8 through the server. `NUEMAC_PLE_FAST=0` restores oMLX's reader.
+- `models/qwen4-35b-a3b-oq4e.conf`: mlx-community's oQ4e build (4-bit experts), pinned. Against oQ6e: perplexity
+  7.052 vs 7.047, KL 0.056, top-1 agreement 90.0%; decode +13% for one request and +25% at 8.
+- 8-bit K/V cache for qwen4, the default (`--kv-bits 8`; `--kv-bits 16` for bf16): the attention layers' K/V as
+  8-bit codes with the indexer kept in bf16, 14.5 KB a token against 31.3, so the 21 GiB cache budget holds ~1.56M
+  tokens instead of ~720K. A decode batch keeps each row's K/V unpadded in one pool per layer. Three Metal kernels
+  (`engine/nuekernels/qsa8.py`: attend, index_scores, gather_dequant; `NUEMAC_QSA8_KERNEL=0` for the MLX route)
+  decode straight from the 8-bit codes: 16 rows 1K-30K 306 -> 421 tok/s; through the server 1 / 8 / 16 requests
+  129 / 346 / 405 tok/s. KL against the bf16 cache <= 0.018. `python -m nuekernels.test_qsa8` checks the kernels.
+- Tool-call arguments are typed from the request's tool schemas (integers, arrays and objects no longer arrive as
+  strings); a value that doesn't convert falls back to the untyped parse.
+- `--api-key-env NAME`: the server requires the key in that environment variable (`Authorization: Bearer` or
+  `x-api-key`, constant-time compare) on every route but `/health`. The key is never on the command line.
+- qwen4 maps the reasoning efforts OpenAI-style clients send onto the four its renderer knows (`none` -> off,
+  `minimal` -> low, `medium` -> high, `max` -> xhigh; `enable_thinking: false` -> off) instead of failing.
+- Bake-off against Sushi's Qwen3.8-Flash-Next 3bpw on a second identical Mac Studio, same harness at the same time:
+  same quality (QA 12/12 both, reasoning 28/28 both, coding 10/12 vs 11/12, tool calls 18/18 vs 12/12, two-hop recall
+  at 99K both), ~2.2x faster end to end (394 vs 863 s for 66 requests). Tech Guard's Mac Studio now serves it in
+  place of Sushi. [Results](results/2026-12-05-qwen4-vs-sushi-bakeoff/).
 
 ## 0.7.3 - 2026-11-23: room for macOS on 16 GB Macs
 
