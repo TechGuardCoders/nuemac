@@ -167,6 +167,11 @@ def load(model_path, options):
         model.vision_tower = None
     mtp = getattr(model, "mtp", None)
     mx.eval(lm.parameters(), mtp.parameters() if mtp is not None else [])
+    if options.get("requant"):
+        from .requant import requantize
+
+        for rule, (n, b0, b1) in requantize(lm, options["requant"]).items():
+            log.info("qwen4: requantized %d modules (%s): %.2f -> %.2f GiB", n, rule, b0 / 2**30, b1 / 2**30)
     if fast:
         # as oMLX after materializing: each MoE layer's routed gate and up experts regrouped into one gate_up_proj
         # (bit-exact; 2 expert launches a layer instead of 3, and the layout its fused routed-expert decode needs)
@@ -174,6 +179,12 @@ def load(model_path, options):
 
         log.info("qwen4: MoE gate/up fused in %d layers", apply_moe_gate_up_fusion(model))
         apply_kernel_patches(model)
+    if options.get("ple_fast", True):
+        # oMLX's SSD-backed n-gram table, read with one vectorized gather per file instead of per-row madvise and
+        # per-shard copies (same bytes; decode +5% at 1 request, +10% at 8 on an M4 Max). See ple_fast.py.
+        from . import ple_fast
+
+        ple_fast.install()
     log.info("qwen4: %d layers (%d linear-attention), %.2f GiB resident", len(lm.model.layers),
              sum(1 for l in lm.model.layers if getattr(l, "is_linear", False)), mx.get_active_memory() / 2**30)
     if mtp is not None:
