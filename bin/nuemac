@@ -123,6 +123,7 @@ cmd_models() {
   for f in "$SRC"/models/*.conf; do
     ( . "$f"
       s="available"; installed && s="installed"; [ "$MODEL_KEY" = "$a" ] && s="$s*"
+      [ -z "${EXPERIMENTAL:-}" ] || s="experimental"
       printf "%-18s %-10s %-9s %s\n" "$MODEL_KEY" "$s" "$(awk -v b="$MODEL_BYTES" 'BEGIN{printf "%.1f GB", b/1e9}')" "$MODEL_LABEL" )
   done
   echo "(* active)  details: docs/supported-models.md"

@@ -2,6 +2,73 @@
 
 Speeds are from `nuemac bench`: a base Mac mini M4 (10-core GPU, 16 GB) at 96K context unless a line says otherwise.
 
+## Unreleased: Qwen4-35B-A3B family (experimental)
+
+- New family `qwen4` for `qwen4_moe` (Qwen4-35B-A3B): oMLX's vendored model code (its Qwen3.8 Flash-Next path)
+  adapted to the engine. Text only, one request at a time. The model's own caches; snapshots trim the QSA K/V caches
+  and keep references to the linear-attention state. Prefill projects only the last position (248K-entry
+  vocabulary). Qwen tool calls are parsed with mlx-vlm's qwen3_coder parser, and the open `<think>` the prompt ends
+  with is passed on.
+- `models/qwen4-35b-a3b-oq6e.conf`: mlx-community's oQ6e build, pinned. Needs a 64 GB Mac and oMLX 0.8.5 + xgrammar
+  (manual setup; the installer doesn't do it yet).
+- Mac Studio M4 Max 64 GB: 78.4 tok/s decode, prefill 641/613 tok/s at 4K/16K, needle found at 32K, quality check
+  12/12. Against Sushi's Qwen3.8-Flash-Next 3bpw with MTP on the same Mac: prose 81.4 vs 63.2, code 81.1 vs 95.3, JSON
+  79.4 vs 105.9, and 68.1 vs 56.4 tok/s after a 24K-token prompt.
+  [Recipe](docs/recipes/qwen4-35b-a3b.md).
+- The family applies oMLX's load-time kernel patches for this model family, as oMLX's own server does: fused Gated
+  DeltaNet decode prework, the MoE router / routed-decode / weighted-sum kernels, chunked GDN prefill and the
+  256-dim attention kernels (A8 prefill stays off). Decode 78.4 -> 88.1 tok/s; same client: prose 91.0, code 91.1,
+  JSON 89.4, 83.0 after a 24K prompt. Quality check 12/12, needle found at 32K.
+- `--ple mmap|resident`: where the n-gram embedding table lives. `resident` decodes ~6% faster for ~17 GB more
+  memory; the default keeps it memory-mapped, leaving that memory for conversations.
+- The family fuses the MoE gate and up projections at load (oMLX's `moe_gate_up_fusion`), which the fused routed-expert
+  decode kernel needs to engage. Decode 88.1 -> 101.8 tok/s; same client: prose 104.1, code 104.0, JSON 101.6, 92.5
+  after a 24K prompt.
+- Faster prompt reading on big Macs: a family can keep a pool of freed buffers between prompt chunks instead of
+  clearing it after each one (`PREFILL_POOL_GB`, `--prefill-pool-gb`), and choose its chunk size when nothing else
+  is decoding (`PREFILL_CHUNK_ALONE`). Only with a GPU limit of 20 GiB or more; the pool is taken out of the cache
+  budget. qwen4 uses 4 GiB and 2048-token chunks: prefill 641/613 -> 804/752 tok/s at 4K/16K, first token after a
+  24K prompt 41 -> 28.4 s (Sushi: 36 s), after a 32K prompt 57 -> 42 s. Other families and 16 GB Macs are unchanged.
+- MTP drafts: `--draft auto` (the new default) drafts with the checkpoint's own MTP head where the family has one,
+  else copies from the context as before; `--draft mtp|copy|off`, `--mtp-depth N` (default 1). qwen4 uses oMLX's
+  Lightning MTP head and its speculative-cache rollback; one request decoding alone verifies the pending token and
+  the head's draft in one pass. Same client: prose 104.1 -> 115.5, code 104.0 -> 128.5, JSON 101.6 -> 137.8, 92.5 ->
+  105.8 after a 24K prompt; bench decode 113.1 tok/s, quality check 12/12, needle found at 32K. The head adds
+  0.66 GiB. Greedy replies can differ from plain decode at bf16 near-ties (top-2 logit gap 0.0-0.4).
+- Concurrent requests for qwen4: a family can keep a persistent decode batch (`decode_batch`) instead of per-step
+  batch views (`batch_cache`, as inkling2 does). qwen4's is one left-padded batch of oMLX's batched caches: a
+  request joining is merged in, one leaving (finished, paused, or decoding alone with MTP) is extracted back into its
+  own caches, so a step with the same requests copies nothing. The engine keeps the longest requests out of the
+  batch when padding them to the longest row would not fit in free memory. 64 GB M4 Max, 400-token replies: 1 / 4 / 8
+  requests at once 108 / 196 / 256 tok/s in all (one at a time before: 108 / 102 / 100; oMLX's server 108 / 224 /
+  293); first token with 8 at once 14.4 -> 0.8 s. Batched rows agree with decoding alone on 95.6-95.8% of next
+  tokens, every disagreement at a top-2 logit gap under 0.9 (median gap 3.5). One request alone: unchanged.
+- Fused sampling kernel for batched decode (`engine/nuekernels/sample.py`): one Metal launch samples every row of a
+  step (temperature, top-p, min-p, top-k per row) in place of mlx-lm's per-row sampler chain; greedy is argmax.
+  +4-7% at 8 requests and +7-10% at 16 with temperature sampling. `NUEMAC_SAMPLE_KERNEL=0` falls back to mlx-lm.
+  The HTTP listen backlog is 128 (was 5: a burst of 16 clients' connects was reset). `NUEMAC_PROFILE=1` logs a
+  per-step timing breakdown.
+- qwen4 reads the n-gram embedding table with one vectorized gather per file (same bytes, bit-identical output):
+  decode +4-6% at 1 request, +5% at 8 through the server. `NUEMAC_PLE_FAST=0` restores oMLX's reader.
+- `models/qwen4-35b-a3b-oq4e.conf`: mlx-community's oQ4e build (4-bit experts), pinned. Against oQ6e: perplexity
+  7.052 vs 7.047, KL 0.056, top-1 agreement 90.0%; decode +13% for one request and +25% at 8.
+- 8-bit K/V cache for qwen4, the default (`--kv-bits 8`; `--kv-bits 16` for bf16): the attention layers' K/V as
+  8-bit codes with the indexer kept in bf16, 14.5 KB a token against 31.3, so the 21 GiB cache budget holds ~1.56M
+  tokens instead of ~720K. A decode batch keeps each row's K/V unpadded in one pool per layer. Three Metal kernels
+  (`engine/nuekernels/qsa8.py`: attend, index_scores, gather_dequant; `NUEMAC_QSA8_KERNEL=0` for the MLX route)
+  decode straight from the 8-bit codes: 16 rows 1K-30K 306 -> 421 tok/s; through the server 1 / 8 / 16 requests
+  129 / 346 / 405 tok/s. KL against the bf16 cache <= 0.018. `python -m nuekernels.test_qsa8` checks the kernels.
+- Tool-call arguments are typed from the request's tool schemas (integers, arrays and objects no longer arrive as
+  strings); a value that doesn't convert falls back to the untyped parse.
+- `--api-key-env NAME`: the server requires the key in that environment variable (`Authorization: Bearer` or
+  `x-api-key`, constant-time compare) on every route but `/health`. The key is never on the command line.
+- qwen4 maps the reasoning efforts OpenAI-style clients send onto the four its renderer knows (`none` -> off,
+  `minimal` -> low, `medium` -> high, `max` -> xhigh; `enable_thinking: false` -> off) instead of failing.
+- Bake-off against Sushi's Qwen3.8-Flash-Next 3bpw on a second identical Mac Studio, same harness at the same time:
+  same quality (QA 12/12 both, reasoning 28/28 both, coding 10/12 vs 11/12, tool calls 18/18 vs 12/12, two-hop recall
+  at 99K both), ~2.2x faster end to end (394 vs 863 s for 66 requests). Tech Guard's Mac Studio now serves it in
+  place of Sushi. [Results](results/2026-12-05-qwen4-vs-sushi-bakeoff/).
+
 ## 0.7.3 - 2026-11-23: room for macOS on 16 GB Macs
 
 - The engine plans its memory within RAM minus 3 GiB (`--mem-headroom-gb`), not just the GPU limit. GPU memory is

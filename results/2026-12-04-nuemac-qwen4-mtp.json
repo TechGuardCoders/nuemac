@@ -1,0 +1,4 @@
+{"model":"qwen4-35b-a3b-oq6e","label":"Qwen4-35B-A3B (oQ6e MLX, 64 GB Macs)","file":"mlx-community/Qwen4-35B-A3B-oQ6e-mtp@4d0d781bd280aa98bddad170406e1837d10f01ce","engine":"nuemac 0.7.3 qwen4 on oMLX 0.8.5","args":"ctx 262144",
+ "machine":{"chip":"Apple M4 Max","gpu_cores":"40","ram_gb":64,"macos":"27.2.1"},
+ "decode_tok_s":113.08,"decode_runs":"110.9 112.5 113.1 114.1 115.4","prefill":[{"tokens":4093,"tok_s":801.2},{"tokens":16375,"tok_s":747.0}],"depth":{"tokens":32802,"prefill_tok_s":782.5,"ttft_s":42,"decode_tok_s":83.6,"needle":"pass"},
+ "qa":"12/12","mem_free_pct":"52%","date":"2026-12-04T12:12:54Z"}
