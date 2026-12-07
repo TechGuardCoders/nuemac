@@ -275,6 +275,7 @@ bench/                           the benchmark (curl + plutil, no Python)
 docs/supported-models.md         what runs, on what, with which limits
 docs/recipes/                    one page per model, plus how to add a family
 results/                         raw benchmark JSON behind every number above
+tests/                           HTTP error, OOM recovery, and memory tests without a GPU: python3 -m unittest discover tests
 ```
 
 ## Credits

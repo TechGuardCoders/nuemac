@@ -370,7 +370,10 @@ def vision_ready(model):
 
 
 def _small_gpu():
-    return mx.device_info()["max_recommended_working_set_size"] < 20 * 2**30
+    info = mx.device_info()
+    limit = int(info["max_recommended_working_set_size"])
+    mem = int(info.get("memory_size", 0)) or limit
+    return limit < 20 * 2**30 or mem <= 24 * 2**30
 
 
 def _quantize_tower(tower, bits):

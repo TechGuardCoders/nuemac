@@ -2,6 +2,13 @@
 
 Speeds are from `nuemac bench`: a base Mac mini M4 (10-core GPU, 16 GB) at 96K context unless a line says otherwise.
 
+## 0.7.4 - 2026-12-07: real HTTP errors, OOM recovery, and 24 GB wired-limit safety
+
+- **Errors are real HTTP errors:** A streaming request that fails before producing output (e.g. Metal `Insufficient Memory`) now returns HTTP `503` (`"code": "out_of_memory"`), `400` for `ContextFull` / `BadRequest`, or `500` otherwise, instead of sending `200 OK` and `[error: ...]` as assistant text — so proxies like LiteLLM retry and fail over cleanly. Failures after streaming starts end with `data: {"error": {...}}` and no `[DONE]`. Keep-alive connections reset per-request response state.
+- **No permanent OOM wedge:** When an engine step fails (`_recover_after_error`), Nuemac now evicts all idle prompt-reuse caches (`self.idle`, clearing both `.cache` and `.snap`), releases any lazy vision tower, and calls `mx.clear_cache()`. Previously `self.idle` stayed pinned in GPU memory after a Metal OOM, causing every subsequent request to fail until restart. Cache evictions in `_admit`, `_grow`, and `_finish` also clear `.cache` and `.snap` explicitly.
+- **24 GB Macs stay memory-tight even with raised `iogpu.wired_limit_mb`:** Raising `iogpu.wired_limit_mb` to `>= 20 GiB` on a 24 GB Mac no longer flips auto-tuning into 32+ GB mode (`prefill_chunk_alone` 256 -> 1024, MLX cache pool 128 -> 512 MB, resident bf16 vision tower `+607 MiB`), so the higher wired limit actually provides OOM headroom instead of being consumed back by peak prefill allocations. 32 GB+ Macs are unchanged.
+- Added unit tests in `tests/test_server_errors.py` covering HTTP error statuses, SSE error events, OOM idle-cache eviction, and tight-memory detection across 16/24/32/64 GB Macs.
+
 ## Unreleased: Qwen4-35B-A3B family (experimental)
 
 - New family `qwen4` for `qwen4_moe` (Qwen4-35B-A3B): oMLX's vendored model code (its Qwen3.8 Flash-Next path)

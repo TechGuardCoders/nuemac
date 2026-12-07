@@ -42,8 +42,15 @@ from nuekernels.sample import Sampler, available as sample_kernel_ok, sample_ste
 
 PROFILE = os.environ.get("NUEMAC_PROFILE") == "1"
 
-__version__ = "0.7.3"
+__version__ = "0.7.4"
 log = logging.getLogger("nuemac")
+
+
+def _tight_memory(limit, mem):
+    """True on 16-24 GiB Macs (or any Mac with a GPU limit below 20 GiB). Raising iogpu.wired_limit_mb >= 20 GiB
+    on a 24 GiB Mac is meant to add OOM headroom, not trigger +2.5 GiB of aggressive prefill/cache/vision
+    allocations (1024-token chunks, 512 MB MLX cache pool, resident bf16 vision tower) that consume it back."""
+    return limit < 20 * 2**30 or (mem > 0 and mem <= 24 * 2**30)
 
 BANDS = (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288)
 
@@ -195,10 +202,11 @@ class Engine:
         options = options or {}
         info = mx.device_info()
         self.limit = int(info["max_recommended_working_set_size"])
-        small = self.limit < 20 * 2**30
+        mem = int(info.get("memory_size", 0)) or self.limit
+        small = _tight_memory(self.limit, mem)
         mx.set_wired_limit(self.limit)
-        # Freed buffers MLX keeps for reuse stay in memory (wired) and aren't in the peak figures. On a 16 GB Mac
-        # 512 MB of them squeezed macOS into swap; 128 MB keeps the reuse that matters.
+        # Freed buffers MLX keeps for reuse stay in memory (wired) and aren't in the peak figures. On 16-24 GB Macs
+        # 512 MB of them squeezed macOS into swap or pushed tight wired limits over OOM; 128 MB keeps the reuse that matters.
         mx.set_cache_limit((128 if small else 512) * 2**20)
         self.family = for_model(model_path)
         # While a prompt is read, a family may keep a bigger pool of freed buffers between chunks instead of clearing
@@ -225,8 +233,7 @@ class Engine:
         # prompt ran out of GPU memory, so "auto" (<= 0) keeps 256 below a 20 GiB GPU limit.
         alone = int(options.get("prefill_chunk_alone", 0))
         if alone <= 0:
-            alone = (getattr(self.family, "PREFILL_CHUNK_ALONE", 1024) if self.limit >= 20 * 2**30
-                     else prefill_chunk)
+            alone = (prefill_chunk if small else getattr(self.family, "PREFILL_CHUNK_ALONE", 1024))
         self.chunk_alone = max(prefill_chunk, alone)
         self.family_hint("prefill_chunk", self.chunk_alone)
         self.slots = max(1, int(options.get("slots", 4)))
@@ -249,7 +256,6 @@ class Engine:
         # macOS can't page out, and on a 16 GB Mac (limit 14.5 GB) it was left ~1.5 GB: logged-in apps ran from
         # swap and prompts stalled for a minute at a time. The engine now plans total use <= RAM - headroom (3 GiB
         # by default; on 24 GB+ Macs that is already the GPU limit, so nothing changes there).
-        mem = int(info.get("memory_size", 0)) or self.limit
         headroom = float(options.get("headroom_gb", -1))
         if headroom < 0:
             headroom = 3.0
@@ -342,7 +348,10 @@ class Engine:
             cand = self._peek_reusable(req) if req.cache_prompt else None
             new_bytes = self._bytes(need) - (self._bytes(cand.max_len) if cand is not None else 0)
             while self._in_use() + new_bytes > self.budget and [r for r in self.idle if r is not cand]:
-                self.idle.remove([r for r in self.idle if r is not cand][0])
+                evicted = [r for r in self.idle if r is not cand][0]
+                self.idle.remove(evicted)
+                evicted.cache = None
+                evicted.snap = None
                 mx.clear_cache()
             if self._in_use() + new_bytes > self.budget and (self.prefilling or self.decoding):
                 return                              # wait for a running sequence to finish
@@ -574,7 +583,9 @@ class Engine:
             need = band_for(min(len(r.tokens) + self.GROW_MARGIN + 1, r.want), self.ctx)
             others = [x for x in self.decoding + self.prefilling if x is not r and not x.paused]
             while self._in_use() + self._bytes(need) > self.budget and self.idle:
-                self.idle.pop(0)
+                evicted = self.idle.pop(0)
+                evicted.cache = None
+                evicted.snap = None
                 mx.clear_cache()
             if self._in_use() + self._bytes(need) > self.budget and others:
                 if not r.paused:
@@ -701,10 +712,40 @@ class Engine:
         if req.cache_prompt and req.cache is not None and self.keep:
             self.idle.append(req)
             while len(self.idle) > self.keep:
-                self.idle.pop(0)
+                evicted = self.idle.pop(0)
+                evicted.cache = None
+                evicted.snap = None
         else:
             req.cache = None
+            req.snap = None
         req.events.put(("done", req.out, self._stats(req, finish)))
+        mx.clear_cache()
+
+    def _recover_after_error(self, e):
+        """Fail in-flight requests and drop all cached GPU memory (including idle prompt-reuse caches and any
+        lazy vision tower) so a Metal OOM never leaves the engine permanently wedged."""
+        if self.dec_seq is not None:
+            try:
+                self.decoder.end()
+            except Exception:  # noqa: BLE001
+                pass
+            self.dec_seq = None
+        if self.group is not None:
+            self.group.rows, self.group.cache = [], None
+        for r in self.prefilling + self.decoding:
+            r.cache = None
+            r.snap = None
+            r.events.put(("error", e))
+        self.prefilling, self.decoding = [], []
+        for r in self.idle:
+            r.cache = None
+            r.snap = None
+        self.idle = []
+        if hasattr(self.family, "release_vision"):
+            try:
+                self.family.release_vision(self.model)
+            except Exception:  # noqa: BLE001
+                pass
         mx.clear_cache()
 
     # -- the loop -------------------------------------------------------------------------------------------------
@@ -729,19 +770,7 @@ class Engine:
                     self._decode_step()
             except Exception as e:  # noqa: BLE001  fail the requests in flight, keep serving
                 log.exception("engine step failed")
-                if self.dec_seq is not None:
-                    try:
-                        self.decoder.end()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    self.dec_seq = None
-                if self.group is not None:
-                    self.group.rows, self.group.cache = [], None
-                for r in self.prefilling + self.decoding:
-                    r.cache = None
-                    r.events.put(("error", e))
-                self.prefilling, self.decoding = [], []
-                mx.clear_cache()
+                self._recover_after_error(e)
 
 
 def sampler_from(body):
@@ -834,6 +863,23 @@ def timings(stats):
 
 class BadRequest(Exception):
     pass
+
+
+OUT_OF_MEMORY = ("insufficient memory", "outofmemory", "out of memory", "unable to allocate", "metal::malloc")
+
+
+def api_error(e):
+    """(HTTP status, OpenAI-style error body) for a failed request. Running out of GPU memory (Metal's "Insufficient
+    Memory", an MLX allocation that failed) is a 503: the same request can work later or on another server, so
+    clients and proxies retry or fail over instead of taking the error as the model's answer."""
+    if isinstance(e, ContextFull):
+        return 400, {"error": {"message": str(e), "type": "exceed_context_size_error"}}
+    if isinstance(e, BadRequest):
+        return 400, {"error": {"message": str(e), "type": "invalid_request_error"}}
+    msg = f"{type(e).__name__}: {e}"
+    if isinstance(e, MemoryError) or any(k in str(e).lower() for k in OUT_OF_MEMORY):
+        return 503, {"error": {"message": msg, "type": "server_error", "code": "out_of_memory"}}
+    return 500, {"error": {"message": msg, "type": "server_error"}}
 
 
 MAX_IMAGE_BYTES = 20 * 2**20
@@ -971,6 +1017,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(404, {"error": {"message": "not found"}})
 
     def do_POST(self):
+        self._started = self._streaming = False     # per request: a keep-alive connection reuses the handler
         if not self._authorized():
             return None
         try:
@@ -983,16 +1030,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self.completion(body)
             if path in ("/v1/chat/completions", "/chat/completions"):
                 return self.chat(body)
-        except ContextFull as e:
-            return self._json(400, {"error": {"message": str(e), "type": "exceed_context_size_error"}})
-        except BadRequest as e:
-            return self._json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
         except Exception as e:  # noqa: BLE001  answer with an error instead of dropping the connection
-            log.exception("request failed")
-            if not getattr(self, "_started", False):
-                return self._json(500, {"error": {"message": f"{type(e).__name__}: {e}", "type": "server_error"}})
+            code, err = api_error(e)
+            if code >= 500:
+                log.exception("request failed")
+            if not self._started:
+                return self._json(code, err)
+            if self._streaming:                     # a stream already under way ends with an error event
+                self._sse_error(err)
             return None
         return self._json(404, {"error": {"message": "not found"}})
+
+    def _sse_error(self, err):
+        """End a started stream with an OpenAI-style error event (no [DONE]): clients raise it as an error rather
+        than keep the partial reply as a finished answer."""
+        try:
+            self.wfile.write(f"data: {json.dumps(err)}\n\n".encode())
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     # llama-server style raw completion (used by the bench)
     def completion(self, body):
@@ -1029,17 +1085,44 @@ class Handler(BaseHTTPRequestHandler):
         cid = "chatcmpl-" + uuid.uuid4().hex[:24]
         created = int(time.time())
         parts = {"reasoning": [], "content": []}
-        state = {"broken": False}
+        state = {"broken": False, "open": False}
 
-        def send_chunk(delta, finish=None):
-            obj = {"id": cid, "object": "chat.completion.chunk", "created": created,
-                   "model": MODEL_ID,
-                   "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        def write(data):
             try:
-                self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode())
+                self.wfile.write(data)
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 state["broken"] = True
+
+        def chunk(delta, finish=None):
+            obj = {"id": cid, "object": "chat.completion.chunk", "created": created,
+                   "model": MODEL_ID,
+                   "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+            return f"data: {json.dumps(obj)}\n\n".encode()
+
+        def open_stream():
+            """The 200 and the role chunk go out with the first output, not before the prompt is read: a request
+            that fails before then (out of memory reading the prompt, context full) gets a real error status."""
+            if state["open"]:
+                return
+            state["open"] = True
+            self._started = self._streaming = True
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError):
+                state["broken"] = True
+            self.close_connection = True
+            if not state["broken"]:
+                write(chunk({"role": "assistant", "content": ""}))
+
+        def send_chunk(delta, finish=None):
+            open_stream()
+            if not state["broken"]:
+                write(chunk(delta, finish))
 
         req = None
 
@@ -1067,15 +1150,6 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             return True
 
-        if stream:
-            self._started = True
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.close_connection = True
-            send_chunk({"role": "assistant", "content": ""})
         req = Request(ids, max(1, max_tokens), sampler_from(body),
                       cache_prompt=bool(body.get("cache_prompt", True)), on_token=on_token, images=images)
         ENGINE.submit(req)
@@ -1091,9 +1165,10 @@ class Handler(BaseHTTPRequestHandler):
                 st = rest[1]
             else:
                 e = rest[0]
-                if not stream:
-                    raise e
-                send_chunk({"content": f"[error: {e}]"}, "length")
+                if not state["open"]:
+                    raise e                         # nothing sent yet: do_POST answers with an error status
+                log.warning("stream ended by an error after it started: %s", e)
+                self._sse_error(api_error(e)[1])
                 return
         fin = parser.finalize()
         if fin.visible_text:
@@ -1112,11 +1187,9 @@ class Handler(BaseHTTPRequestHandler):
             obj = {"id": cid, "object": "chat.completion.chunk", "created": created,
                    "model": MODEL_ID, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
                    "usage": usage, "timings": timings(st)}
-            try:
-                self.wfile.write(f"data: {json.dumps(obj)}\n\ndata: [DONE]\n\n".encode())
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            open_stream()                           # a reply with no visible text still gets its 200 and role chunk
+            if not state["broken"]:
+                write(f"data: {json.dumps(obj)}\n\ndata: [DONE]\n\n".encode())
             return
         msg = {"role": "assistant", "content": "".join(parts["content"]).strip()}
         reasoning = "".join(parts["reasoning"]).strip()
