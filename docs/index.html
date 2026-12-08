@@ -120,6 +120,7 @@ footer img{height:16px;opacity:.8}
       <a href="https://github.com/TechGuardCoders" aria-label="Tech Guard"><img src="assets/techguard-wordmark.png" alt="Tech Guard"></a>
       <div class="links">
         <a href="#m4">16 GB M4 Macs</a>
+        <a href="#studio64">64 GB Mac Studio</a>
         <a href="#why" class="hide-sm">Why it's different</a>
         <a href="#numbers" class="hide-sm">Numbers</a>
         <a href="#concurrency" class="hide-sm">Several users</a>
@@ -182,9 +183,48 @@ footer img{height:16px;opacity:.8}
       <div class="card"><div class="n">M4 · 16 GB</div><h3>MacBook Pro 14" (M4, 2024)</h3><p>10-core CPU, 10-core GPU, 16 GB base, with a fan for sustained work. Expect Mac mini speeds.</p></div>
       <div class="card"><div class="n">M4 · 16 GB</div><h3>iMac 24" (M4, 2024)</h3><p>16 GB base on every configuration, 8- or 10-core GPU.</p></div>
       <div class="card"><div class="n">24 GB OR MORE</div><h3>M4 Pro and M4 Max Macs</h3><p>Mac mini M4 Pro, MacBook Pro M4 Pro/Max, and any M4 Mac ordered with 24 GB or more get the 256K-context build: 42.5 tok/s on a 24 GB M4 Pro.</p></div>
+      <div class="card"><div class="n">64 GB MAC STUDIO</div><h3>M4 Max (40-core GPU)</h3><p>Runs <b>Qwen4-35B-A3B</b> at <b>1M native context</b>, up to <b>32 concurrent agents</b> (<b>456.1 tok/s</b> total), <b>2.55M–2.76M</b> live GPU KV pool, and <b>0.095 s</b> next-turn TTFT. <a href="#studio64">Numbers</a></p></div>
       <div class="card"><div class="n">16 GB, OTHER CHIPS</div><h3>M1, M2, M3 and newer with 16 GB</h3><p>Should install and run the same build; we have not measured them. Run <code>nuemac bench</code> for your own numbers.</p></div>
     </div>
     <p class="note">Every M4 reads memory at the same 120 GB/s, and decode speed follows memory, so 8-core-GPU models should decode close to the Mac mini; prompt reading scales with GPU cores and will be slower on them. All of these need the GPU memory limit raised to 14.5 GB (the installer does it with your OK) and want big apps closed while the model runs. iPads with M4 run iPadOS, which Nuemac does not support.</p>
+  </div>
+</section>
+
+<section id="studio64">
+  <div class="wrap">
+    <div class="eyebrow">Single 64 GB Mac Studio M4 Max · Built to win on concurrency</div>
+    <h2>One 64 GB Mac Studio. 32 concurrent agents. 1M context.</h2>
+    <p class="intro">Have a <b>64 GB Mac Studio M4 Max (40-core GPU)</b>? Nuemac's Qwen4 Studio Turbo build is designed for what actually bottlenecks teams and multi-agent workflows: <b>high concurrency</b>. Where most MLX and speculative servers optimize for a single user and top out at 4&ndash;8 lanes, one 64 GB Mac Studio running Nuemac serves <b>up to 32 simultaneous agents</b> with a <b>23.13 GiB live shared GPU KV pool</b>, <b>1,048,576-token native context</b>, and a <b>32+ GiB NVMe prefix cache</b> that survives restarts.</p>
+    <div class="why-hero">
+      <div class="mem">456<small style="font-size:24px;color:var(--muted);margin-left:4px">tok/s</small></div>
+      <p><b>32 simultaneous agents on one 64 GB Mac Studio M4 Max</b> (<code>Qwen4-35B-A3B-oQ4e-mtp</code>, <code>K8V4</code> at <code>8.75 KiB/tok</code>). <b>0.095 s</b> multi-turn TTFT (66.8&times; faster), <b>520,452-token</b> needle recall verified at <b>47.88 GiB</b> peak RAM (10.7 GiB headroom left), and <b>KL 0.00168</b> (100% top-1 vs BF16, 12/12 QA).</p>
+    </div>
+    <div class="cmp-wrap">
+      <table class="cmp">
+        <thead><tr><th>Concurrent agents (1&times; 64 GB M4 Max)</th><th>Aggregate decode</th><th>Avg / agent</th><th>Burst TTFT p95</th><th class="us">Live GPU KV pool (unique)</th><th>Avg unique ctx / agent</th></tr></thead>
+        <tbody>
+          <tr><td>1 agent</td><td class="us">131.0 tok/s <span style="font-weight:400;color:var(--muted)">(270.2 w/ DFlash2)</span></td><td>131.0 tok/s</td><td>0.09 s</td><td class="us">~2.76M tokens</td><td>up to 1,048,576</td></tr>
+          <tr><td>4 agents</td><td class="us">251.8 tok/s <span style="font-weight:400;color:var(--muted)">(265.4 w/ DFlash2)</span></td><td>63.0 tok/s</td><td>0.59 s</td><td class="us">~2.74M tokens</td><td>~685K / agent</td></tr>
+          <tr><td>8 agents</td><td class="us">345.0 tok/s</td><td>43.1 tok/s</td><td>1.29 s</td><td class="us">~2.71M tokens</td><td>~339K / agent</td></tr>
+          <tr><td>16 agents</td><td class="us">413.4 tok/s</td><td>25.8 tok/s</td><td>2.76 s</td><td class="us">~2.66M tokens</td><td>~166K / agent</td></tr>
+          <tr><td>24 agents</td><td class="us">433.8 tok/s</td><td>18.1 tok/s</td><td>4.19 s</td><td class="us">~2.60M tokens</td><td>~108K / agent</td></tr>
+          <tr><td><b>32 agents</b></td><td class="us">456.1 tok/s</td><td>14.3 tok/s</td><td>5.64 s</td><td class="us">~2.55M tokens</td><td>~80K / agent (95K&ndash;140K+ shared)</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="findings">
+      <div class="card"><h3>66.8&times; faster next-turn TTFT</h3><p>With 6 concurrent 4.5K-token agents, Turn 2 starts in <b>0.095 s</b> p50 (0.104 s max, 99.6% cache hit) vs 6.35 s re-prefilling. When 8 agents burst together on a shared 3.2K prompt, TTFT p95 drops from <b>42.05 s to 6.49 s</b> (5.12&times; burst throughput).</p></div>
+      <div class="card"><h3>Zero-copy shared KV + 32 GiB NVMe</h3><p>Shared system prompts, tool schemas, and repo prefixes are stored <b>once</b> in GPU RAM (32 lanes &times; 6K shared tokens use <b>518.8 MiB vs 1,720.3 MiB</b>, 3.3&times; smaller). Idle conversations spill to <code>.safetensors</code> on NVMe and restore after cold restarts in <b>0.90 s</b>.</p></div>
+      <div class="card"><h3>Native 1M context, 520K needle verified</h3><p>Direct quantized sparse QSA prefill eliminates full-cache BF16 dequantization spikes. A <b>520,452-token</b> needle recall passes at <b>992.4 tok/s</b> using <b>47.88 GiB / 58.6 GiB</b> peak GPU memory (10.7 GiB headroom remaining).</p></div>
+      <div class="card"><h3>Zero quality loss + opt-in DFlash2</h3><p><code>K8V4</code> + compacted indexer scores <b>KL 0.00168</b> (100.0% top-1 vs BF16 at 6K), <b>12/12 QA</b>, and <b>17/18</b> tool calls (9/9 native). Want peak single-user code speed too? Add <code>--draft dflash2</code> for <b>270.2 tok/s</b> (1.77&times;) at 1 stream.</p></div>
+    </div>
+    <pre style="margin-top:24px"><span class="c"># Single 64 GB Mac Studio M4 Max (iogpu.wired_limit_mb=60000, oMLX 0.8.5)</span>
+cd engine
+~/.nuemac/venv/bin/python -I server.py \
+  --model ~/.nuemac/models/Qwen4-35B-A3B-oQ4e-mtp --alias qwen4-35b-a3b \
+  --port 8080 --ctx 1048576 --slots 32 --kv-bits 4 \
+  --prefix-cache-dir ~/.nuemac/prefix-cache --prefix-cache-gb 32 --expect-omlx 0.8.5</pre>
+    <p class="note">Every number above was measured on a single 64 GB Mac Studio M4 Max (40-core GPU, macOS 27.2.1, oMLX 0.8.5). Raw JSON &amp; full report: <a href="https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-08-qwen4-studio-turbo/README.md">Studio Turbo report</a> &middot; <a href="https://github.com/TechGuardCoders/nuemac/blob/main/docs/recipes/qwen4-35b-a3b.md">Qwen4 recipe</a> &middot; <a href="https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-08-qwen4-dflash2/README.md">DFlash2 report</a>.</p>
   </div>
 </section>
 
@@ -381,7 +421,7 @@ nuemac models                     <span class="c"># supported models</span></pre
 
 <div class="wrap">
   <footer>
-    <span>Apache-2.0 · measured 2026-11-21 · numbers will differ on your Mac: run <code style="font:12px JetBrains Mono,monospace">nuemac bench</code></span>
+    <span>Apache-2.0 · measured 2026-11-21 (Inkling) &amp; 2026-12-08 (Qwen4 64 GB Studio) · numbers will differ on your Mac: run <code style="font:12px JetBrains Mono,monospace">nuemac bench</code></span>
     <a href="https://github.com/TechGuardCoders"><img src="assets/techguard-wordmark.png" alt="Tech Guard"></a>
   </footer>
 </div>

@@ -294,20 +294,31 @@ Measured head-to-head on two identical Mac Studio M4 Max (40-core GPU, 64 GB, `o
 - **Images:** the vision tower is dropped at load.
 - **Installer:** add an oMLX 0.8.5 + xgrammar route. Today's setup is manual.
 
-## How to run it
+## How to run it (single 64 GB Mac Studio M4 Max)
 
 Use a uv venv with oMLX 0.8.5 (`uv pip install 'omlx @ git+https://github.com/jundot/omlx.git' xgrammar`). Download
-the pinned files in the oQ4e conf, then:
+the pinned files in `models/qwen4-35b-a3b-oq4e.conf`, raise the GPU wired limit (`sudo sysctl iogpu.wired_limit_mb=60000`),
+then launch with full **1M context**, **32 concurrent slots**, **`K8V4`** (`8.75 KiB/tok`), and the **32 GiB RAM + NVMe
+prefix cache**:
 
 ```bash
 cd nuemac/engine
-~/.nuemac/venv/bin/python -I server.py --model ~/.nuemac/models/Qwen4-35B-A3B-oQ4e-mtp \
-  --alias qwen4-35b-a3b --port 8421 --ctx 262144 --slots 16 --expect-omlx 0.8.5
+~/.nuemac/venv/bin/python -I server.py \
+  --model ~/.nuemac/models/Qwen4-35B-A3B-oQ4e-mtp \
+  --alias qwen4-35b-a3b \
+  --port 8080 \
+  --ctx 1048576 \
+  --slots 32 \
+  --kv-bits 4 \
+  --prefix-cache-dir ~/.nuemac/prefix-cache \
+  --prefix-cache-gb 32 \
+  --expect-omlx 0.8.5
 ```
 
-It needs a 64 GB Mac with the GPU wired limit at 52 GB or more (the numbers on this page are at 60,000 MB:
-`sudo sysctl iogpu.wired_limit_mb=60000`). Stop any other model server first. Check the kernels without a model with
-`cd engine && python -m nuekernels.test_qsa8`, and the server with `nuemac qa`.
+It needs a 64 GB Mac with the GPU wired limit at 52 GB or more (all numbers on this page are at `60000` MB:
+`sudo sysctl iogpu.wired_limit_mb=60000`). Stop any other model server first. For low-concurrency solo coding
+(`1–4` streams), add `--draft dflash2 --draft-model ~/.nuemac/models/Qwen4-35B-A3B-Dflash2` for up to `270.2 tok/s`.
+Check the kernels without a model with `cd engine && python -m nuekernels.test_qsa8`, and the server with `nuemac qa`.
 
 ## As a server for other machines
 
