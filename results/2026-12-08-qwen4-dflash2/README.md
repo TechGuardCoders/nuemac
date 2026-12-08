@@ -121,3 +121,50 @@ Ground-truth E2E `DecodeBatch` (`R = 16, k = 0`): **`38.92 ms`** (`411.1 tok/s`;
 | 16 | 288,344 | 16,117 | **33.90** | 34.20 | 56.69 | 164.15 s | 442.86 s | 475.38 s |
 
 **Important harness note on cold `agent_mix`:** Sending 16 cold 2K–30K prompts simultaneously (~288K prompt tokens) spends **~80–90% of wall time in prefill** (`TTFT p95 = 443 s` vs `wall_max = 475 s`), so short-prompt requests finish decoding before long-prompt requests even emit token 1 (only ~2–4 lanes overlap in decode). For Phases 1–3 gate evaluation, we should measure **both** cold `agent_mix` (for TTFT + mixed prefill/decode end-to-end) and **warm-prefix / steady-state 16-lane agent decode** (pre-warmed 2K–30K prompts followed by simultaneous `T=1.0`, `reasoning_effort=high`, tool-attached replies, where baseline decode is `~411 tok/s`), so decode gains at 16 concurrent lanes are not masked by 440 s of cold prefill.
+
+---
+
+## 5. Phases 1–3 End-to-End Build, Verification & Studio 1 vs Studio 2 Head-to-Head
+
+### Implementation Summary
+- **Draft & Target Capture (`engine/families/qwen4/dflash2.py`):** Exact 5-layer `DFlash2DraftModel` (`RadixArk/Qwen4-35B-A3B-Dflash2`, Apache-2.0, `0.75 GB` BF16) with dynamic 2-tap group-16 `attention_conv`/`mlp_conv`, 2048-token sliding `DraftKV`/`BatchedDraftKV`, shared target `embed_tokens`/`lm_head`, and rank-256 top-16 bigram `candidate_selector`. Captures `layers[20, 24, 28, 32, 36]["attn_hyper_connection"]` (`mixed`).
+- **Batched Verify Kernels (1–16 lanes):**
+  - `engine/nuekernels/gdn_verify.py`: Fused Metal `gdn_verify_scan` (`max_err = 1.2e-4`), `gdn_commit_prefix` (bit-exact `0.0`), and deferred `gdn_commit_and_verify` (`0.596 ms/layer = 17.89 ms` across 30 GDN layers at `L=16, W=8`, zero 7.7 GiB tape).
+  - `engine/nuekernels/qsa8.py` + `engine/families/qwen4/q8kv.py`: Right-aligned per-lane indexer bank with O(1) `trim_per_row(drops)` and GQA-8 KV-shared `attend_verify` Metal kernel (`max_err = 1.2e-4`, `1.565 ms/layer` at `L=16, W=8, 2K keys`).
+  - `engine/nuekernels/sample.py`: Fused Metal `eval_filtered_prob`, `sample_residual_sparse_q` (0 MiB FP32 vocab buffer; 20,000-sample TVD `0.0113 < 0.0447`), and radix `top16_rows` (`2.39 ms` vs `9.43 ms` `mx.argpartition`).
+  - `SwitchGLU` verify wrapper (`dflash2.py`): flattens `(B, S, D) -> (R, 1, D)` (avoiding oMLX's `1 < S <= 16` bailout, saving `58.9 ms/step` at `R=128`) and pads `50 <= R < 128` to `128` to trigger MLX's tiled grouped-GEMM (`1.27×–1.98×` MoE speedup).
+- **Adaptive Controller & Telemetry (`AdaptiveKController`, `GET /status`):** Cost-table + online EMA + pre-draft `k=0` skip gate (with 12-step periodic probes) + `--draft dflash2`, `--draft-model`, `--dflash2-k`.
+
+### Verification Results (Studio 2 M4 Max 64 GB)
+- **Unit & kernel tests:** `tests/test_server_errors.py` **16/16 PASS**; `engine/nuekernels/test_qsa8.py` **PASS**; `engine/nuekernels/test_dflash_kernels.py` **PASS**; `engine/families/qwen4/test_dflash2.py` **ALL PASS** (per-lane rollback `KL <= 0.0058` with `top1_match = True`, greedy equivalence at `L = 1, 4, 8, 16` with 4 mid-run lane cancellations).
+- **Capture & acceptance sanity:** `MBPP-5` `AL = 7.41 / 8.0` (`290.8 tok/s`); `MBPP-20` `AL = 7.16` (`276.5 tok/s`); `MT-20` `AL = 2.86` (matches model card `3.01`).
+- **Live server quality (`:8421`):** `nuemac qa` **12/12 PASS**; bake-off tool-call suite (`PARTS=tools REPS=3`) **18/18 PASS** (`0` errors, `0` cutoffs, median `0.7 s`).
+- **Synthetic uniform-code steady-state decode (fixed `k=5`, `AL ≈ 6.0`):** `L=1`: `244.5 tok/s` (`24.5 ms`), `L=4`: `439.4 tok/s` (`54.6 ms`), `L=8`: `520.3 tok/s` (`92.3 ms`), `L=16`: **`655.8 tok/s`** (`146.4 ms` vs `475 tok/s` plain `k=0`).
+
+### Head-to-Head: Studio 1 (Baseline Nuemac `0.7.4`) vs Studio 2 (Batched DFlash2)
+Raw data: [2026-12-08-qwen4-dflash2-studio1-vs-studio2.json](../2026-12-08-qwen4-dflash2-studio1-vs-studio2.json), [2026-12-08-qwen4-dflash2-studio2-k7.json](../2026-12-08-qwen4-dflash2-studio2-k7.json). Both Mac Studios are identical M4 Max (40-core GPU, 64 GB, macOS 27.2.1, `oMLX 0.8.5`, `--slots 16 --ctx 262144`). Numbers are decode-window `tok/s` (median of runs, 0 errors):
+
+| Workload | `N` | Studio 1 Baseline (MTP-1 alone / plain batch) | Studio 2 DFlash2 (`--dflash2-k 7`) | Studio 2 DFlash2 (Adaptive `k`) | Faster |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **`splash_comparable`** (5 short code prompts, T=0, effort off) | 1 | 153.0 | **270.2 (`1.77×`)** | 233.1 (`1.52×`) | **Studio 2 DFlash2** |
+| **`pure_code`** (code-only, T=0, effort off, 256 tok) | 1 | 154.3 | **201.3 (`1.30×`)** | 189.9 (`1.23×`) | **Studio 2 DFlash2** |
+| | 4 | 243.6 | **265.4 (`1.09×`)** | 261.6 (`1.07×`) | **Studio 2 DFlash2** |
+| | 8 | **323.4** | 274.6 (`0.85×`) | 313.6 (`0.97×`) | Studio 1 Baseline |
+| | 16 | **368.1** | 291.6 (`0.79×`) | 334.4 (`0.91×`) | Studio 1 Baseline |
+| **`coding_greedy`** (code + explanation, T=0, effort off, 300 tok) | 1 | 146.7 | **161.9 (`1.10×`)** | 151.5 (`1.03×`) | **Studio 2 DFlash2** |
+| | 4 | **251.3** | 235.4 (`0.94×`) | 246.2 (`0.98×`) | Studio 1 Baseline |
+| | 8 | **337.5** | 240.0 (`0.71×`) | 306.0 (`0.91×`) | Studio 1 Baseline |
+| | 16 | **385.4** | 269.8 (`0.70×`) | 352.6 (`0.91×`) | Studio 1 Baseline |
+| **`agent_sampled`** (T=1.0, top-p 0.95, top-k 20, effort high, tools, 400 tok) | 1 | 138.2 | 129.3 (`0.94×`) | **139.8 (`1.01×`)** | Tie |
+| | 4 | **196.2** | 143.2 (`0.73×`) | 183.6 (`0.94×`) | Studio 1 Baseline |
+| | 8 | **236.3** | 156.7 (`0.66×`) | 215.6 (`0.91×`) | Studio 1 Baseline |
+| | 16 | **280.1** | 174.6 (`0.62×`) | 255.1 (`0.91×`) | Studio 1 Baseline |
+| **`short_agents`** (mixed prose+code, T=0, effort low, 400 tok) | 1 | **128.9** | 84.8 (`0.66×`) | 107.5 (`0.83×`) | Studio 1 Baseline |
+| | 4 | **255.8** | 140.5 (`0.55×`) | 224.2 (`0.88×`) | Studio 1 Baseline |
+| | 8 | **346.0** | 150.9 (`0.44×`) | 309.2 (`0.89×`) | Studio 1 Baseline |
+| | 16 | **402.6** | 178.9 (`0.44×`) | 363.8 (`0.90×`) | Studio 1 Baseline |
+
+### Conclusion & M4 Max Roofline Diagnosis
+- **Low concurrency (`N = 1..4`) on code / structured output:** DFlash2 delivers major latency wins (**`270 tok/s` / `1.77×`** on Splash-comparable code, **`201 tok/s` / `1.30×`** on general pure code at `N=1`, **`265 tok/s` / `1.09×`** at `N=4`).
+- **High concurrency (`N = 8..16`) on M4 Max 40-core GPU:** Plain batching (Studio 1) remains faster across diverse real-world concurrent workloads. Even with all custom Metal kernels (`146.5 ms` at `L=16, k=7` vs `33.7 ms` plain `k=0`), M4 Max's compute roofline creates a **`4.35×` step-cost ratio** (`42.8 ms` MoE + `36 ms` GDN + `26 ms` QSA8 + `10 ms` target `lm_head` + `20 ms` draft + `12 ms` commit/overhead), requiring a batch-wide average `AL >= 4.35 tok/cycle` across all 16 lanes simultaneously. Only uniform pure-boilerplate code (`AL ≈ 6.0`, reaching `655.8 tok/s` steady-state) clears `4.35`; mixed coding (`AL ≈ 3.8–4.1`), sampled tool/reasoning agents (`AL ≈ 2.4–3.1`), and mixed prose (`AL ≈ 2.2–2.9`) sit below `4.35` — which is why Splash caps DFlash2 at 8 lanes on the same silicon.
+- **Recommendation:** Keep `--draft auto` defaulting to `mtp` (preserving Studio 1's `385–403 tok/s` 16-lane throughput and async decode pipelining for general/agent fleets), and offer `--draft dflash2 --draft-model <path>` as an explicit opt-in for low-concurrency (`N = 1..4`) code-generation workloads where `1.3×–1.8×` single-stream speed matters most.

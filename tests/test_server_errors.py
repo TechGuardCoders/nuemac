@@ -252,6 +252,82 @@ class OOMRecoveryAndMemory(unittest.TestCase):
         self.assertFalse(server._tight_memory(60 * gib, 64 * gib))
         self.assertTrue(server._tight_memory(18 * gib, 32 * gib))
 
+    def test_dflash2_missing_draft_raises_clean_error(self):
+        orig_for_model = server.for_model
+        orig_dev = getattr(server.mx, "device_info", None)
+        orig_wired = getattr(server.mx, "set_wired_limit", None)
+        orig_cache = getattr(server.mx, "set_cache_limit", None)
+        fake_family = types.SimpleNamespace(
+            NAME="fake",
+            load=lambda path, opts: (object(), object()),
+            dflash2_runner=lambda model, fixed_k=None: None,
+            stop_ids=lambda tok: set(),
+        )
+        server.for_model = lambda p: fake_family
+        server.mx.device_info = lambda: {"max_recommended_working_set_size": 60 * 2**30, "memory_size": 64 * 2**30}
+        server.mx.set_wired_limit = lambda n: None
+        server.mx.set_cache_limit = lambda n: None
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                server.Engine("/tmp/fake", 4096, 256, {"draft": "dflash2"})
+            self.assertIn("dflash2", str(ctx.exception).lower())
+        finally:
+            server.for_model = orig_for_model
+            if orig_dev is not None:
+                server.mx.device_info = orig_dev
+            if orig_wired is not None:
+                server.mx.set_wired_limit = orig_wired
+            if orig_cache is not None:
+                server.mx.set_cache_limit = orig_cache
+
+    def test_dflash2_mid_cycle_cancellation_keeps_other_lanes_running(self):
+        eng = server.Engine.__new__(server.Engine)
+        eng.stop_ids = {99}
+        eng.dec_seq = None
+        eng.decoder = None
+        eng.idle = []
+        eng.prefilling = []
+        eng.waiting = []
+        eng.keep = 0
+        eng.decode_credit = 1.0
+        eng.ctx = 4096
+        eng.budget = 10**12
+        eng.family = types.SimpleNamespace(cache_bytes=lambda m, n: 0)
+        eng.model = object()
+        released = []
+        eng.group = types.SimpleNamespace(release=lambda r: released.append(("group", r)))
+
+        def make_req(cancelled=False):
+            r = server.Request([1, 2], 64, None)
+            r.tokens = [1, 2]
+            r.max_len = 512
+            r.want = 66
+            r.t1 = 1.0
+            r.cancelled = cancelled
+            return r
+
+        reqs = [make_req(cancelled=(i == 3)) for i in range(16)]
+        eng.decoding = list(reqs)
+        eng.dflash2 = types.SimpleNamespace(
+            release=lambda r: released.append(("dflash2", r)),
+            step=lambda step_reqs, grp: [(r, [10, 11], 12, 1, 2) for r in step_reqs],
+        )
+        orig_clear = getattr(server.mx, "clear_cache", None)
+        server.mx.clear_cache = lambda: None
+        try:
+            eng._decode_step()
+            # Cancelled lane 3 finished and released; all other 15 lanes keep decoding cleanly
+            self.assertEqual(len(eng.decoding), 15)
+            self.assertNotIn(reqs[3], eng.decoding)
+            self.assertEqual(reqs[3].events.get_nowait()[0], "done")
+            for i, r in enumerate(reqs):
+                if i != 3:
+                    self.assertEqual(r.out, [10, 11])
+                    self.assertEqual(r.y, 12)
+        finally:
+            if orig_clear is not None:
+                server.mx.clear_cache = orig_clear
+
 
 if __name__ == "__main__":
     unittest.main()

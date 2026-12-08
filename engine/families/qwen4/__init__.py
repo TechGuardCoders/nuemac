@@ -50,11 +50,12 @@ class TextModel:
     them through. model(x, cache=cache) returns logits for every row (draft verification).
     """
 
-    def __init__(self, lm, config, owner=None, kv_bits=16):
+    def __init__(self, lm, config, owner=None, kv_bits=16, dflash2=None):
         self.lm = lm
         self.config = config
         self.owner = owner      # the outer model carries the MTP head; lm only holds a weak reference to it
         self.kv_bits = kv_bits  # 8: the attention layers' K/V is stored 8-bit (q8kv.py)
+        self.dflash2 = dflash2  # DFlash2DraftModel when loaded
 
     def model(self, ids, cache, input_embeddings=None):
         if ids is None:
@@ -219,7 +220,23 @@ def load(model_path, options):
              sum(1 for l in lm.model.layers if getattr(l, "is_linear", False)), mx.get_active_memory() / 2**30)
     if mtp is not None:
         log.info("qwen4: MTP head loaded")
-    return (TextModel(lm, model.config, model if mtp is not None else None, kv_bits),
+
+    draft_mode = options.get("draft", "auto")
+    draft_model = None
+    if draft_mode in ("auto", "dflash2"):
+        explicit = options.get("draft_model") or ""
+        cand_path = Path(explicit) if explicit else (Path(model_path).resolve().parent / "Qwen4-35B-A3B-Dflash2")
+        has_draft = cand_path.is_dir() and (cand_path / "model.safetensors").is_file()
+        if draft_mode == "dflash2" and not has_draft:
+            raise FileNotFoundError(f"qwen4: --draft dflash2 requested, but draft model not found at {cand_path}")
+        if draft_mode == "dflash2" and kv_bits != 8:
+            raise ValueError("qwen4: --draft dflash2 requires --kv-bits 8 (ragged 8-bit QSA cache)")
+        if has_draft and kv_bits == 8:
+            from .dflash2 import DFlash2DraftModel
+
+            draft_model = DFlash2DraftModel(str(cand_path), lm)
+
+    return (TextModel(lm, model.config, model if mtp is not None else None, kv_bits, dflash2=draft_model),
             Tokenizer(processor, model_path))
 
 
@@ -336,6 +353,22 @@ class DecodeBatch:
 
 def decode_batch(model):
     return DecodeBatch()
+
+
+def dflash2_runner(model, fixed_k=None):
+    """A batched DFlash2Runner (1-16 lanes), or None when no DFlash2 draft was loaded."""
+    if getattr(model, "dflash2", None) is None:
+        return None
+    from .dflash2 import DFlash2Runner
+
+    return DFlash2Runner(model, model.dflash2, fixed_k=fixed_k)
+
+
+def dflash2_capture_session(model, tail=None):
+    """Context manager capturing the 5 target layers during a prefill chunk."""
+    from .dflash2 import CaptureSession
+
+    return CaptureSession(len(model.dflash2.target_layer_ids), tail=tail)
 
 
 def mtp_drafter(model, depth=1):

@@ -282,6 +282,12 @@ def _classes():
             self._dev = None
             return n
 
+        def trim_per_row(self, drops):
+            """O(1) per-lane rollback: drops[b] tokens removed from the tail of lane b."""
+            self.lens = [max(0, n - int(d)) for n, d in zip(self.lens, drops)]
+            self._idx = max(self.lens) if self.lens else 0
+            self._dev = None
+
         @classmethod
         def from_singles(cls, caches):
             out = cls()
@@ -301,11 +307,159 @@ def _classes():
             return out
 
     class _Q8Batch(L.BatchQSAKVCache):
-        """oMLX's batched QSA cache (indexer bank, pooled blocks, selection) over a ragged 8-bit K/V pool."""
+        """Batched QSA cache over a ragged 8-bit K/V pool AND a right-aligned (0-indexed per lane)
+        indexer store so per-lane speculative rollback is O(1) with zero full-bank re-padding."""
+
+        IX_STEP = 1024
 
         def __init__(self, left_padding=()):
             super().__init__(list(left_padding))
             self.kv_cache = _RaggedQ8KV()
+            # Right-aligned per-lane indexer state (lane b occupies 0 .. _ix_lens[b] - 1)
+            self._ix_keys = None       # [B, ix_cap, ix_dim] bf16
+            self._ix_pos = None        # [B, ix_cap] or [3, B, ix_cap] int32
+            self._ix_lens = []         # list[int] matching kv_cache.lens
+            self._ix_cap = 0
+            self._ix_bank = None       # [B, bank_cap, ix_dim] bf16 pooled 4-token blocks
+            self._ix_bank_cap = 0
+            self._ix_pooled = []       # list[int]: number of complete blocks already pooled per lane
+            self._ix_ratio = 4
+
+        def _ensure_ix(self, B, need, ix_dim, pos_ndim, k_dtype):
+            if self._ix_keys is not None and need <= self._ix_cap:
+                return
+            new_cap = _round(max(need, self._ix_cap + self.IX_STEP), self.IX_STEP)
+            nk = mx.zeros((B, new_cap, ix_dim), dtype=k_dtype)
+            if pos_ndim == 3:
+                np_ = mx.zeros((3, B, new_cap), dtype=mx.int32)
+            else:
+                np_ = mx.zeros((B, new_cap), dtype=mx.int32)
+            if self._ix_keys is not None and self._ix_cap > 0:
+                nk[:, :self._ix_cap, :] = self._ix_keys
+                np_[..., :self._ix_cap] = self._ix_pos
+            self._ix_keys = nk
+            self._ix_pos = np_
+            self._ix_cap = new_cap
+
+        def _ensure_bank(self, B, need_blocks, ix_dim, dtype):
+            if self._ix_bank is not None and need_blocks <= self._ix_bank_cap:
+                return
+            new_cap = _round(max(need_blocks, self._ix_bank_cap + 256), 256)
+            nb = mx.zeros((B, new_cap, ix_dim), dtype=dtype)
+            if self._ix_bank is not None and self._ix_bank_cap > 0:
+                nb[:, :self._ix_bank_cap, :] = self._ix_bank
+            self._ix_bank = nb
+            self._ix_bank_cap = new_cap
+
+        def append_indexer_ragged(self, raw_keys, positions):
+            """Append W indexer keys [B, W, D] and positions [B, W] or [3, B, W] at each lane's tail."""
+            B, W, D = raw_keys.shape
+            prev = list(self._ix_lens)
+            max_need = max((n + W for n in prev), default=W)
+            pos_ndim = positions.ndim
+            self._ensure_ix(B, max_need, D, pos_ndim, raw_keys.dtype)
+            # Vectorized scatter at each lane's own offset prev[b] .. prev[b] + W - 1
+            b_idx = mx.broadcast_to(mx.arange(B, dtype=mx.int32)[:, None], (B, W))
+            t_idx = mx.array(prev, dtype=mx.int32)[:, None] + mx.arange(W, dtype=mx.int32)[None, :]
+            self._ix_keys[b_idx, t_idx] = raw_keys
+            if self._ix_pos.ndim == 3:
+                p3 = positions if positions.ndim == 3 else mx.broadcast_to(positions[None], (3, B, W))
+                for ax in range(3):
+                    self._ix_pos[ax, b_idx, t_idx] = p3[ax]
+            else:
+                p2 = positions[0] if positions.ndim == 3 else positions
+                self._ix_pos[b_idx, t_idx] = p2
+            self._ix_lens = [n + W for n in prev]
+
+        def update_pooled_bank_ragged(self, visible_lens, ratio, k_layernorm, apply_rope):
+            """Incrementally pool any newly completed `ratio`-token blocks up to visible_lens[b] // ratio."""
+            B = len(visible_lens)
+            self._ix_ratio = ratio
+            ix_dim = self._ix_keys.shape[-1]
+            target_blocks = [n // ratio for n in visible_lens]
+            max_blk = max(target_blocks, default=0)
+            if max_blk == 0:
+                self._ensure_bank(B, 1, ix_dim, self._ix_keys.dtype)
+                return self._ix_bank, 0
+            self._ensure_bank(B, max_blk, ix_dim, self._ix_keys.dtype)
+            # Collect only lanes that have unpooled complete blocks
+            for b in range(B):
+                p0 = self._ix_pooled[b]
+                p1 = target_blocks[b]
+                if p1 <= p0:
+                    continue
+                t0, t1 = p0 * ratio, p1 * ratio
+                rk = self._ix_keys[b: b + 1, t0: t1, :]                           # [1, nb*ratio, D]
+                rp = (self._ix_pos[:, b: b + 1, t0: t1] if self._ix_pos.ndim == 3
+                      else self._ix_pos[b: b + 1, t0: t1])
+                nk = k_layernorm(rk)[:, None, :, :]                               # [1, 1, nb*ratio, D]
+                nk = apply_rope(nk, rp)[:, 0, :, :]                               # [1, nb*ratio, D]
+                nb = p1 - p0
+                pooled_b = nk.reshape(1, nb, ratio, ix_dim).mean(axis=2)          # [1, nb, D]
+                self._ix_bank[b: b + 1, p0: p1, :] = pooled_b.astype(self._ix_bank.dtype)
+                self._ix_pooled[b] = p1
+            return self._ix_bank, max_blk
+
+        def trim_per_row(self, drops):
+            """O(1) per-lane rollback of both ragged 8-bit K/V and right-aligned indexer state."""
+            self.kv_cache.trim_per_row(drops)
+            self._ix_lens = [max(0, n - int(d)) for n, d in zip(self._ix_lens, drops)]
+            self._ix_pooled = [min(p, n // self._ix_ratio) for p, n in zip(self._ix_pooled, self._ix_lens)]
+            self.index_offset = max(self._ix_lens) if self._ix_lens else 0
+
+        def trim(self, n):
+            trimmed = self.kv_cache.trim(n)
+            self._ix_lens = [max(0, x - trimmed) for x in self._ix_lens]
+            self._ix_pooled = [min(p, x // self._ix_ratio) for p, x in zip(self._ix_pooled, self._ix_lens)]
+            self.index_offset = max(self._ix_lens) if self._ix_lens else 0
+            return trimmed
+
+        def filter(self, batch_indices):
+            keep = batch_indices.tolist() if isinstance(batch_indices, mx.array) else list(batch_indices)
+            self.kv_cache.filter(keep)
+            if self._ix_keys is not None:
+                k_arr = mx.array(keep, dtype=mx.int32)
+                self._ix_keys = mx.take(self._ix_keys, k_arr, axis=0)
+                self._ix_pos = mx.take(self._ix_pos, k_arr, axis=1 if self._ix_pos.ndim == 3 else 0)
+                if self._ix_bank is not None:
+                    self._ix_bank = mx.take(self._ix_bank, k_arr, axis=0)
+                self._ix_lens = [self._ix_lens[i] for i in keep]
+                self._ix_pooled = [self._ix_pooled[i] for i in keep]
+                self.index_offset = max(self._ix_lens) if self._ix_lens else 0
+
+        def extend(self, other):
+            self.kv_cache.extend(other.kv_cache)
+            if self._ix_keys is None and other._ix_keys is None:
+                return
+            B1, B2 = len(self._ix_lens), len(other._ix_lens)
+            cap = max(self._ix_cap, other._ix_cap)
+            D = (self._ix_keys if self._ix_keys is not None else other._ix_keys).shape[-1]
+            dtype = (self._ix_keys if self._ix_keys is not None else other._ix_keys).dtype
+            p_ndim = max(self._ix_pos.ndim if self._ix_pos is not None else 2,
+                         other._ix_pos.ndim if other._ix_pos is not None else 2)
+            nk = mx.zeros((B1 + B2, cap, D), dtype=dtype)
+            np_ = mx.zeros((3, B1 + B2, cap), dtype=mx.int32) if p_ndim == 3 else mx.zeros((B1 + B2, cap), dtype=mx.int32)
+            if self._ix_keys is not None:
+                nk[:B1, :self._ix_cap] = self._ix_keys
+                sp = self._ix_pos if self._ix_pos.ndim == p_ndim else mx.broadcast_to(self._ix_pos[None], (3, B1, self._ix_cap))
+                np_[..., :B1, :self._ix_cap] = sp
+            if other._ix_keys is not None:
+                nk[B1:, :other._ix_cap] = other._ix_keys
+                op = other._ix_pos if other._ix_pos.ndim == p_ndim else mx.broadcast_to(other._ix_pos[None], (3, B2, other._ix_cap))
+                np_[..., B1:, :other._ix_cap] = op
+            self._ix_keys, self._ix_pos, self._ix_cap = nk, np_, cap
+            self._ix_lens = self._ix_lens + other._ix_lens
+            # Merge pooled banks
+            bcap = max(self._ix_bank_cap, other._ix_bank_cap)
+            if bcap > 0:
+                nb = mx.zeros((B1 + B2, bcap, D), dtype=dtype)
+                if self._ix_bank is not None:
+                    nb[:B1, :self._ix_bank_cap] = self._ix_bank
+                if other._ix_bank is not None:
+                    nb[B1:, :other._ix_bank_cap] = other._ix_bank
+                self._ix_bank, self._ix_bank_cap = nb, bcap
+            self._ix_pooled = self._ix_pooled + other._ix_pooled
+            self.index_offset = max(self._ix_lens) if self._ix_lens else 0
 
         def extract(self, idx):
             cache = _Q8Cache()
@@ -313,12 +467,11 @@ def _classes():
             if n:
                 cache.keys, cache.values, cache.offset = k, v, n
                 cache._geometric_capacity_managed = False
-            if self.index_keys is not None:
-                pad = self.kv_cache.pads()[idx]
-                keys = mx.contiguous(self.index_keys[idx: idx + 1, pad: self.index_offset])
-                pos = self.index_position_ids
-                pos = mx.contiguous(pos[:, idx: idx + 1, pad: self.index_offset] if pos.ndim == 3
-                                    else pos[idx: idx + 1, pad: self.index_offset])
+            if self._ix_keys is not None and idx < len(self._ix_lens):
+                ln = self._ix_lens[idx]
+                keys = mx.contiguous(self._ix_keys[idx: idx + 1, :ln])
+                pos = self._ix_pos
+                pos = mx.contiguous(pos[:, idx: idx + 1, :ln] if pos.ndim == 3 else pos[idx: idx + 1, :ln])
                 cache._restore_indexer_state(keys, pos)
             return cache
 
@@ -336,20 +489,39 @@ def _classes():
             out.kv_cache = _RaggedQ8KV.from_singles(rows)
             sample = next((r for r in rows if r.index_keys is not None), None)
             if sample is None:
+                out._ix_lens = [0] * len(rows)
+                out._ix_pooled = [0] * len(rows)
                 return out
             for r in rows:
                 n = 0 if r.index_keys is None else r.index_keys.shape[1]
                 if n != int(r.offset):
                     raise ValueError(f"QSA merge needs aligned K/V and indexer lengths ({int(r.offset)} vs {n})")
-            widest = sample.index_position_ids
-            for r in rows:
-                if r.index_position_ids is not None and r.index_position_ids.ndim > widest.ndim:
-                    widest = r.index_position_ids
-            target = out.kv_cache.size()
-            padded = [L.BatchQSAKVCache._pad_index(r, target, sample.index_keys, widest) for r in rows]
-            out.index_keys = mx.concatenate([p[0] for p in padded], axis=0)
-            out.index_position_ids = mx.concatenate([p[1] for p in padded], axis=1 if widest.ndim == 3 else 0)
-            out.index_offset = target
+            B = len(rows)
+            ix_dim = sample.index_keys.shape[-1]
+            pos_ndim = max((r.index_position_ids.ndim for r in rows if r.index_position_ids is not None), default=2)
+            max_n = max((int(r.offset) for r in rows), default=0)
+            cap = _round(max(max_n + 64, cls.IX_STEP), cls.IX_STEP)
+            nk = mx.zeros((B, cap, ix_dim), dtype=sample.index_keys.dtype)
+            np_ = mx.zeros((3, B, cap), dtype=mx.int32) if pos_ndim == 3 else mx.zeros((B, cap), dtype=mx.int32)
+            lens = []
+            for b, r in enumerate(rows):
+                n = int(r.offset)
+                lens.append(n)
+                if n > 0 and r.index_keys is not None:
+                    nk[b: b + 1, :n, :] = r.index_keys[:, :n, :]
+                    rp = r.index_position_ids
+                    if pos_ndim == 3:
+                        rp = rp if rp.ndim == 3 else mx.broadcast_to(rp[None], (3, 1, n))
+                        np_[:, b: b + 1, :n] = rp[:, :, :n]
+                    else:
+                        np_[b: b + 1, :n] = rp[:, :n]
+            mx.eval(nk, np_)
+            out._ix_keys = nk
+            out._ix_pos = np_
+            out._ix_cap = cap
+            out._ix_lens = lens
+            out._ix_pooled = [0] * B
+            out.index_offset = max_n
             return out
 
     return _Q8Cache, _Q8Batch, _RaggedQ8KV
@@ -493,50 +665,106 @@ def _select_batch(iq, bank, needed, visible, ratio, topk):
 
 
 def _batch(self, x, cache, position_ids):
-    """Q8Batch decode step: every row's selected keys gathered from the ragged pool, one SDPA."""
+    """Q8Batch decode (length == 1) and batched speculative verify (length == W > 1).
+
+    Uses right-aligned per-lane indexer bank (O(1) rollback) and lane-shared block selection
+    + multi-row qsa8.attend_verify for W > 1 so each lane's selected K/V blocks are read once
+    across its verify block with exact causal intra-block attention."""
     from mlx_vlm.models.qwen4_exp import qsa_fast as q
 
     batch, length, _ = x.shape
-    if length != 1:
-        raise NotImplementedError("Q8Batch runs decode steps only (prompts are read one sequence at a time)")
     ix = self.indexer
     ratio = ix.compress_ratio
     kv = cache.kv_cache
-    pads = kv.pads()
+    prev_lens = list(kv.lens)
     iq_raw, raw_keys = _indexer_inputs(self, x, False)
-    positions = position_ids if position_ids is not None else ix._default_position_ids(batch, cache.offset, 1)
-    cache.update_indexer(raw_keys, positions)
-    iq = ix._apply_rope(ix.q_layernorm(iq_raw).transpose(0, 2, 1, 3), positions)
+    positions = position_ids if position_ids is not None else ix._default_position_ids(batch, cache.offset, length)
+    # Build explicit 3D MRoPE positions [3, B, W] so per-lane RoPE offsets are exact for W >= 1
+    rot_pos = positions if positions.ndim == 3 else mx.broadcast_to(positions[None], (3, batch, length))
+    cache.append_indexer_ragged(raw_keys, positions)
+    iq = ix._apply_rope(ix.q_layernorm(iq_raw).transpose(0, 2, 1, 3), positions)  # [B, 4, W, 128]
     queries, _, _, gate, _ = self._prepare_projected_qkv(self.q_proj(x), self.k_proj(x), self.v_proj(x), cache,
-                                                         position_ids, None, None)
-    lens = kv.lens                                     # after the append: each row's keys incl. this step's
-    if any(n // ratio > ix.block_topk for n in lens):
-        pooled = cache.pooled_indexer_rows(pads, ratio, ix.k_layernorm, ix._apply_rope, cache_tag=ix)
-        visible = mx.array(lens, dtype=mx.int32)[:, None]
-        bank = cache._pooled_bank.keys
-        if USE_KERNEL and bank is not None and bank.dtype == iq.dtype == mx.bfloat16:
-            tokens, valid = _select_batch(iq, bank, pooled.shape[1], visible[:, 0], ratio, ix.block_topk)
+                                                         rot_pos, None, None)
+    lens = kv.lens  # after append: prev_lens[b] + length
+
+    if length == 1:
+        if any(n // ratio > ix.block_topk for n in lens):
+            bank, needed = cache.update_pooled_bank_ragged(lens, ratio, ix.k_layernorm, ix._apply_rope)
+            visible = mx.array(lens, dtype=mx.int32)
+            if USE_KERNEL and bank is not None and bank.dtype == iq.dtype == mx.bfloat16:
+                tokens, valid = _select_batch(iq, bank, needed, visible, ratio, ix.block_topk)
+            else:
+                pooled = bank[:, :needed, :]
+                tokens, valid = q.batched_causal_block_selection(iq, pooled, visible[:, None], compress_ratio=ratio,
+                                                                 block_topk=ix.block_topk, indexer_head_dim=ix.head_dim)
+                tokens, valid = tokens[:, 0], valid[:, 0]
         else:
-            tokens, valid = q.batched_causal_block_selection(iq, pooled, visible, compress_ratio=ratio,
-                                                             block_topk=ix.block_topk, indexer_head_dim=ix.head_dim)
-            tokens, valid = tokens[:, 0], valid[:, 0]
+            width = max(lens)
+            cols = mx.arange(width, dtype=mx.int32)[None]
+            n = mx.array(lens, dtype=mx.int32)[:, None]
+            valid = cols < n
+            tokens = mx.where(valid, cols, 0)
+        if USE_KERNEL:
+            from nuekernels import qsa8
+
+            base, _ = kv._device()
+            at = mx.where(valid, base[:, None] + tokens, -1)
+            out = qsa8.attend(queries, kv.kp, kv.vp, at, self.num_key_value_heads, self.num_key_value_heads, 1,
+                              self.scale, **KERNEL_CFG)
+        else:
+            k, v = kv.gather(tokens)
+            k, v = k.astype(queries.dtype), v.astype(queries.dtype)
+            out = mx.fast.scaled_dot_product_attention(queries, k, v, scale=self.scale, mask=valid[:, None, None])
+        out = out.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+        return self.o_proj(out * mx.sigmoid(gate))
+
+    # Multi-row batched verify (length == W > 1):
+    # Lane-shared indexer selection over history [0 .. prev_lens[b] - 1] using anchor query (row 0),
+    # plus exact causal self-attention over this lane's W newly appended block rows [prev_lens[b] .. lens[b] - 1].
+    if any(n // ratio > ix.block_topk for n in prev_lens):
+        bank, needed = cache.update_pooled_bank_ragged(prev_lens, ratio, ix.k_layernorm, ix._apply_rope)
+        visible_hist = mx.array(prev_lens, dtype=mx.int32)
+        iq0 = iq[:, :, :1, :]  # anchor query for lane-shared block selection
+        if USE_KERNEL and bank is not None and bank.dtype == iq0.dtype == mx.bfloat16:
+            tokens_hist, valid_hist = _select_batch(iq0, bank, needed, visible_hist, ratio, ix.block_topk)
+        else:
+            pooled = bank[:, :needed, :]
+            tokens_hist, valid_hist = q.batched_causal_block_selection(
+                iq0, pooled, visible_hist[:, None], compress_ratio=ratio,
+                block_topk=ix.block_topk, indexer_head_dim=ix.head_dim)
+            tokens_hist, valid_hist = tokens_hist[:, 0], valid_hist[:, 0]
     else:
-        width = max(lens)
-        cols = mx.arange(width, dtype=mx.int32)[None]
-        n = mx.array(lens, dtype=mx.int32)[:, None]
-        valid = cols < n
-        tokens = mx.where(valid, cols, 0)
+        width = max(prev_lens) if prev_lens else 0
+        if width > 0:
+            cols = mx.arange(width, dtype=mx.int32)[None]
+            n = mx.array(prev_lens, dtype=mx.int32)[:, None]
+            valid_hist = cols < n
+            tokens_hist = mx.where(valid_hist, cols, 0)
+        else:
+            valid_hist = mx.zeros((batch, 1), dtype=mx.bool_)
+            tokens_hist = mx.zeros((batch, 1), dtype=mx.int32)
+
+    base, _ = kv._device()
+    prev_arr = mx.array(prev_lens, dtype=mx.int32)
+    at_hist = mx.where(valid_hist, base[:, None] + tokens_hist, -1)
+    at_blk = (base + prev_arr)[:, None] + mx.arange(length, dtype=mx.int32)[None, :]  # [B, W]
+
     if USE_KERNEL:
         from nuekernels import qsa8
 
-        base, _ = kv._device()
-        at = mx.where(valid, base[:, None] + tokens, -1)
-        out = qsa8.attend(queries, kv.kp, kv.vp, at, self.num_key_value_heads, self.num_key_value_heads, 1,
-                          self.scale, **KERNEL_CFG)
+        out = qsa8.attend_verify(queries, kv.kp, kv.vp, at_hist, at_blk,
+                                 self.num_key_value_heads, self.num_key_value_heads, 1, self.scale)
     else:
-        k, v = kv.gather(tokens)
+        blk_tokens = prev_arr[:, None] + mx.arange(length, dtype=mx.int32)[None, :]
+        all_tokens = mx.concatenate([tokens_hist, blk_tokens], axis=1)
+        k, v = kv.gather(all_tokens)
         k, v = k.astype(queries.dtype), v.astype(queries.dtype)
-        out = mx.fast.scaled_dot_product_attention(queries, k, v, scale=self.scale, mask=valid[:, None, None])
+        hist_m = mx.broadcast_to(valid_hist[:, None, None, :], (batch, 1, length, tokens_hist.shape[1]))
+        wi = mx.arange(length, dtype=mx.int32)
+        blk_m = mx.broadcast_to((wi[:, None] >= wi[None, :])[None, None, :, :], (batch, 1, length, length))
+        full_m = mx.concatenate([hist_m, blk_m], axis=-1)
+        out = mx.fast.scaled_dot_product_attention(queries, k, v, scale=self.scale, mask=full_m)
+
     out = out.transpose(0, 2, 1, 3).reshape(batch, length, -1)
     return self.o_proj(out * mx.sigmoid(gate))
 

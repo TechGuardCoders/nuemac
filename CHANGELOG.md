@@ -71,6 +71,17 @@ Speeds are from `nuemac bench`: a base Mac mini M4 (10-core GPU, 16 GB) at 96K c
   `x-api-key`, constant-time compare) on every route but `/health`. The key is never on the command line.
 - qwen4 maps the reasoning efforts OpenAI-style clients send onto the four its renderer knows (`none` -> off,
   `minimal` -> low, `medium` -> high, `max` -> xhigh; `enable_thinking: false` -> off) instead of failing.
+- Batched DFlash2 speculative decoding for `qwen4` (opt-in via `--draft dflash2 --draft-model <path>`, optional
+  `--dflash2-k N`, telemetry at `GET /status`): runs `RadixArk/Qwen4-35B-A3B-Dflash2` (Apache-2.0) across 1–16
+  concurrent lanes with exact hyper-connection capture (`layers[20,24,28,32,36]`), fused Metal GDN commit+verify
+  (`engine/nuekernels/gdn_verify.py`), GQA-8 KV-shared 8-bit QSA verify (`engine/nuekernels/qsa8.py`), fused sparse-q
+  speculative rejection sampling and radix `top16_rows` (`engine/nuekernels/sample.py`), `SwitchGLU` pad-to-128 tiled
+  grouped-GEMM dispatch, and an adaptive pre-draft `k` controller. Verified 12/12 QA, 18/18 tool calls, exact greedy
+  and sampled distribution, and 16/16 unit tests. On M4 Max 64 GB head-to-head vs baseline: `270.2 vs 153.0 tok/s`
+  (`1.77x`) on Splash-comparable code N=1, `201.3 vs 154.3` (`1.30x`) on pure code N=1, `265.4 vs 243.6` (`1.09x`) at
+  N=4, and `655.8 tok/s` steady-state on uniform boilerplate code at N=16; at `N = 8..16` on diverse coding/agent/prose
+  workloads, plain batching remains faster (`385-403` vs `334-364 tok/s`) due to M4 Max's `4.35x` step-cost roofline, so
+  `--draft auto` keeps `mtp` as the default. [Results](results/2026-12-08-qwen4-dflash2/README.md).
 - Bake-off against Sushi's Qwen3.8-Flash-Next 3bpw on a second identical Mac Studio, same harness at the same time:
   same quality (QA 12/12 both, reasoning 28/28 both, coding 10/12 vs 11/12, tool calls 18/18 vs 12/12, two-hop recall
   at 99K both), ~2.2x faster end to end (394 vs 863 s for 66 requests). Tech Guard's Mac Studio now serves it in

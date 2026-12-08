@@ -220,6 +220,31 @@ request's tools, so `duration_minutes` came back as `"45"` and a list as a JSON 
 18/18. Qwen4 was ~2.2x faster end to end (~4x on coding, where Sushi also used twice the tokens) and holds twice the
 context a request. Images were not compared.
 
+## DFlash2 drafts (experimental)
+
+Opt-in batched DFlash2 speculative decoding (`--draft dflash2 --draft-model ~/.nuemac/models/Qwen4-35B-A3B-Dflash2`,
+optional `--dflash2-k N` to pin draft depth `0..7` instead of adaptive selection) using `RadixArk/Qwen4-35B-A3B-Dflash2`
+(Apache-2.0, `0.75 GiB` BF16, 5-layer causal GQA draft with rank-256 top-16 bigram selector and 2048-token sliding
+draft context). It runs across 1–16 concurrent lanes inside the persistent decode batch with fused Metal kernels for
+batched GDN commit+verify (`nuekernels/gdn_verify.py`), GQA-8 KV-shared 8-bit QSA verify (`nuekernels/qsa8.py`),
+fused sparse-q speculative rejection sampling and radix top-16 (`nuekernels/sample.py`), and `SwitchGLU` pad-to-128
+tiled grouped-GEMM dispatch. Live per-lane telemetry is exposed at `GET /status`.
+
+Measured head-to-head on two identical Mac Studio M4 Max (40-core GPU, 64 GB, `oMLX 0.8.5`, `--slots 16 --ctx 262144`):
+
+- **Quality:** 12/12 `nuemac qa`, 18/18 tool calls (`PARTS=tools REPS=3`), exact greedy match (modulo bf16 near-ties)
+  and exact rejection sampling (`TVD = 0.0113` over 20,000 samples).
+- **Where DFlash2 wins (`N = 1..4` code):** `splash_comparable` N=1 reaches **270.2 tok/s** (`1.77x` over baseline's
+  153.0); `pure_code` N=1 reaches **201.3 tok/s** (`1.30x` vs 154.3) and N=4 **265.4 tok/s** (`1.09x` vs 243.6). On
+  uniform boilerplate code (`AL ~ 6.0`), steady-state 16-lane decode reaches **655.8 tok/s**.
+- **Where plain batching wins (`N = 8..16` general/agent mix):** on M4 Max, `L=16, k=7` (`146.5 ms/step`) costs `4.35x`
+  plain `L=16` (`33.7 ms/step`), requiring batch-wide `AL >= 4.35` across all 16 lanes. Diverse coding (`AL ~ 3.8-4.1`),
+  sampled tool/reasoning agents (`AL ~ 2.4-3.1`), and mixed prose (`AL ~ 2.2-2.9`) stay below `4.35`, so plain batching
+  leads at `N = 8..16` (`385-403` vs `334-364 tok/s` adaptive, `179-292 tok/s` fixed `k=7`). `--draft auto` therefore
+  keeps `mtp` as the default for 16-slot fleet servers; enable `--draft dflash2` for low-concurrency coding workstations.
+  Full breakdown: [results/2026-12-08-qwen4-dflash2/](../../results/2026-12-08-qwen4-dflash2/README.md) and
+  [qwen4-dflash2-notes.md](qwen4-dflash2-notes.md).
+
 ## Not done yet
 
 - **Token match:** compare greedy tokens against oMLX's own server on the same prompts (the quality gate in
