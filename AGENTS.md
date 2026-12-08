@@ -60,3 +60,28 @@ Tell the user:
 
 Re-run the step 2 command; it keeps `~/.nuemac/settings`. To switch a 16 GB Mac from the older `inkling-2-mini`
 build to `inkling-2-mini-tg`: `~/.nuemac/bin/nuemac use inkling-2-mini-tg` (downloads it, then restarts).
+
+## 64 GB Mac Studio (`qwen4-35b-a3b-oq4e`, Studio Turbo)
+
+On a **64 GB Mac Studio M4 Max** (or 64 GB+ Apple Silicon Mac), Nuemac also supports **Qwen4-35B-A3B**
+(`models/qwen4-35b-a3b-oq4e.conf`) with **1M native context**, **up to 32 concurrent agents (456.1 tok/s)**,
+`K8V4` (`8.75 KiB/tok`, `2.55M–2.76M` live GPU KV pool), and a persistent **32 GiB RAM + NVMe prefix cache**
+(`0.095 s` multi-turn TTFT).
+
+It uses a `uv` Python venv with `oMLX 0.8.5` and `xgrammar` (separate from the Homebrew oMLX installer):
+
+1. Raise the GPU wired limit to 60 GB (needs a person / `sudo`):
+   ```bash
+   sudo sysctl iogpu.wired_limit_mb=60000
+   ```
+2. Install oMLX `0.8.5` + `xgrammar` into `~/.nuemac/venv`, download the pinned files in `models/qwen4-35b-a3b-oq4e.conf`
+   into `~/.nuemac/models/Qwen4-35B-A3B-oQ4e-mtp`, and start the server:
+   ```bash
+   cd engine
+   ~/.nuemac/venv/bin/python -I server.py \
+     --model ~/.nuemac/models/Qwen4-35B-A3B-oQ4e-mtp \
+     --alias qwen4-35b-a3b --port 8080 --ctx 1048576 --slots 32 --kv-bits 4 \
+     --prefix-cache-dir ~/.nuemac/prefix-cache --prefix-cache-gb 32 --expect-omlx 0.8.5
+   ```
+3. Verify `curl -sf http://127.0.0.1:8080/health`, `/status` (`ctx: 1048576`, `slots: 32`, `kv_bits: 4`), and 12/12 QA.
+   Full recipe and service setup: `docs/recipes/qwen4-35b-a3b.md`.

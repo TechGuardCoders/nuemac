@@ -4,11 +4,15 @@
 
 <p align="center"><img src="docs/assets/infographic.png" alt="Nuemac: private inference at the edge. Inkling 2 Mini at 27.1 tok/s with a 96K context and images on a base 16 GB M4 Mac mini, 94% match to the full model, up to 4 requests at once" width="820"></p>
 
-Nuemac gives the Mac you already own a new life as a private AI machine. It's a local LLM engine for
-memory-tight Apple Silicon: big open models with long contexts, on a 16 GB Mac mini, served as an
-OpenAI-compatible API on your own machine. **Up to 4 users or agents at once** (continuous batching: 37 tok/s total
-on a 16 GB M4, 61.5 on a 24 GB M4 Pro), each conversation's cache kept so the next turn reads only its new tokens (0.5 s to the first token
-on the M4 Pro with a 10.9K-token agent prompt). Prompts, documents and answers never leave it, and there's no per-token bill.
+Nuemac gives the Mac you already own a new life as a private AI machine — from a **16 GB Mac mini** up to a
+**64 GB Mac Studio**. It's a local LLM engine for Apple Silicon that tunes its KV-cache layout and Metal kernels for
+each model and hardware tier, served as an OpenAI-compatible API on your own machine:
+
+- **16 GB M4 Mac mini / Air / Pro (`inkling-2-mini-tg`):** 27.1 tok/s decode, 96K context + images, **up to 4 users/agents** (37.0 tok/s total), 94.2% match to the full model.
+- **24 GB M4 Pro Mac mini / MacBook Pro (`inkling-2-mini-oq3e`):** 42.5 tok/s decode, 256K context + images, **up to 4 users/agents** (61.5 tok/s total), 0.5 s multi-turn TTFT.
+- **64 GB M4 Max Mac Studio (`qwen4-35b-a3b-oq4e`):** **1M native context**, **up to 32 concurrent agents** (**456.1 tok/s** aggregate decode), **2.55M–2.76M** unique live GPU KV pool (`3.3×` smaller with shared prefixes) + **32+ GiB** NVMe prefix cache, **0.095 s** next-turn TTFT.
+
+Prompts, documents and answers never leave your machine, and there's no per-token bill.
 
 Under the hood it runs on [MLX](https://github.com/ml-explore/mlx), with its own KV-cache layouts and Metal
 kernels for each model family. One command installs it and a model, and one more benchmarks it on your Mac.

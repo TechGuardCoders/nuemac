@@ -15,26 +15,20 @@ macOS itself need memory beyond the weights. Each model's recipe lists its measu
 
 | **Inkling 2 Mini**, MLX oQ3e (3-bit experts, 8-bit attention), 256K context: `inkling-2-mini-oq3e` | [`mlx-community/Inkling-2-Mini-oQ3e-mtp@5552e32`](https://huggingface.co/mlx-community/Inkling-2-Mini-oQ3e-mtp/tree/5552e32ec7a50fa8e9b0bfe2002aab72f8b78975), 13.1 GB (the drafter file is skipped) | Mac mini M4 Pro (16-core GPU), 24 GB, macOS 26.6. GPU wired limit 19.3 GB or more; 12.1 GiB weights + 4.6 GB global cache at 256K; 17-19% system memory free under load. Needs 24 GB. | [inkling-2-mini, 24 GB](recipes/inkling-2-mini.md#24-gb-m4-pro-256k-context). Same limits as the 16 GB build. |
 
+| **Qwen4-35B-A3B**, MLX oQ4e (`qwen4_moe`, Studio Turbo, `K8V4` + compacted indexer, 1M native context, up to 32 concurrent agents): `qwen4-35b-a3b-oq4e` | [`mlx-community/Qwen4-35B-A3B-oQ4e-mtp@1818a05`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f), 35.2 GB (32 GiB resident) | Mac Studio M4 Max (40-core GPU), 64 GB, macOS 27.2.1. GPU wired limit 60 GB (`iogpu.wired_limit_mb=60000`); `23.13 GiB` live shared GPU KV pool (`8.75 KiB/tok` = `~2.55M–2.76M` unique live tokens; `3.3x` smaller shared slabs) + `32+ GiB` warm NVMe prefix cache. Needs 64 GB. | [qwen4-35b-a3b](recipes/qwen4-35b-a3b.md) / [Studio Turbo report](../results/2026-12-08-qwen4-studio-turbo/README.md). **131.0 tok/s** solo (`270.2` w/ opt-in `--draft dflash2`), **456.1 tok/s** across 32 slots, **0.095 s** multi-turn TTFT (`66.8x`), **520,452-token** needle PASS (`47.88 GiB` peak), `12/12` QA, `KL 0.00168` (`100%` top-1 vs BF16). Text only; uses a uv venv with oMLX `0.8.5` + `xgrammar`. |
+
 ## Engine requirements
 
-- macOS 14+, Apple Silicon. Raise the GPU limit to the model's need: `sudo sysctl iogpu.wired_limit_mb=14500` for
-  the 16 GB build, `19300` for the 256K build (the installer offers this).
-- oMLX from Homebrew (`brew tap jundot/omlx https://github.com/jundot/omlx && brew install jundot/omlx/omlx`; the
-  installer does this) provides MLX, mlx-lm and the upstream model code.
-  Nuemac runs with oMLX's Python, isolated (`python -I`), and does not use oMLX's server.
+- macOS 14+, Apple Silicon. Raise the GPU wired limit for your Mac's tier:
+  - **16 GB Mac (`inkling-2-mini-tg`):** `sudo sysctl iogpu.wired_limit_mb=14500`
+  - **24 GB Mac (`inkling-2-mini-oq3e`):** `sudo sysctl iogpu.wired_limit_mb=19300`
+  - **64 GB Mac Studio (`qwen4-35b-a3b-oq4e`):** `sudo sysctl iogpu.wired_limit_mb=60000`
+- **16–24 GB Inkling builds:** oMLX from Homebrew (`brew tap jundot/omlx https://github.com/jundot/omlx && brew install jundot/omlx/omlx`; the installer does this).
+- **64 GB Mac Studio Qwen4 build:** uv venv with oMLX `0.8.5` + `xgrammar` (see [Qwen4 recipe](recipes/qwen4-35b-a3b.md#how-to-run-it-single-64-gb-mac-studio-m4-max); installer integration is next).
+- Nuemac runs with oMLX's Python, isolated (`python -I`), and does not use oMLX's server.
 
-## Next candidates
+## Adding new models
 
-Families with sliding-window or hybrid attention benefit most from Nuemac's cache layouts on 16-24 GB Macs. A
-model gets a row here only after its recipe passes the quality gate (token match, known-answer questions,
-needle at depth) and an end-to-end A/B against the best existing engine. See
-[adding a family](recipes/adding-a-family.md).
-
-In progress: **Qwen4-35B-A3B** (`qwen4_moe`, oQ4e MLX) on a 64 GB Mac Studio (**Studio Turbo**). Runs at its full
-native **1,048,576 (1M) context**, up to **32 concurrent slots**, with `K8V4` asymmetric KV + compacted indexer
-(`8.75 KiB/tok`), zero-copy shared-prefix pooling (`~2.55M–2.76M` unique live GPU tokens / Studio, `3.3x` smaller
-shared slabs), and a two-tier RAM + NVMe prefix cache (`32+ GiB` on disk): **131.0 tok/s** decode (`270.2 tok/s` with
-opt-in `--draft dflash2` on code), **456.1 tok/s** aggregate across 32 slots, **0.095 s** multi-turn TTFT (`66.8x`
-faster), and **520,452-token needle recall PASS** (`47.88 GiB` peak). Passes `12/12` QA, KL `0.00168` (`100%` top-1)
-vs BF16, reasoning, coding and tool-call checks. Installer support is still to do; see
-[its recipe](recipes/qwen4-35b-a3b.md) and [Studio Turbo report](../results/2026-12-08-qwen4-studio-turbo/README.md).
+Families with sliding-window or hybrid attention benefit most from Nuemac's cache layouts across 16 GB, 24 GB, and
+64 GB Macs. A model gets a row above after its recipe passes the quality gate (known-answer questions, needle at
+depth, KL / token-match checks) and an end-to-end A/B. See [adding a family](recipes/adding-a-family.md).

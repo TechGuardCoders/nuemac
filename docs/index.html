@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Nuemac: private inference at the edge</title>
-<meta name="description" content="Nuemac: private inference at the edge. A local LLM engine that brings 16 GB Macs to life. Inkling 2 Mini at 27.1 tok/s with a 96K context and images on a base 16 GB M4 Mac mini, 94% match to the full model, up to 4 requests at once.">
+<meta name="description" content="Nuemac: private inference at the edge. Local LLM engine for Apple Silicon with custom Metal kernels: Inkling 2 Mini on 16–24 GB Macs, and Qwen4-35B-A3B on a 64 GB Mac Studio M4 Max with 1M context and 32 concurrent agents at 456 tok/s.">
 <meta property="og:title" content="Nuemac: private inference at the edge">
-<meta property="og:description" content="Inkling 2 Mini at 27.1 tok/s with a 96K context on a base 16 GB M4 Mac mini, 94% match to the full model. Up to 4 requests at once. Reads images. One command. MLX with custom Metal kernels.">
+<meta property="og:description" content="From 16 GB Mac mini (Inkling 2 Mini, 96K ctx, 4 users) to 64 GB Mac Studio M4 Max (Qwen4-35B-A3B, 1M ctx, 32 concurrent agents at 456 tok/s, 2.55M–2.76M GPU KV pool). MLX with custom Metal kernels.">
 <meta property="og:image" content="https://techguardcoders.github.io/nuemac/assets/infographic.png">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="assets/tg-monogram.png">
@@ -134,7 +134,7 @@ footer img{height:16px;opacity:.8}
       <div>
         <div class="eyebrow">Nuemac · private inference at the edge</div>
         <h1>Bring your Mac to life.</h1>
-        <p class="lede">Nuemac turns the Mac you already own into a private AI machine: big open models with long contexts on a 16 GB Mac mini, served on your own desk as an OpenAI-compatible API to <b>up to 4 users or agents at once</b>. Nothing leaves the machine. First supported model: Thinking Machines' Inkling 2 Mini, with a 96K-token context and images.</p>
+        <p class="lede">Nuemac turns the Mac you already own into a private AI machine — from a <b>16 GB Mac mini</b> (Inkling 2 Mini, 96K context + images, 4 users) to a <b>64 GB Mac Studio M4 Max</b> (Qwen4-35B-A3B, <b>1M native context</b> and <b>32 concurrent agents at 456 tok/s</b>). OpenAI-compatible API. Nothing leaves the machine.</p>
         <div class="install">
           <code id="cmd"><span class="p">$ </span>curl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/main/install.sh | bash</code>
           <button class="copy" id="copy" type="button">Copy</button>
@@ -150,10 +150,9 @@ footer img{height:16px;opacity:.8}
           <div><b>94%</b><span>next-token match to the full model</span></div>
           <div><b>$0</b><span>per token, runs on your Mac</span></div>
         </div>
-        <div class="sub" style="margin-top:18px">On a 24 GB Mac mini M4 Pro: <b>42.5 tok/s</b> with a <b>256K</b> context, prompts read at <b>337-349 tok/s</b>. The installer picks the build for your Mac's memory.</div>
-        <div class="sub" style="margin-top:8px">Up to 4 requests at once: <b>37.0 tok/s</b> total on the 16 GB mini, <b>61.5 tok/s</b> on the M4 Pro, with each conversation's cache kept, so an agent's next turn starts in 0.5 s on the M4 Pro. <a href="#concurrency">How</a></div>
-        <div class="sub" style="margin-top:8px">Rewriting a file: <b>69 tok/s</b> on the M4 Pro, drafted from the file itself.</div>
-        <div class="sub" style="margin-top:8px"><b>Reads images</b> (0.7.0), and an agent's next turn starts in <b>0.5 s</b>: the conversation stays cached. <a href="#agents">How</a></div>
+        <div class="sub" style="margin-top:18px"><b>24 GB Mac mini M4 Pro:</b> <b>42.5 tok/s</b> with a <b>256K</b> context, <b>61.5 tok/s</b> at 4 requests, <b>0.5 s</b> next-turn TTFT. <a href="#m4">16–24 GB Macs</a></div>
+        <div class="sub" style="margin-top:8px"><b>64 GB Mac Studio M4 Max (Qwen4-35B-A3B):</b> <b>1M native context</b>, <b>32 concurrent agents</b> at <b>456.1 tok/s</b> total, <b>2.55M–2.76M</b> live GPU KV pool, <b>0.095 s</b> multi-turn TTFT. <a href="#studio64">64 GB Studio</a></div>
+        <div class="sub" style="margin-top:8px"><b>Reads images</b> on Inkling (0.7.0), rewrites files at <b>69 tok/s</b> on M4 Pro, and offers opt-in <b>DFlash2</b> (<b>270 tok/s</b> solo code on Studio). <a href="#agents">Agents &amp; images</a></div>
       </div>
     </div>
   </div>
