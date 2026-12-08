@@ -2,6 +2,26 @@
 
 Speeds are from `nuemac bench`: a base Mac mini M4 (10-core GPU, 16 GB) at 96K context unless a line says otherwise.
 
+## Unreleased: Nuemac Turbo for Inkling 2 Mini (16 GB M4 & 24 GB M4 Pro)
+
+- **`K8V4` asymmetric global KV cache (`--kv-bits 4` default; `--kv-bits 8` fallback) across `q8attn.py`, `slots.py`,
+  and `fastpath.py`:** stores the 8 global visits at 8-bit K + 4-bit V (group 64, coalesced `ushort` Metal loads),
+  cutting global KV from **`17.0 -> 13.0 KiB/tok` (`-23.5%`)**, saving `~375 MiB` at 96K on 16 GB Macs and `~1.00 GiB`
+  at 256K on 24 GB Macs. Verified teacher-forced **KL vs BF16 = `0.00053` (`100.0%` top-1)** at 4K, **`12/12` QA**,
+  and **32K needle PASS**.
+- **Batched fused loop-controller Metal kernel (`mixkernel.py` `mix_messages_batch`, `1 <= rows <= 16`):** extends the
+  2-launch fused loop mixer from solo decode to batched decode (`2.83 -> 1.07 ms/tok`, `2.63x` at 4 rows, `0.000000`
+  max error). Boosts batched decode across both tiers:
+  - **24 GB M4 Pro (`Inkling-2-Mini-oQ3e`):** `N=2` **`47.1 -> 55.1 tok/s` (`+17.0%`)**, `N=4` **`56.4 -> 63.2 tok/s`
+    (`+12.0%`)**, **`N=8` `71.53 tok/s`** (`+26.8%` over baseline max@4 + `2x` slots).
+  - **16 GB M4 (`Inkling-2-Mini-TG-MLX`):** `N=1` **`25.7 -> 26.4` (`+2.4%`)**, `N=2` **`29.7 -> 34.1` (`+15.0%`)**,
+    `N=4` **`35.4 -> 39.0 tok/s` (`+10.0%`)**.
+- **Two-tier RAM + NVMe prefix cache (`clone_cache`, `serialize_cache`, `deserialize_cache`) + post-prefill
+  `WindowKVCache.compact()` (`-190 MiB`/seq on 24 GB):** on 24 GB M4 Pro, **4-agent shared 4.1K prompt burst TTFT p95
+  `59.86 s -> 2.23 s` (`26.8x` faster, `8.16x` throughput, `99.5%` hit)**; **4-agent multi-turn TTFT `9.80 s -> 0.44 s`
+  (`22.2x` faster, `99.2%` hit)**; **cold-restart NVMe restore in `0.68 s` TTFT (`1.12 s` wall, `19.4x` faster)**.
+  [Report](results/2026-12-08-inkling2-turbo/README.md).
+
 ## 0.7.4 - 2026-12-07: real HTTP errors, OOM recovery, and 24 GB wired-limit safety
 
 - **Errors are real HTTP errors:** A streaming request that fails before producing output (e.g. Metal `Insufficient Memory`) now returns HTTP `503` (`"code": "out_of_memory"`), `400` for `ContextFull` / `BadRequest`, or `500` otherwise, instead of sending `200 OK` and `[error: ...]` as assistant text — so proxies like LiteLLM retry and fail over cleanly. Failures after streaming starts end with `data: {"error": {...}}` and no `[DONE]`. Keep-alive connections reset per-request response state.
