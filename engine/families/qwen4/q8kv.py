@@ -1,24 +1,16 @@
-"""8-bit K/V for Qwen4's QSA attention layers: one sequence (Q8Cache) and a ragged decode batch (Q8Batch).
+"""8-bit K / 8-or-4-bit V cache for Qwen4's QSA attention layers: single sequence (Q8Cache) and
+ragged decode batch (Q8Batch) with compacted rolling-tail indexer and zero-copy shared-prefix pool.
 
-Why: the 10 full-attention layers' K/V is most of a sequence's cache (bf16: 2 KiB a token a layer, of ~2.3 KiB with
-the indexer keys). Stored as 8-bit affine codes (group 64) it is 1088 bytes, so the same memory holds ~1.7x the
-context. QSA decode attends only the ~2K keys its indexer selects, so a step gathers those rows' codes, scales and
-biases and dequantizes just them: the cost per step doesn't grow with the context (oMLX's own QSAQuantizedKVCache
-dequantizes every stored key each step instead: 87 -> 51 tok/s at 48K on an M4 Max).
+Memory per token across all 10 QSA layers (head_dim=256, 2 KV heads, group_size=64):
+- Raw BF16 cache + full raw indexer (stock oMLX):         ~31.3 KB/tok
+- K8V8 + full raw indexer (previous Nuemac):              ~14.2 KB/tok
+- K8V8 + compacted rolling-tail indexer (bit-exact):      ~11.5 KB/tok (+23% pool)
+- K8V4 (8-bit K, 4-bit V) + compacted indexer:             ~8.96 KB/tok (+58% pool!)
+- Plus zero-copy shared-prefix deduplication in RaggedQ8KV: N concurrent agents sharing a P-token
+  system+tools prefix store those P tokens ONCE in the active GPU pool instead of N times.
 
-What stays as oMLX has it: the indexer (raw keys bf16, so the blocks it selects are chosen exactly as in the bf16
-cache), the selection functions, the projections and norms, the SDPA kernel. What is new:
-- Q8Cache: oMLX's QSAQuantizedKVCache with capacity reserved once (no doubling) and the attention routes below.
-- Q8Batch: oMLX's BatchQSAKVCache (padded indexer bank, pooled-block bank, batched selection) whose K/V lives in a
-  ragged 8-bit pool (RaggedQ8KV): every row keeps only its own tokens in one buffer per layer, so a batch holding a
-  200K-token conversation and fifteen short ones stores 200K + 15 short rows of K/V, not 16 x 200K. It reports the
-  padded geometry (left_padding, offset, _idx) the indexer bank expects.
-- Attention routes for both cache types (patched into Qwen4ExpAttention.__call__): decode (one row, or a batch),
-  prompt chunks and MTP verify windows. Prompt chunks dequantize the cache once per chunk (cheap next to a chunk's
-  compute) and run oMLX's gathered-prefill kernel; decode and verify gather only the selected rows.
-
-Credit: the QSA cache, indexer, selection and kernels are oMLX's (omlx/patches/mlx_vlm_qwen4_exp_compat); this file
-only stores K/V differently and routes attention over it.
+Credit: the QSA cache, indexer, selection and kernels are oMLX's (omlx/patches/mlx_vlm_qwen4_exp_compat);
+this file stores K/V and indexer state compactly and routes attention through nuekernels/qsa8.py.
 """
 import logging
 import math
@@ -28,24 +20,40 @@ import mlx.core as mx
 
 log = logging.getLogger("nuemac.qwen4")
 
-GROUP, BITS = 64, 8
-# Decode/verify attention straight from the codes (nuekernels/qsa8.py: split-K flash decoding with dequantization in
-# the dot product): 16 rows x 2K keys 1.19 -> 0.40 ms a layer on an M4 Max. NUEMAC_QSA8_KERNEL=0: the MLX route
-# (gather, dequantize, SDPA).
+GROUP = 64
+K_BITS = 8
+V_BITS = 8                # Set to 4 by install(v_bits=4) for K8V4 mode
 USE_KERNEL = os.environ.get("NUEMAC_QSA8_KERNEL", "1") != "0"
 KERNEL_CFG = dict(chunk=256, sg=4, rt=2)
 KV_STEP = 4096            # single-sequence growth past the reserved length
 ROW_SLACK = 1024          # spare keys a row gets in the batch pool on joining or growing
+TAIL_KEEP_BLOCKS = 4      # keep 16 already-pooled raw tokens in tail for MTP/DFlash2 rollback safety
+BATCH_TAIL_CAP = 64       # per-lane rolling raw indexer buffer capacity in Q8Batch
 _PATCHED = False
 Q8Cache = Q8Batch = RaggedQ8KV = None
 
 
-def _deq(parts):
-    return mx.dequantize(*parts, group_size=GROUP, bits=BITS)
+def _deq_k(parts):
+    return mx.dequantize(*parts, group_size=GROUP, bits=K_BITS)
+
+
+def _deq_v(parts):
+    vbits = 4 if parts[0].shape[-1] == 32 else 8
+    return mx.dequantize(*parts, group_size=GROUP, bits=vbits)
 
 
 def _round(n, step):
     return -(-int(n) // step) * step
+
+
+def _pool_blocks(raw_k, raw_p, ratio, k_layernorm, apply_rope):
+    """Pool complete `ratio`-token blocks from raw_k [1, nb*ratio, D] and raw_p ([1, N] or [3, 1, N])."""
+    nb = int(raw_k.shape[1]) // ratio
+    if nb <= 0:
+        return mx.zeros((1, 0, raw_k.shape[-1]), dtype=raw_k.dtype)
+    nk = k_layernorm(raw_k)[:, None, :, :]
+    nk = apply_rope(nk, raw_p)[:, 0, :, :]
+    return nk.reshape(1, nb, ratio, raw_k.shape[-1]).mean(axis=2).astype(raw_k.dtype)
 
 
 # ---- caches ---------------------------------------------------------------------------------------------------------
@@ -54,19 +62,49 @@ def _classes():
     from mlx_vlm.models.qwen4_exp import language as L
 
     class _Q8Cache(L.QSAQuantizedKVCache):
-        """One sequence's 8-bit QSA cache. Capacity: the reserved length (reserve_kv, the engine's cache band) in one
-        allocation, then KV_STEP at a time; never doubled."""
+        """One sequence's compact QSA cache (8-bit K, 8-or-4-bit V, compacted rolling-tail indexer).
 
-        def __init__(self):
-            super().__init__(group_size=GROUP, bits=BITS)
+        Once 4-token blocks are pooled into `_pooled_index_keys` (0.64 KB/tok), earlier raw indexer
+        keys + positions (2.68 KB/tok) are discarded, retaining only a rolling tail of <= 19 tokens
+        for speculative rollback and incomplete block completion. Bit-exact to full raw indexer.
+        """
+
+        def __init__(self, v_bits=None):
+            super().__init__(group_size=GROUP, bits=K_BITS)
+            self.v_bits = V_BITS if v_bits is None else int(v_bits)
             self._kv_reserve = 0
+            self._shared_pid = None       # optional (prefix_hash, prefix_len) for batch deduplication
+            # Compact rolling-tail raw indexer state
+            self._tail_k = None           # [1, t_len, 128] bf16
+            self._tail_p = None           # [1, t_len] or [3, 1, t_len] int32
+            self._tail_start = 0          # absolute position of _tail_k[:, 0] (always multiple of ratio)
+            self._index_offset = 0
+            self._pooled_index_keys = None
+            self._pooled_index_offset = 0
+            self._pooled_index_ratio = 4
+            self._pooled_index_tag = None
 
         def reserve_kv(self, n):
             self._kv_reserve = max(getattr(self, "_kv_reserve", 0), int(n))
 
+        def reserve_indexer(self, n):
+            # Compact rolling-tail indexer never allocates full-length raw key buffers!
+            self._index_reserved_tokens = int(n)
+
+        def reserve_index_capacity(self, n):
+            self._index_reserved_tokens = int(n)
+
         @property
         def capacity(self):
             return 0 if self.keys is None else int(self.keys[0].shape[2])
+
+        @property
+        def index_keys(self):
+            return self._tail_k
+
+        @property
+        def index_position_ids(self):
+            return self._tail_p
 
         def _ensure(self, keys, values, needed):
             cap = self.capacity
@@ -75,8 +113,8 @@ def _classes():
             new = _round(max(needed, getattr(self, "_kv_reserve", 0)), KV_STEP)
             B, H = keys.shape[:2]
 
-            def alloc(dim, old):
-                parts = (mx.zeros((B, H, new, dim * BITS // 32), mx.uint32),
+            def alloc(dim, bits, old):
+                parts = (mx.zeros((B, H, new, dim * bits // 32), mx.uint32),
                          mx.zeros((B, H, new, dim // GROUP), keys.dtype),
                          mx.zeros((B, H, new, dim // GROUP), keys.dtype))
                 if old is not None and self.offset:
@@ -84,15 +122,15 @@ def _classes():
                         p[..., : self.offset, :] = o[..., : self.offset, :]
                 return parts
 
-            self.keys = alloc(keys.shape[-1], self.keys)
-            self.values = alloc(values.shape[-1], self.values)
+            self.keys = alloc(keys.shape[-1], K_BITS, self.keys)
+            self.values = alloc(values.shape[-1], self.v_bits, self.values)
             self._geometric_capacity_managed = False
 
         def update_and_fetch(self, keys, values):
             prev, n = self.offset, keys.shape[2]
             self._ensure(keys, values, prev + n)
-            qk = mx.quantize(keys, group_size=GROUP, bits=BITS)
-            qv = mx.quantize(values, group_size=GROUP, bits=BITS)
+            qk = mx.quantize(keys, group_size=GROUP, bits=K_BITS)
+            qv = mx.quantize(values, group_size=GROUP, bits=self.v_bits)
             for i in range(3):
                 self.keys[i][..., prev: prev + n, :] = qk[i]
                 self.values[i][..., prev: prev + n, :] = qv[i]
@@ -100,10 +138,110 @@ def _classes():
             return (tuple(x[..., : self.offset, :] for x in self.keys),
                     tuple(x[..., : self.offset, :] for x in self.values))
 
+        def update_indexer(self, keys: mx.array, position_ids: mx.array):
+            if keys.ndim != 3 or position_ids.ndim not in {2, 3}:
+                raise ValueError("QSA index updates require [B,S,D] keys and positions")
+            if self._tail_k is None:
+                self._tail_k = keys
+                self._tail_p = position_ids
+                self._tail_start = self._index_offset
+            else:
+                tp = self._tail_p
+                np_ = position_ids
+                if tp.ndim == 3 and np_.ndim == 2:
+                    np_ = mx.broadcast_to(np_[None], (tp.shape[0], *np_.shape))
+                elif tp.ndim == 2 and np_.ndim == 3:
+                    tp = mx.broadcast_to(tp[None], (np_.shape[0], *tp.shape))
+                self._tail_k = mx.concatenate([self._tail_k, keys], axis=1)
+                self._tail_p = mx.concatenate([tp, np_], axis=-1)
+            self._index_offset = self._tail_start + int(self._tail_k.shape[1])
+            return self._tail_k, self._tail_p
+
+        def pooled_indexer_keys(self, compress_ratio: int, index_key_norm, apply_index_rope, *, cache_tag=None):
+            complete_blocks = self._index_offset // compress_ratio
+            self._pooled_index_ratio = compress_ratio
+            self._pooled_index_tag = cache_tag
+            p0 = self._pooled_index_offset
+            if complete_blocks > p0 and self._tail_k is not None:
+                t0 = p0 * compress_ratio - self._tail_start
+                t1 = complete_blocks * compress_ratio - self._tail_start
+                if t0 < 0:
+                    raise ValueError(f"Q8Cache compacted past requested block {p0} (tail_start={self._tail_start})")
+                rk = self._tail_k[:, t0:t1, :]
+                rp = self._tail_p[..., t0:t1]
+                new_pooled = _pool_blocks(rk, rp, compress_ratio, index_key_norm, apply_index_rope)
+                cur_cap = 0 if self._pooled_index_keys is None else int(self._pooled_index_keys.shape[1])
+                if complete_blocks > cur_cap:
+                    res_blks = getattr(self, "_index_reserved_tokens", 0) // compress_ratio
+                    new_cap = _round(max(complete_blocks, res_blks, cur_cap + 1024), 1024)
+                    nbuf = mx.zeros((1, new_cap, new_pooled.shape[-1]), dtype=new_pooled.dtype)
+                    if self._pooled_index_keys is not None and p0 > 0:
+                        nbuf[:, :p0, :] = self._pooled_index_keys[:, :p0, :]
+                    self._pooled_index_keys = nbuf
+                self._pooled_index_keys[:, p0:complete_blocks, :] = new_pooled
+                self._pooled_index_offset = complete_blocks
+
+                # Compact rolling raw tail: keep only TAIL_KEEP_BLOCKS (16 tokens) + incomplete tail (0..3)!
+                keep_start = max(0, (complete_blocks - TAIL_KEEP_BLOCKS) * compress_ratio)
+                drop = keep_start - self._tail_start
+                if drop > 0:
+                    self._tail_k = mx.contiguous(self._tail_k[:, drop:, :])
+                    self._tail_p = mx.contiguous(self._tail_p[..., drop:])
+                    self._tail_start = keep_start
+
+            if self._pooled_index_keys is None or self._pooled_index_offset == 0:
+                dim = 128 if self._tail_k is None else int(self._tail_k.shape[-1])
+                dt = mx.bfloat16 if self._tail_k is None else self._tail_k.dtype
+                return mx.zeros((1, 0, dim), dtype=dt)
+            return self._pooled_index_keys[:, : self._pooled_index_offset]
+
+        def snapshot_indexer(self):
+            """Lightweight exact snapshot (<= 19 raw tail tokens + block offset) for arbitrary restore()."""
+            return (
+                int(self.offset),
+                int(self._index_offset),
+                int(self._pooled_index_offset),
+                int(self._tail_start),
+                mx.contiguous(self._tail_k) if self._tail_k is not None else None,
+                mx.contiguous(self._tail_p) if self._tail_p is not None else None,
+                self._shared_pid,
+            )
+
+        def restore_indexer_snapshot(self, snap):
+            off, ix_off, po, ts, tk, tp, spid = snap
+            if self.offset > off:
+                self.offset = off
+            self._index_offset = ix_off
+            self._pooled_index_offset = po
+            self._tail_start = ts
+            self._tail_k = tk
+            self._tail_p = tp
+            self._shared_pid = spid
+
+        def trim(self, n):
+            n = min(self.offset, int(n))
+            self.offset -= n
+            new_ix = max(0, self._index_offset - n)
+            self._index_offset = new_ix
+            self._pooled_index_offset = min(self._pooled_index_offset, new_ix // self._pooled_index_ratio)
+            if self._tail_k is not None:
+                keep = new_ix - self._tail_start
+                if keep <= 0:
+                    self._tail_k = self._tail_p = None
+                    self._tail_start = new_ix
+                else:
+                    self._tail_k = self._tail_k[:, :keep, :]
+                    self._tail_p = self._tail_p[..., :keep]
+            if self._shared_pid is not None and self.offset < self._shared_pid[1]:
+                self._shared_pid = None
+            return n
+
         def extract(self, idx):
             c = super().extract(idx)
             c.__class__ = _Q8Cache
+            c.v_bits = self.v_bits
             c._kv_reserve = 0
+            c._shared_pid = self._shared_pid
             return c
 
         def to_batch(self, left_padding):
@@ -114,19 +252,29 @@ def _classes():
             return _Q8Batch.merge(caches)
 
     class _RaggedQ8KV:
-        """Batch K/V in one 8-bit pool per layer: parts (codes, scales, biases) of shape [P, H, d]; row b owns
-        pool rows base[b] .. base[b] + cap[b] and has lens[b] keys. Lengths are tracked on the host (every append
-        adds the same count to every row; trim takes the same from every row), so no step reads the GPU.
-        Geometry as BatchKVCache reports it: _idx = longest row, left_padding[b] = _idx - lens[b], offset = lens."""
+        """Batch K/V in one compact pool per layer with zero-copy shared-prefix deduplication.
 
-        def __init__(self):
+        Lanes that share the same `_shared_pid = (key_hash, prefix_len)` share ONE physical
+        copy of tokens `0 .. prefix_len - 1` at `shared_base[b]` and only allocate private pool
+        rows `[priv_base[b] .. priv_base[b] + priv_cap[b] - 1]` for their suffix `prefix_len .. lens[b] - 1`.
+        """
+
+        def __init__(self, v_bits=None):
+            self.v_bits = V_BITS if v_bits is None else int(v_bits)
             self.kp = self.vp = None
-            self.base, self.cap, self.lens = [], [], []
+            self.lens = []
+            # Per-lane shared-prefix + private-suffix layout
+            self.shared_pid = []       # None or key_hash
+            self.shared_len = []       # 0 or prefix_len
+            self.shared_base = []      # 0 or pool offset of shared prefix block
+            self.priv_base = []        # pool offset of lane's private suffix
+            self.priv_cap = []         # allocated private capacity
+            self.priv_len = []         # lens[b] - shared_len[b]
+            self._has_shared = False
             self._idx = 0
             self._right_padding = None
-            self._dev = None                 # (base, lens) as device arrays, rebuilt when they change
+            self._dev = None           # cached device arrays for token->pool mapping
 
-        # geometry
         @property
         def left_padding(self):
             return mx.array([self._idx - n for n in self.lens], dtype=mx.int32)
@@ -183,58 +331,134 @@ def _classes():
         def state(self):
             raise NotImplementedError("ragged 8-bit batch has no flat state; extract rows instead")
 
-        # layout
-        def _layout(self, rows, caps):
-            """New pool from rows: list of (kparts, vparts, length) with parts [n, H, d] (or None, 0)."""
-            sample = next(r for r in rows if r[0] is not None)
-            base, total = [], 0
-            for c in caps:
-                base.append(total)
+        def _layout(self, rows, priv_caps):
+            """Rebuild pool from rows: list of (sh_pid, sh_len, sh_kp, sh_vp, pr_kp, pr_vp, pr_len)."""
+            sample = None
+            for r in rows:
+                if r[2] is not None:
+                    sample = (r[2], r[3])
+                    break
+                if r[4] is not None:
+                    sample = (r[4], r[5])
+                    break
+            if sample is None:
+                self.kp = self.vp = None
+                self.shared_pid = [None] * len(rows)
+                self.shared_len = [0] * len(rows)
+                self.shared_base = [0] * len(rows)
+                self.priv_base = [0] * len(rows)
+                self.priv_cap = list(priv_caps)
+                self.priv_len = [0] * len(rows)
+                self._has_shared = False
+                self._dev = None
+                return
+
+            # Deduplicate unique shared prefixes ONCE at the front of the pool!
+            shared_regions = {}   # (pid, sh_len) -> (base_offset, sh_kp, sh_vp)
+            total = 0
+            sh_pids, sh_lens, sh_bases = [], [], []
+            for r in rows:
+                pid, slen, skp, svp = r[0], r[1], r[2], r[3]
+                if pid is not None and slen > 0 and skp is not None:
+                    skey = (pid, slen)
+                    if skey not in shared_regions:
+                        shared_regions[skey] = (total, skp, svp)
+                        total += slen
+                    sh_pids.append(pid)
+                    sh_lens.append(slen)
+                    sh_bases.append(shared_regions[skey][0])
+                else:
+                    sh_pids.append(None)
+                    sh_lens.append(0)
+                    sh_bases.append(0)
+
+            pr_bases = []
+            for c in priv_caps:
+                pr_bases.append(total)
                 total += c
 
             def build(which):
                 out = []
                 for i, ref in enumerate(sample[which]):
                     buf = mx.zeros((total, *ref.shape[1:]), ref.dtype)
-                    for b, r in zip(base, rows):
-                        if r[2]:
-                            buf[b: b + r[2]] = r[which][i][: r[2]]
+                    for (_, slen), (sbase, skp, svp) in shared_regions.items():
+                        src = skp if which == 0 else svp
+                        buf[sbase: sbase + slen] = src[i][:slen]
+                    for b, r in enumerate(rows):
+                        plen = r[6]
+                        if plen > 0:
+                            src = r[4] if which == 0 else r[5]
+                            buf[pr_bases[b]: pr_bases[b] + plen] = src[i][:plen]
                     out.append(buf)
                 return tuple(out)
 
             self.kp, self.vp = build(0), build(1)
             mx.eval(self.kp, self.vp)
-            self.base, self.cap = base, list(caps)
+            self.shared_pid = sh_pids
+            self.shared_len = sh_lens
+            self.shared_base = sh_bases
+            self.priv_base = pr_bases
+            self.priv_cap = list(priv_caps)
+            self.priv_len = [r[6] for r in rows]
+            self.lens = [sl + pl for sl, pl in zip(sh_lens, self.priv_len)]
+            self._has_shared = any(sl > 0 for sl in sh_lens)
+            self._idx = max(self.lens) if self.lens else 0
             self._dev = None
 
         def _rows(self, keep=None):
             keep = range(len(self.lens)) if keep is None else keep
             out = []
             for b in keep:
-                s, n = self.base[b], self.lens[b]
-                out.append((tuple(p[s: s + n] for p in self.kp), tuple(p[s: s + n] for p in self.vp), n))
+                sl = self.shared_len[b]
+                sb = self.shared_base[b]
+                pl = self.priv_len[b]
+                pb = self.priv_base[b]
+                skp = tuple(p[sb: sb + sl] for p in self.kp) if (sl > 0 and self.kp is not None) else None
+                svp = tuple(p[sb: sb + sl] for p in self.vp) if (sl > 0 and self.vp is not None) else None
+                pkp = tuple(p[pb: pb + pl] for p in self.kp) if (pl > 0 and self.kp is not None) else None
+                pvp = tuple(p[pb: pb + pl] for p in self.vp) if (pl > 0 and self.vp is not None) else None
+                out.append((self.shared_pid[b], sl, skp, svp, pkp, pvp, pl))
             return out
 
         def _device(self):
             if self._dev is None:
-                self._dev = (mx.array(self.base, dtype=mx.int32), mx.array(self.lens, dtype=mx.int32))
+                self._dev = (
+                    mx.array(self.priv_base, dtype=mx.int32),
+                    mx.array(self.priv_len, dtype=mx.int32),
+                    mx.array(self.shared_base, dtype=mx.int32),
+                    mx.array(self.shared_len, dtype=mx.int32),
+                )
             return self._dev
 
+        def map_tokens(self, tokens):
+            """Map row-relative token indices [B, S] to physical pool rows [B, S]."""
+            pr_base, _, sh_base, sh_len = self._device()
+            if not self._has_shared:
+                return pr_base[:, None] + tokens
+            return mx.where(tokens < sh_len[:, None], sh_base[:, None] + tokens,
+                            pr_base[:, None] + (tokens - sh_len[:, None]))
+
+        def tail_pool_rows(self, prev_lens, W):
+            """Physical pool rows [B, W] for the W newly appended block tokens (always in private suffix!)."""
+            pr_base, _, _, sh_len = self._device()
+            pr_prev = mx.array(prev_lens, dtype=mx.int32) - sh_len
+            return (pr_base + pr_prev)[:, None] + mx.arange(W, dtype=mx.int32)[None, :]
+
         def update_and_fetch(self, keys, values):
-            """Append L keys to every row (keys [B, H, L, D])."""
+            """Append L keys to every lane's private suffix (keys [B, H, L, D])."""
             B, H, L, _ = keys.shape
-            if any(n + L > c for n, c in zip(self.lens, self.cap)):
-                caps = [max(c, _round(n + L + ROW_SLACK, 256)) for n, c in zip(self.lens, self.cap)]
+            if any(pl + L > c for pl, c in zip(self.priv_len, self.priv_cap)):
+                caps = [max(c, _round(pl + L + ROW_SLACK, 256)) for pl, c in zip(self.priv_len, self.priv_cap)]
                 self._layout(self._rows(), caps)
-            base, lens = self._device()
-            at = (base + lens)[:, None] + mx.arange(L, dtype=mx.int32)[None]          # [B, L]
-            at = at.reshape(-1)
-            qk = mx.quantize(keys, group_size=GROUP, bits=BITS)
-            qv = mx.quantize(values, group_size=GROUP, bits=BITS)
+            pr_base, pr_len, _, _ = self._device()
+            at = ((pr_base + pr_len)[:, None] + mx.arange(L, dtype=mx.int32)[None]).reshape(-1)
+            qk = mx.quantize(keys, group_size=GROUP, bits=K_BITS)
+            qv = mx.quantize(values, group_size=GROUP, bits=self.v_bits)
             for pool, q in zip(self.kp, qk):
                 pool[at] = q.transpose(0, 2, 1, 3).reshape(B * L, H, -1)
             for pool, q in zip(self.vp, qv):
                 pool[at] = q.transpose(0, 2, 1, 3).reshape(B * L, H, -1)
+            self.priv_len = [pl + L for pl in self.priv_len]
             self.lens = [n + L for n in self.lens]
             self._idx += L
             self._dev = None
@@ -243,83 +467,282 @@ def _classes():
         def gather(self, tokens):
             """Dequantized K and V [B, H, S, D] at row-relative token indices tokens [B, S]."""
             B, S = tokens.shape
-            base, _ = self._device()
-            at = (base[:, None] + tokens).reshape(-1)
+            at = self.map_tokens(tokens).reshape(-1)
 
-            def one(parts):
-                g = tuple(mx.take(p, at, axis=0) for p in parts)                         # [B*S, H, d]
-                return _deq(g).reshape(B, S, g[0].shape[1], -1).transpose(0, 2, 1, 3)
+            def one(parts, deq_fn):
+                g = tuple(mx.take(p, at, axis=0) for p in parts)
+                return deq_fn(g).reshape(B, S, g[0].shape[1], -1).transpose(0, 2, 1, 3)
 
-            return one(self.kp), one(self.vp)
+            return one(self.kp, _deq_k), one(self.vp, _deq_v)
 
-        # membership (each copies the pool once, as BatchKVCache's filter/extend do)
         def filter(self, batch_indices):
             keep = batch_indices.tolist() if isinstance(batch_indices, mx.array) else list(batch_indices)
-            rows, caps = self._rows(keep), [self.cap[b] for b in keep]
-            self.lens = [self.lens[b] for b in keep]
+            rows, caps = self._rows(keep), [self.priv_cap[b] for b in keep]
             self._layout(rows, caps)
-            self._idx = max(self.lens) if self.lens else 0
 
         def extend(self, other):
             rows = self._rows() + other._rows()
-            caps = self.cap + other.cap
-            self.lens = self.lens + other.lens
+            caps = self.priv_cap + other.priv_cap
             self._layout(rows, caps)
-            self._idx = max(self._idx, other._idx)
 
         def extract_parts(self, idx):
-            s, n = self.base[idx], self.lens[idx]
+            sl, sb = self.shared_len[idx], self.shared_base[idx]
+            pl, pb = self.priv_len[idx], self.priv_base[idx]
+            n = sl + pl
+            pid = (self.shared_pid[idx], sl) if (self.shared_pid[idx] is not None and sl > 0) else None
 
             def one(parts):
-                return tuple(mx.contiguous(p[s: s + n].transpose(1, 0, 2)[None]) for p in parts)
+                if sl > 0 and pl > 0:
+                    return tuple(mx.contiguous(mx.concatenate([p[sb: sb + sl], p[pb: pb + pl]], axis=0).transpose(1, 0, 2)[None]) for p in parts)
+                if sl > 0:
+                    return tuple(mx.contiguous(p[sb: sb + sl].transpose(1, 0, 2)[None]) for p in parts)
+                return tuple(mx.contiguous(p[pb: pb + pl].transpose(1, 0, 2)[None]) for p in parts)
 
-            return one(self.kp), one(self.vp), n
+            return one(self.kp), one(self.vp), n, pid
 
         def trim(self, n):
-            n = min(n, min(self.lens) if self.lens else 0)
-            self.lens = [x - n for x in self.lens]
-            self._idx -= n
+            n = min(n, min(self.priv_len) if self.priv_len else 0)
+            self.priv_len = [x - n for x in self.priv_len]
+            self.lens = [sl + pl for sl, pl in zip(self.shared_len, self.priv_len)]
+            self._idx = max(self.lens) if self.lens else 0
             self._dev = None
             return n
 
+        def trim_per_row(self, drops):
+            """O(1) per-lane rollback of private suffix tokens."""
+            for b, d in enumerate(drops):
+                d = int(d)
+                if d <= self.priv_len[b]:
+                    self.priv_len[b] -= d
+                else:
+                    rem = d - self.priv_len[b]
+                    self.priv_len[b] = 0
+                    self.shared_len[b] = max(0, self.shared_len[b] - rem)
+                    if self.shared_len[b] == 0:
+                        self.shared_pid[b] = None
+            self.lens = [sl + pl for sl, pl in zip(self.shared_len, self.priv_len)]
+            self._idx = max(self.lens) if self.lens else 0
+            self._dev = None
+
         @classmethod
         def from_singles(cls, caches):
-            out = cls()
-            rows, caps = [], []
+            vb = caches[0].v_bits if caches else V_BITS
+            out = cls(v_bits=vb)
+            rows, priv_caps = [], []
             for c in caches:
                 n = int(c.offset)
+                spid = getattr(c, "_shared_pid", None)
                 if c.keys is None or n == 0:
-                    rows.append((None, None, 0))
+                    rows.append((None, 0, None, None, None, None, 0))
+                    priv_caps.append(_round(max(ROW_SLACK, getattr(c, "_kv_reserve", 0)), 256))
+                    continue
+                if spid is not None and 0 < spid[1] <= n:
+                    pid, sl = spid[0], int(spid[1])
+                    pl = n - sl
+                    skp = tuple(p[0, :, :sl].transpose(1, 0, 2) for p in c.keys)
+                    svp = tuple(p[0, :, :sl].transpose(1, 0, 2) for p in c.values)
+                    pkp = tuple(p[0, :, sl:n].transpose(1, 0, 2) for p in c.keys) if pl > 0 else None
+                    pvp = tuple(p[0, :, sl:n].transpose(1, 0, 2) for p in c.values) if pl > 0 else None
+                    rows.append((pid, sl, skp, svp, pkp, pvp, pl))
+                    priv_caps.append(_round(max(pl + ROW_SLACK, 256), 256))
                 else:
-                    rows.append((tuple(p[0, :, :n].transpose(1, 0, 2) for p in c.keys),
-                                 tuple(p[0, :, :n].transpose(1, 0, 2) for p in c.values), n))
-                caps.append(_round(max(n + ROW_SLACK, getattr(c, "_kv_reserve", 0)), 256))
-            out.lens = [r[2] for r in rows]
-            out._idx = max(out.lens) if out.lens else 0
-            if any(r[0] is not None for r in rows):
-                out._layout(rows, caps)
+                    pkp = tuple(p[0, :, :n].transpose(1, 0, 2) for p in c.keys)
+                    pvp = tuple(p[0, :, :n].transpose(1, 0, 2) for p in c.values)
+                    rows.append((None, 0, None, None, pkp, pvp, n))
+                    priv_caps.append(_round(max(n + ROW_SLACK, getattr(c, "_kv_reserve", 0)), 256))
+            out._layout(rows, priv_caps)
             return out
 
     class _Q8Batch(L.BatchQSAKVCache):
-        """oMLX's batched QSA cache (indexer bank, pooled blocks, selection) over a ragged 8-bit K/V pool."""
+        """Batched QSA cache over a ragged K8V8/K8V4 shared-prefix pool + compacted rolling-tail indexer.
 
-        def __init__(self, left_padding=()):
+        Stores only `_ix_bank [B, blk_cap, 128]` (0.64 KB/tok) plus a tiny rolling raw tail
+        `_ix_tail_k [B, 64, 128]` (16 KB/lane), eliminating the 2.68 KB/tok full raw indexer bank.
+        """
+
+        def __init__(self, left_padding=(), v_bits=None):
             super().__init__(list(left_padding))
-            self.kv_cache = _RaggedQ8KV()
+            self.v_bits = V_BITS if v_bits is None else int(v_bits)
+            self.kv_cache = _RaggedQ8KV(v_bits=self.v_bits)
+            self._ix_tail_k = None       # [B, BATCH_TAIL_CAP, 128] bf16
+            self._ix_tail_p = None       # [B, BATCH_TAIL_CAP] or [3, B, BATCH_TAIL_CAP] int32
+            self._ix_tail_start = []     # absolute start pos of lane b's tail buffer
+            self._ix_lens = []           # absolute indexer length per lane (matches kv_cache.lens)
+            self._ix_bank = None         # [B, bank_cap, 128] bf16 pooled 4-token blocks
+            self._ix_bank_cap = 0
+            self._ix_pooled = []         # number of complete pooled blocks per lane
+            self._ix_ratio = 4
+
+        def _ensure_tail(self, B, ix_dim, pos_ndim, k_dtype):
+            if self._ix_tail_k is not None:
+                return
+            self._ix_tail_k = mx.zeros((B, BATCH_TAIL_CAP, ix_dim), dtype=k_dtype)
+            self._ix_tail_p = (mx.zeros((3, B, BATCH_TAIL_CAP), dtype=mx.int32) if pos_ndim == 3
+                               else mx.zeros((B, BATCH_TAIL_CAP), dtype=mx.int32))
+
+        def _ensure_bank(self, B, need_blocks, ix_dim, dtype):
+            if self._ix_bank is not None and need_blocks <= self._ix_bank_cap:
+                return
+            new_cap = _round(max(need_blocks, self._ix_bank_cap + 256), 256)
+            nb = mx.zeros((B, new_cap, ix_dim), dtype=dtype)
+            if self._ix_bank is not None and self._ix_bank_cap > 0:
+                nb[:, :self._ix_bank_cap, :] = self._ix_bank
+            self._ix_bank = nb
+            self._ix_bank_cap = new_cap
+
+        def append_indexer_ragged(self, raw_keys, positions):
+            """Append W indexer keys [B, W, D] and positions into each lane's compact rolling tail."""
+            B, W, D = raw_keys.shape
+            self._ensure_tail(B, D, positions.ndim, raw_keys.dtype)
+            local_off = [n - ts for n, ts in zip(self._ix_lens, self._ix_tail_start)]
+            # Safety compact if any lane's tail approaches BATCH_TAIL_CAP (rare: happens only if bank wasn't pooled yet)
+            for b in range(B):
+                if local_off[b] + W > BATCH_TAIL_CAP:
+                    # Slide left dropping oldest tokens already pooled (never drop unpooled!)
+                    drop = max(0, (self._ix_pooled[b] - TAIL_KEEP_BLOCKS) * self._ix_ratio - self._ix_tail_start[b])
+                    if drop > 0:
+                        rem = local_off[b] - drop
+                        self._ix_tail_k[b, :rem] = self._ix_tail_k[b, drop: local_off[b]]
+                        if self._ix_tail_p.ndim == 3:
+                            self._ix_tail_p[:, b, :rem] = self._ix_tail_p[:, b, drop: local_off[b]]
+                        else:
+                            self._ix_tail_p[b, :rem] = self._ix_tail_p[b, drop: local_off[b]]
+                        self._ix_tail_start[b] += drop
+                        local_off[b] = rem
+            b_idx = mx.broadcast_to(mx.arange(B, dtype=mx.int32)[:, None], (B, W))
+            t_idx = mx.array(local_off, dtype=mx.int32)[:, None] + mx.arange(W, dtype=mx.int32)[None, :]
+            self._ix_tail_k[b_idx, t_idx] = raw_keys
+            if self._ix_tail_p.ndim == 3:
+                p3 = positions if positions.ndim == 3 else mx.broadcast_to(positions[None], (3, B, W))
+                for ax in range(3):
+                    self._ix_tail_p[ax, b_idx, t_idx] = p3[ax]
+            else:
+                p2 = positions[0] if positions.ndim == 3 else positions
+                self._ix_tail_p[b_idx, t_idx] = p2
+            self._ix_lens = [n + W for n in self._ix_lens]
+
+        def update_pooled_bank_ragged(self, visible_lens, ratio, k_layernorm, apply_rope):
+            """Incrementally pool newly completed `ratio`-token blocks from rolling tail and compact."""
+            B = len(visible_lens)
+            self._ix_ratio = ratio
+            ix_dim = self._ix_tail_k.shape[-1]
+            target_blocks = [n // ratio for n in visible_lens]
+            max_blk = max(target_blocks, default=0)
+            if max_blk == 0:
+                self._ensure_bank(B, 1, ix_dim, self._ix_tail_k.dtype)
+                return self._ix_bank, 0
+            self._ensure_bank(B, max_blk, ix_dim, self._ix_tail_k.dtype)
+            for b in range(B):
+                p0 = self._ix_pooled[b]
+                p1 = target_blocks[b]
+                if p1 <= p0:
+                    continue
+                ts = self._ix_tail_start[b]
+                t0, t1 = p0 * ratio - ts, p1 * ratio - ts
+                rk = self._ix_tail_k[b: b + 1, t0: t1, :]
+                rp = (self._ix_tail_p[:, b: b + 1, t0: t1] if self._ix_tail_p.ndim == 3
+                      else self._ix_tail_p[b: b + 1, t0: t1])
+                pooled_b = _pool_blocks(rk, rp, ratio, k_layernorm, apply_rope)
+                self._ix_bank[b: b + 1, p0: p1, :] = pooled_b.astype(self._ix_bank.dtype)
+                self._ix_pooled[b] = p1
+                # Compact lane b's rolling tail once it grows past 32 tokens
+                local_len = self._ix_lens[b] - ts
+                if local_len > 32:
+                    keep_start = max(ts, (p1 - TAIL_KEEP_BLOCKS) * ratio)
+                    drop = keep_start - ts
+                    if drop > 0:
+                        rem = local_len - drop
+                        self._ix_tail_k[b, :rem] = self._ix_tail_k[b, drop: local_len]
+                        if self._ix_tail_p.ndim == 3:
+                            self._ix_tail_p[:, b, :rem] = self._ix_tail_p[:, b, drop: local_len]
+                        else:
+                            self._ix_tail_p[b, :rem] = self._ix_tail_p[b, drop: local_len]
+                        self._ix_tail_start[b] = keep_start
+            return self._ix_bank, max_blk
+
+        def trim_per_row(self, drops):
+            self.kv_cache.trim_per_row(drops)
+            self._ix_lens = [max(0, n - int(d)) for n, d in zip(self._ix_lens, drops)]
+            self._ix_pooled = [min(p, n // self._ix_ratio) for p, n in zip(self._ix_pooled, self._ix_lens)]
+            self.index_offset = max(self._ix_lens) if self._ix_lens else 0
+
+        def trim(self, n):
+            trimmed = self.kv_cache.trim(n)
+            self._ix_lens = [max(0, x - trimmed) for x in self._ix_lens]
+            self._ix_pooled = [min(p, x // self._ix_ratio) for p, x in zip(self._ix_pooled, self._ix_lens)]
+            self.index_offset = max(self._ix_lens) if self._ix_lens else 0
+            return trimmed
+
+        def filter(self, batch_indices):
+            keep = batch_indices.tolist() if isinstance(batch_indices, mx.array) else list(batch_indices)
+            self.kv_cache.filter(keep)
+            if self._ix_tail_k is not None:
+                k_arr = mx.array(keep, dtype=mx.int32)
+                self._ix_tail_k = mx.take(self._ix_tail_k, k_arr, axis=0)
+                self._ix_tail_p = mx.take(self._ix_tail_p, k_arr, axis=1 if self._ix_tail_p.ndim == 3 else 0)
+                if self._ix_bank is not None:
+                    self._ix_bank = mx.take(self._ix_bank, k_arr, axis=0)
+                self._ix_tail_start = [self._ix_tail_start[i] for i in keep]
+                self._ix_lens = [self._ix_lens[i] for i in keep]
+                self._ix_pooled = [self._ix_pooled[i] for i in keep]
+                self.index_offset = max(self._ix_lens) if self._ix_lens else 0
+
+        def extend(self, other):
+            self.kv_cache.extend(other.kv_cache)
+            if self._ix_tail_k is None and other._ix_tail_k is None:
+                return
+            B1, B2 = len(self._ix_lens), len(other._ix_lens)
+            D = (self._ix_tail_k if self._ix_tail_k is not None else other._ix_tail_k).shape[-1]
+            dtype = (self._ix_tail_k if self._ix_tail_k is not None else other._ix_tail_k).dtype
+            p_ndim = max(self._ix_tail_p.ndim if self._ix_tail_p is not None else 2,
+                         other._ix_tail_p.ndim if other._ix_tail_p is not None else 2)
+            nk = mx.zeros((B1 + B2, BATCH_TAIL_CAP, D), dtype=dtype)
+            np_ = (mx.zeros((3, B1 + B2, BATCH_TAIL_CAP), dtype=mx.int32) if p_ndim == 3
+                   else mx.zeros((B1 + B2, BATCH_TAIL_CAP), dtype=mx.int32))
+            if self._ix_tail_k is not None:
+                nk[:B1] = self._ix_tail_k
+                sp = self._ix_tail_p if self._ix_tail_p.ndim == p_ndim else mx.broadcast_to(self._ix_tail_p[None], (3, B1, BATCH_TAIL_CAP))
+                np_[..., :B1, :] = sp
+            if other._ix_tail_k is not None:
+                nk[B1:] = other._ix_tail_k
+                op = other._ix_tail_p if other._ix_tail_p.ndim == p_ndim else mx.broadcast_to(other._ix_tail_p[None], (3, B2, BATCH_TAIL_CAP))
+                np_[..., B1:, :] = op
+            self._ix_tail_k, self._ix_tail_p = nk, np_
+            self._ix_tail_start = self._ix_tail_start + other._ix_tail_start
+            self._ix_lens = self._ix_lens + other._ix_lens
+            bcap = max(self._ix_bank_cap, other._ix_bank_cap)
+            if bcap > 0:
+                nb = mx.zeros((B1 + B2, bcap, D), dtype=dtype)
+                if self._ix_bank is not None:
+                    nb[:B1, :self._ix_bank_cap] = self._ix_bank
+                if other._ix_bank is not None:
+                    nb[B1:, :other._ix_bank_cap] = other._ix_bank
+                self._ix_bank, self._ix_bank_cap = nb, bcap
+            self._ix_pooled = self._ix_pooled + other._ix_pooled
+            self.index_offset = max(self._ix_lens) if self._ix_lens else 0
 
         def extract(self, idx):
-            cache = _Q8Cache()
-            k, v, n = self.kv_cache.extract_parts(idx)
+            cache = _Q8Cache(v_bits=self.v_bits)
+            k, v, n, pid = self.kv_cache.extract_parts(idx)
             if n:
                 cache.keys, cache.values, cache.offset = k, v, n
                 cache._geometric_capacity_managed = False
-            if self.index_keys is not None:
-                pad = self.kv_cache.pads()[idx]
-                keys = mx.contiguous(self.index_keys[idx: idx + 1, pad: self.index_offset])
-                pos = self.index_position_ids
-                pos = mx.contiguous(pos[:, idx: idx + 1, pad: self.index_offset] if pos.ndim == 3
-                                    else pos[idx: idx + 1, pad: self.index_offset])
-                cache._restore_indexer_state(keys, pos)
+                cache._shared_pid = pid
+            if self._ix_tail_k is not None and idx < len(self._ix_lens):
+                ln = self._ix_lens[idx]
+                ts = self._ix_tail_start[idx]
+                tlen = max(0, ln - ts)
+                po = self._ix_pooled[idx]
+                cache._index_offset = ln
+                cache._tail_start = ts
+                if tlen > 0:
+                    cache._tail_k = mx.contiguous(self._ix_tail_k[idx: idx + 1, :tlen])
+                    pos = self._ix_tail_p
+                    cache._tail_p = mx.contiguous(pos[:, idx: idx + 1, :tlen] if pos.ndim == 3 else pos[idx: idx + 1, :tlen])
+                if po > 0 and self._ix_bank is not None:
+                    cache._pooled_index_keys = mx.contiguous(self._ix_bank[idx: idx + 1, :po])
+                    cache._pooled_index_offset = po
+                    cache._pooled_index_ratio = self._ix_ratio
             return cache
 
         @classmethod
@@ -332,24 +755,63 @@ def _classes():
                     rows.append(c)
                 else:
                     raise TypeError(f"Q8Batch cannot merge {type(c).__name__}")
-            out = cls()
+            vb = rows[0].v_bits if rows else V_BITS
+            out = cls(v_bits=vb)
             out.kv_cache = _RaggedQ8KV.from_singles(rows)
-            sample = next((r for r in rows if r.index_keys is not None), None)
+            B = len(rows)
+            sample = next((r for r in rows if r._tail_k is not None or r._pooled_index_keys is not None), None)
             if sample is None:
+                out._ix_lens = [0] * B
+                out._ix_tail_start = [0] * B
+                out._ix_pooled = [0] * B
                 return out
-            for r in rows:
-                n = 0 if r.index_keys is None else r.index_keys.shape[1]
-                if n != int(r.offset):
-                    raise ValueError(f"QSA merge needs aligned K/V and indexer lengths ({int(r.offset)} vs {n})")
-            widest = sample.index_position_ids
-            for r in rows:
-                if r.index_position_ids is not None and r.index_position_ids.ndim > widest.ndim:
-                    widest = r.index_position_ids
-            target = out.kv_cache.size()
-            padded = [L.BatchQSAKVCache._pad_index(r, target, sample.index_keys, widest) for r in rows]
-            out.index_keys = mx.concatenate([p[0] for p in padded], axis=0)
-            out.index_position_ids = mx.concatenate([p[1] for p in padded], axis=1 if widest.ndim == 3 else 0)
-            out.index_offset = target
+            ix_dim = int(sample._tail_k.shape[-1] if sample._tail_k is not None else sample._pooled_index_keys.shape[-1])
+            dtype = sample._tail_k.dtype if sample._tail_k is not None else sample._pooled_index_keys.dtype
+            pos_ndim = max((r._tail_p.ndim for r in rows if r._tail_p is not None), default=2)
+            max_blks = max((r._pooled_index_offset for r in rows), default=0)
+
+            nk = mx.zeros((B, BATCH_TAIL_CAP, ix_dim), dtype=dtype)
+            np_ = (mx.zeros((3, B, BATCH_TAIL_CAP), dtype=mx.int32) if pos_ndim == 3
+                   else mx.zeros((B, BATCH_TAIL_CAP), dtype=mx.int32))
+            bcap = _round(max(max_blks + 64, 256), 256) if max_blks > 0 else 0
+            nb = mx.zeros((B, bcap, ix_dim), dtype=dtype) if bcap > 0 else None
+
+            lens, tstarts, pooleds = [], [], []
+            for b, r in enumerate(rows):
+                n = int(r.offset)
+                po = int(r._pooled_index_offset)
+                ts = int(r._tail_start)
+                lens.append(n)
+                pooleds.append(po)
+                if po > 0 and r._pooled_index_keys is not None and nb is not None:
+                    nb[b: b + 1, :po, :] = r._pooled_index_keys[:, :po, :]
+                if r._tail_k is not None and r._tail_k.shape[1] > 0:
+                    tlen = int(r._tail_k.shape[1])
+                    # If tail exceeds BATCH_TAIL_CAP (e.g. unpooled short prefill), keep last <= BATCH_TAIL_CAP tokens
+                    if tlen > BATCH_TAIL_CAP:
+                        drop = tlen - BATCH_TAIL_CAP
+                        tk = r._tail_k[:, drop:, :]
+                        tp = r._tail_p[..., drop:]
+                        ts += drop
+                        tlen = BATCH_TAIL_CAP
+                    else:
+                        tk, tp = r._tail_k, r._tail_p
+                    nk[b: b + 1, :tlen, :] = tk
+                    if pos_ndim == 3:
+                        tp3 = tp if tp.ndim == 3 else mx.broadcast_to(tp[None], (3, 1, tlen))
+                        np_[:, b: b + 1, :tlen] = tp3
+                    else:
+                        np_[b: b + 1, :tlen] = tp
+                tstarts.append(ts)
+            mx.eval(nk, np_, *([nb] if nb is not None else []))
+            out._ix_tail_k = nk
+            out._ix_tail_p = np_
+            out._ix_tail_start = tstarts
+            out._ix_lens = lens
+            out._ix_bank = nb
+            out._ix_bank_cap = bcap
+            out._ix_pooled = pooleds
+            out.index_offset = max(lens) if lens else 0
             return out
 
     return _Q8Cache, _Q8Batch, _RaggedQ8KV
@@ -363,7 +825,7 @@ def classes():
 
 
 def make():
-    return classes()[0]()
+    return classes()[0](v_bits=V_BITS)
 
 
 # ---- attention ------------------------------------------------------------------------------------------------------
@@ -396,9 +858,12 @@ def _select_tokens(index_queries, pooled_index_keys, key_tokens, *, indexer_head
     return selected
 
 
-def _take_deq(parts, rows):
-    """Rows (int32 [S]) of a single cache's parts [1, H, N, d], dequantized: [1, H, S, D]."""
-    return _deq(tuple(mx.take(p, rows, axis=2) for p in parts))
+def _take_deq_k(parts, rows):
+    return _deq_k(tuple(mx.take(p, rows, axis=2) for p in parts))
+
+
+def _take_deq_v(parts, rows):
+    return _deq_v(tuple(mx.take(p, rows, axis=2) for p in parts))
 
 
 def _indexer_inputs(self, x, verify):
@@ -412,7 +877,7 @@ def _indexer_inputs(self, x, verify):
 
 
 def _single(self, x, cache, position_ids, verify):
-    """Q8Cache: decode (1 row), prompt chunk, or MTP verify window (rows attend as serial decode steps would)."""
+    """Q8Cache: decode (1 row), prompt chunk, or MTP verify window."""
     from mlx_vlm.models.qwen4_exp import language as L
     from mlx_vlm.models.qwen4_exp import qsa_fast as q
     from mlx_vlm.speculative.ops.linear import _target_verify_linear, _target_verify_linears
@@ -436,9 +901,11 @@ def _single(self, x, cache, position_ids, verify):
             n = past + row + 1
             cache.update_indexer(raw_keys[:, row: row + 1], text_pos[..., row: row + 1])
             qrow = mx.contiguous(queries[:, :, row: row + 1])
+            # Always keep pooled bank updated & raw tail compacted even below block_topk!
+            pk_now = pooled()
             sel = None
             if n // ratio > ix.block_topk:
-                sel = _select_tokens(iq[:, row: row + 1], pooled(), n, indexer_head_dim=ix.head_dim,
+                sel = _select_tokens(iq[:, row: row + 1], pk_now, n, indexer_head_dim=ix.head_dim,
                                      compress_ratio=ratio, token_budget=budget)[0]
             if USE_KERNEL:
                 from nuekernels import qsa8
@@ -448,38 +915,105 @@ def _single(self, x, cache, position_ids, verify):
                                 self.scale, **KERNEL_CFG)
             else:
                 if sel is not None:
-                    k, v = _take_deq(kq, sel), _take_deq(vq, sel)
+                    k, v = _take_deq_k(kq, sel), _take_deq_v(vq, sel)
                 else:
-                    k, v = _deq(tuple(p[..., :n, :] for p in kq)), _deq(tuple(p[..., :n, :] for p in vq))
+                    k, v = _deq_k(tuple(p[..., :n, :] for p in kq)), _deq_v(tuple(p[..., :n, :] for p in vq))
                 o = q._decode_qsa_sdpa(qrow, k.astype(qrow.dtype), v.astype(qrow.dtype), self.scale)
             outs.append(o.transpose(0, 2, 1, 3))
         out = outs[0] if length == 1 else mx.concatenate(outs, axis=1)
     else:
         raw_all, pos_all = cache.update_indexer(raw_keys, text_pos)
         pk = pooled()
-        k_all, v_all = _deq(kq).astype(queries.dtype), _deq(vq).astype(queries.dtype)
         dense = min(length, max(0, budget + ratio - 1 - past))
         if length - dense == 1:
             dense -= 1
+        use_sparse_q8 = (
+            USE_KERNEL
+            and queries.dtype == mx.bfloat16
+            and ratio == 4
+            and self.num_attention_heads // self.num_key_value_heads == 8
+        )
         outs = []
         if dense:
+            dn = past + dense
+            k_d = _deq_k(tuple(p[..., :dn, :] for p in kq)).astype(queries.dtype)
+            v_d = _deq_v(tuple(p[..., :dn, :] for p in vq)).astype(queries.dtype)
             outs.append(mx.fast.scaled_dot_product_attention(
-                queries[:, :, :dense], k_all[:, :, : past + dense], v_all[:, :, : past + dense],
-                scale=self.scale, mask="causal").transpose(0, 2, 1, 3))
+                queries[:, :, :dense], k_d, v_d, scale=self.scale, mask="causal"
+            ).transpose(0, 2, 1, 3))
         if dense < length:
-            outs.append(q.contiguous_causal_gathered_qsa(
-                queries[:, :, dense:], k_all, v_all, iq[:, dense:], raw_all, pos_all,
-                num_query_heads=self.num_attention_heads, num_key_value_heads=self.num_key_value_heads,
-                head_dim=self.head_dim, indexer_head_dim=ix.head_dim, compress_ratio=ratio, token_budget=budget,
-                index_key_norm=ix.k_layernorm, apply_index_rope=ix._apply_rope, pooled_index_keys=pk))
+            if use_sparse_q8:
+                outs.append(_prefill_sparse_q8(
+                    queries[:, :, dense:], cache, iq[:, dense:], pk,
+                    past + dense, past + length,
+                    num_kv_heads=self.num_key_value_heads, indexer_head_dim=ix.head_dim,
+                    compress_ratio=ratio, token_budget=budget, scale=self.scale,
+                ))
+            else:
+                k_all, v_all = _deq_k(kq).astype(queries.dtype), _deq_v(vq).astype(queries.dtype)
+                outs.append(q.contiguous_causal_gathered_qsa(
+                    queries[:, :, dense:], k_all, v_all, iq[:, dense:], raw_all, pos_all,
+                    num_query_heads=self.num_attention_heads, num_key_value_heads=self.num_key_value_heads,
+                    head_dim=self.head_dim, indexer_head_dim=ix.head_dim, compress_ratio=ratio, token_budget=budget,
+                    index_key_norm=ix.k_layernorm, apply_index_rope=ix._apply_rope, pooled_index_keys=pk))
         out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=1)
     out = out.reshape(batch, length, -1) * mx.sigmoid(gate)
     return _target_verify_linear(self.o_proj, out) if verify else self.o_proj(out)
 
 
+def _prefill_sparse_q8(queries, cache, index_queries, pooled_keys, query_start, key_tokens, *,
+                       num_kv_heads, indexer_head_dim, compress_ratio, token_budget, scale):
+    """Zero-dequant 8-bit/K8V4 sparse QSA prefill using exact oMLX block selection + qsa8.prefill_sparse_attend."""
+    from mlx_vlm.models.qwen4_exp import qsa_fast as q
+    from nuekernels import qsa8
+
+    q_tokens = int(queries.shape[2])
+    max_blocks = key_tokens // compress_ratio
+    block_budget = token_budget // compress_ratio
+    q_chunk = min(q_tokens, 512, max(32, (64 * 1024 * 1024) // max(1, max_blocks * 4)))
+    selected_width = min(max_blocks, block_budget)
+
+    outs = []
+    for start in range(0, q_tokens, q_chunk):
+        stop = min(start + q_chunk, q_tokens)
+        ct = stop - start
+        abs_q = query_start + mx.arange(start, stop, dtype=mx.int32)
+        complete_counts = ((abs_q + 1) // compress_ratio)[None]
+
+        if max_blocks:
+            ciq = index_queries[:, start:stop]
+            block_scores = q._native_indexer_scores(
+                ciq, pooled_keys, head_dim=indexer_head_dim,
+                compress_ratio=compress_ratio, mask_q_offset=query_start + start,
+            )
+            if block_scores is None:
+                block_scores = q._portable_indexer_scores(ciq, pooled_keys, indexer_head_dim)
+                valid_blocks = mx.arange(max_blocks)[None, None, :] < complete_counts[..., None]
+                block_scores = mx.where(valid_blocks, block_scores, mx.finfo(block_scores.dtype).min)
+
+            canonical = mx.broadcast_to(
+                mx.arange(selected_width, dtype=mx.int32)[None, None], (1, ct, selected_width)
+            )
+            if max_blocks > block_budget:
+                ranked = q._native_topk_indices(block_scores, block_budget)
+                if ranked is None:
+                    ranked = mx.argpartition(block_scores, kth=-block_budget, axis=-1)[..., -block_budget:].astype(mx.int32)
+                    ranked = mx.sort(ranked, axis=-1)
+                selected_blocks = mx.where((complete_counts <= block_budget)[..., None], canonical, ranked)
+            else:
+                selected_blocks = canonical
+        else:
+            selected_blocks = mx.zeros((1, ct, 0), dtype=mx.int32)
+
+        outs.append(qsa8.prefill_sparse_attend(
+            queries[:, :, start:stop], cache.keys, cache.values, selected_blocks,
+            query_start + start, num_kv_heads, cache.capacity, scale, ratio=compress_ratio,
+        ))
+    return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=1)
+
+
 def _select_batch(iq, bank, needed, visible, ratio, topk):
-    """oMLX's batched_causal_block_selection for one query a row, with the block scores from the qsa8 kernel (read
-    from the bf16 bank in place instead of an FP32 copy of it). Returns row-relative tokens [B, S] and validity."""
+    """oMLX's batched_causal_block_selection for one query a row, with block scores from qsa8 kernel."""
     from nuekernels import qsa8
 
     complete = visible // ratio
@@ -493,57 +1027,106 @@ def _select_batch(iq, bank, needed, visible, ratio, topk):
 
 
 def _batch(self, x, cache, position_ids):
-    """Q8Batch decode step: every row's selected keys gathered from the ragged pool, one SDPA."""
+    """Q8Batch decode (length == 1) and batched speculative verify (length == W > 1)."""
     from mlx_vlm.models.qwen4_exp import qsa_fast as q
 
     batch, length, _ = x.shape
-    if length != 1:
-        raise NotImplementedError("Q8Batch runs decode steps only (prompts are read one sequence at a time)")
     ix = self.indexer
     ratio = ix.compress_ratio
     kv = cache.kv_cache
-    pads = kv.pads()
+    prev_lens = list(kv.lens)
     iq_raw, raw_keys = _indexer_inputs(self, x, False)
-    positions = position_ids if position_ids is not None else ix._default_position_ids(batch, cache.offset, 1)
-    cache.update_indexer(raw_keys, positions)
+    positions = position_ids if position_ids is not None else ix._default_position_ids(batch, cache.offset, length)
+    rot_pos = positions if positions.ndim == 3 else mx.broadcast_to(positions[None], (3, batch, length))
+    cache.append_indexer_ragged(raw_keys, positions)
     iq = ix._apply_rope(ix.q_layernorm(iq_raw).transpose(0, 2, 1, 3), positions)
     queries, _, _, gate, _ = self._prepare_projected_qkv(self.q_proj(x), self.k_proj(x), self.v_proj(x), cache,
-                                                         position_ids, None, None)
-    lens = kv.lens                                     # after the append: each row's keys incl. this step's
-    if any(n // ratio > ix.block_topk for n in lens):
-        pooled = cache.pooled_indexer_rows(pads, ratio, ix.k_layernorm, ix._apply_rope, cache_tag=ix)
-        visible = mx.array(lens, dtype=mx.int32)[:, None]
-        bank = cache._pooled_bank.keys
-        if USE_KERNEL and bank is not None and bank.dtype == iq.dtype == mx.bfloat16:
-            tokens, valid = _select_batch(iq, bank, pooled.shape[1], visible[:, 0], ratio, ix.block_topk)
+                                                         rot_pos, None, None)
+    lens = kv.lens
+
+    if length == 1:
+        # Always pool newly completed blocks so rolling tail stays compact!
+        bank, needed = cache.update_pooled_bank_ragged(lens, ratio, ix.k_layernorm, ix._apply_rope)
+        if any(n // ratio > ix.block_topk for n in lens):
+            visible = mx.array(lens, dtype=mx.int32)
+            if USE_KERNEL and bank is not None and bank.dtype == iq.dtype == mx.bfloat16:
+                tokens, valid = _select_batch(iq, bank, needed, visible, ratio, ix.block_topk)
+            else:
+                pooled = bank[:, :needed, :]
+                tokens, valid = q.batched_causal_block_selection(iq, pooled, visible[:, None], compress_ratio=ratio,
+                                                                 block_topk=ix.block_topk, indexer_head_dim=ix.head_dim)
+                tokens, valid = tokens[:, 0], valid[:, 0]
         else:
-            tokens, valid = q.batched_causal_block_selection(iq, pooled, visible, compress_ratio=ratio,
-                                                             block_topk=ix.block_topk, indexer_head_dim=ix.head_dim)
-            tokens, valid = tokens[:, 0], valid[:, 0]
+            width = max(lens)
+            cols = mx.arange(width, dtype=mx.int32)[None]
+            n = mx.array(lens, dtype=mx.int32)[:, None]
+            valid = cols < n
+            tokens = mx.where(valid, cols, 0)
+        if USE_KERNEL:
+            from nuekernels import qsa8
+
+            at = mx.where(valid, kv.map_tokens(tokens), -1)
+            out = qsa8.attend(queries, kv.kp, kv.vp, at, self.num_key_value_heads, self.num_key_value_heads, 1,
+                              self.scale, **KERNEL_CFG)
+        else:
+            k, v = kv.gather(tokens)
+            k, v = k.astype(queries.dtype), v.astype(queries.dtype)
+            out = mx.fast.scaled_dot_product_attention(queries, k, v, scale=self.scale, mask=valid[:, None, None])
+        out = out.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+        return self.o_proj(out * mx.sigmoid(gate))
+
+    # Multi-row batched verify (length == W > 1)
+    bank, needed = cache.update_pooled_bank_ragged(prev_lens, ratio, ix.k_layernorm, ix._apply_rope)
+    if any(n // ratio > ix.block_topk for n in prev_lens):
+        visible_hist = mx.array(prev_lens, dtype=mx.int32)
+        iq0 = iq[:, :, :1, :]
+        if USE_KERNEL and bank is not None and bank.dtype == iq0.dtype == mx.bfloat16:
+            tokens_hist, valid_hist = _select_batch(iq0, bank, needed, visible_hist, ratio, ix.block_topk)
+        else:
+            pooled = bank[:, :needed, :]
+            tokens_hist, valid_hist = q.batched_causal_block_selection(
+                iq0, pooled, visible_hist[:, None], compress_ratio=ratio,
+                block_topk=ix.block_topk, indexer_head_dim=ix.head_dim)
+            tokens_hist, valid_hist = tokens_hist[:, 0], valid_hist[:, 0]
     else:
-        width = max(lens)
-        cols = mx.arange(width, dtype=mx.int32)[None]
-        n = mx.array(lens, dtype=mx.int32)[:, None]
-        valid = cols < n
-        tokens = mx.where(valid, cols, 0)
+        width = max(prev_lens) if prev_lens else 0
+        if width > 0:
+            cols = mx.arange(width, dtype=mx.int32)[None]
+            n = mx.array(prev_lens, dtype=mx.int32)[:, None]
+            valid_hist = cols < n
+            tokens_hist = mx.where(valid_hist, cols, 0)
+        else:
+            valid_hist = mx.zeros((batch, 1), dtype=mx.bool_)
+            tokens_hist = mx.zeros((batch, 1), dtype=mx.int32)
+
+    at_hist = mx.where(valid_hist, kv.map_tokens(tokens_hist), -1)
+    at_blk = kv.tail_pool_rows(prev_lens, length)
+
     if USE_KERNEL:
         from nuekernels import qsa8
 
-        base, _ = kv._device()
-        at = mx.where(valid, base[:, None] + tokens, -1)
-        out = qsa8.attend(queries, kv.kp, kv.vp, at, self.num_key_value_heads, self.num_key_value_heads, 1,
-                          self.scale, **KERNEL_CFG)
+        out = qsa8.attend_verify(queries, kv.kp, kv.vp, at_hist, at_blk,
+                                 self.num_key_value_heads, self.num_key_value_heads, 1, self.scale)
     else:
-        k, v = kv.gather(tokens)
+        prev_arr = mx.array(prev_lens, dtype=mx.int32)
+        blk_tokens = prev_arr[:, None] + mx.arange(length, dtype=mx.int32)[None, :]
+        all_tokens = mx.concatenate([tokens_hist, blk_tokens], axis=1)
+        k, v = kv.gather(all_tokens)
         k, v = k.astype(queries.dtype), v.astype(queries.dtype)
-        out = mx.fast.scaled_dot_product_attention(queries, k, v, scale=self.scale, mask=valid[:, None, None])
+        hist_m = mx.broadcast_to(valid_hist[:, None, None, :], (batch, 1, length, tokens_hist.shape[1]))
+        wi = mx.arange(length, dtype=mx.int32)
+        blk_m = mx.broadcast_to((wi[:, None] >= wi[None, :])[None, None, :, :], (batch, 1, length, length))
+        full_m = mx.concatenate([hist_m, blk_m], axis=-1)
+        out = mx.fast.scaled_dot_product_attention(queries, k, v, scale=self.scale, mask=full_m)
+
     out = out.transpose(0, 2, 1, 3).reshape(batch, length, -1)
     return self.o_proj(out * mx.sigmoid(gate))
 
 
-def install():
-    """Route Qwen4ExpAttention calls on Q8Cache / Q8Batch to the paths above (others are untouched)."""
-    global _PATCHED
+def install(v_bits=8):
+    """Route Qwen4ExpAttention calls on Q8Cache / Q8Batch to the compact paths above."""
+    global _PATCHED, V_BITS
+    V_BITS = 4 if int(v_bits) == 4 else 8
     if _PATCHED:
         return
     from mlx_vlm.models.qwen4_exp import language as L
@@ -567,4 +1150,5 @@ def install():
 
     Attn.__call__ = call
     _PATCHED = True
-    log.info("qwen4: 8-bit K/V cache routes installed")
+    log.info("qwen4: compact K%dV%d QSA cache routes installed (rolling-tail indexer + shared-prefix pool)",
+             K_BITS, V_BITS)

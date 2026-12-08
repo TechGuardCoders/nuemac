@@ -71,6 +71,54 @@ Speeds are from `nuemac bench`: a base Mac mini M4 (10-core GPU, 16 GB) at 96K c
   `x-api-key`, constant-time compare) on every route but `/health`. The key is never on the command line.
 - qwen4 maps the reasoning efforts OpenAI-style clients send onto the four its renderer knows (`none` -> off,
   `minimal` -> low, `medium` -> high, `max` -> xhigh; `enable_thinking: false` -> off) instead of failing.
+- **Studio Turbo & Aggregate KV Pool upgrades for `qwen4` (1M native context, 32 concurrent slots, `2.65M` active GPU
+  KV pool, RAM + NVMe prefix cache, and batched kernel tuning):**
+  - **Compacted indexer + `K8V4` asymmetric KV + zero-copy shared-prefix pool + reclaimed prefill pool (`q8kv.py`,
+    `nuekernels/qsa8.py`, `qwen4/__init__.py`, `server.py`):**
+    - Rolling-tail indexer compaction drops already-pooled raw BF16 indexer keys (keeping `<= 19` tail tokens +
+      `0.64 KB/tok` pooled block keys, bit-exact, saving `2.68 KB/tok`).
+    - Default `K8V4` (`--kv-bits 4`; `--kv-bits {0,4,8,16}`) stores QSA keys at 8-bit and values at 4-bit (group-64)
+      across all 4 Metal kernels (`attend`, `attend_verify`, `prefill_sparse_attend`, `gather_dequant`; max error
+      `<= 0.000488`), cutting attention cache from **`14.5 -> 8.75 KB/tok`**. Teacher-forced KL vs BF16 at 6K:
+      **`0.00168`** (`100.0%` top-1 agreement); `12/12` QA; `17/18` tool calls (`9/9` native).
+    - Zero-copy shared-prefix deduplication in `_RaggedQ8KV` stores one shared prefix slab per prefix key in the active
+      decode pool instead of duplicating it per lane (`32` lanes sharing `6,144` tokens: **`518.8 MiB` vs `1,720.3 MiB`**,
+      `3.3x` smaller), with shared-prefix-aware budget accounting.
+    - Reclaiming `2.0 GiB` from `PREFILL_POOL_GB` (`4.0 -> 2.0 GiB`) lifts the active GPU cache budget on 64 GB Macs
+      from **`21.13 -> 23.13 GiB`** (`~2.54M–2.65M` active GPU tokens per Studio, `+79%` raw capacity, and `5M–8M+`
+      effective tokens with shared-prefix dedup across 32 agents).
+  - **Direct 8-bit/4-bit sparse QSA prefill (`nuekernels/qsa8.py` `prefill_sparse_attend`, `q8kv.py`):** prefill reads
+    only the indexer-selected 4-token blocks straight from quantized K/V instead of dequantizing the entire cache to
+    BF16 per chunk (eliminating the 5–10 GiB transient OOM past 256K) and caps the FP32 indexer score tile to <= 64 MiB.
+    Unlocks Qwen4's native **1,048,576 (1M) context** (`BANDS` extended to `1048576`) on 64 GB Macs with zero quality
+    loss: verified **520,452-token needle recall PASS** at **992.4 tok/s** sustained prefill (**`47.88 GiB`** peak GPU
+    memory, `10.7 GiB` headroom remaining).
+  - **Two-tier RAM + NVMe prefix checkpoint cache (`engine/prefix_cache.py`, `--prefix-cache-dir`, `--prefix-cache-gb`,
+    `--prefix-checkpoint-stride`, `--keep-caches` auto=16 on 32+ GB):** longest-prefix SHA-256 checkpoint matching
+    across RAM (shared-prefix cloning for concurrent agents) and persistent `.safetensors` NVMe storage (with FP16 GDN
+    state compression on disk, restored to FP32 on GPU load). Head-to-head on Studio 2 vs Studio 1 baseline: **6-agent
+    4.5K multi-turn TTFT `6.35 s -> 0.095 s` (`66.8x` faster, `99.6%` cache hit)**; **8-agent shared 3.2K system-prompt
+    burst TTFT p95 `42.05 s -> 6.49 s` (`6.5x` faster, `90.2%` cache hit, `5.12x` throughput)**; cold-restart NVMe
+    restore of 4,096 tokens + delta + reply in **`0.90 s`**.
+  - **Batched HC/MoE/GDN tuning + prefill scheduling (`engine/families/qwen4/turbo.py`, `server.py`):** switches HC
+    mixers past 8 rows to batched weight-sharing `prefill_forward`, extends both oMLX's 2-launch fused MoE window and
+    fused batched GDN decode kernel (`_QWEN4_BATCH_DECODE_MAX_ROWS`) to **32 lanes** (unlocking `--slots 32`), skips
+    `lm_head` on intermediate prefill chunks, raises `PREFILL_CHUNK_ALONE` to 4096, and schedules prefill
+    Shortest-Remaining-Prefill-First (SRPF). Aggregate decode scales **`401.5 -> 413.4` (`N=16`) -> `433.8` (`N=24`)
+    -> `456.1 tok/s` (`N=32`, `+13.6%` over baseline max@16 + `2x` slots)**, `12/12` QA.
+    [K8V4 Results](results/2026-12-08-qwen4-studio-turbo-k8v4.json) |
+    [K8V8 Results](results/2026-12-08-qwen4-studio-turbo-vs-baseline.json).
+- Batched DFlash2 speculative decoding for `qwen4` (opt-in via `--draft dflash2 --draft-model <path>`, optional
+  `--dflash2-k N`, telemetry at `GET /status`): runs `RadixArk/Qwen4-35B-A3B-Dflash2` (Apache-2.0) across 1–16
+  concurrent lanes with exact hyper-connection capture (`layers[20,24,28,32,36]`), fused Metal GDN commit+verify
+  (`engine/nuekernels/gdn_verify.py`), GQA-8 KV-shared 8-bit QSA verify (`engine/nuekernels/qsa8.py`), fused sparse-q
+  speculative rejection sampling and radix `top16_rows` (`engine/nuekernels/sample.py`), `SwitchGLU` pad-to-128 tiled
+  grouped-GEMM dispatch, and an adaptive pre-draft `k` controller. Verified 12/12 QA, 18/18 tool calls, exact greedy
+  and sampled distribution, and 16/16 unit tests. On M4 Max 64 GB head-to-head vs baseline: `270.2 vs 153.0 tok/s`
+  (`1.77x`) on Splash-comparable code N=1, `201.3 vs 154.3` (`1.30x`) on pure code N=1, `265.4 vs 243.6` (`1.09x`) at
+  N=4, and `655.8 tok/s` steady-state on uniform boilerplate code at N=16; at `N = 8..16` on diverse coding/agent/prose
+  workloads, plain batching remains faster (`385-403` vs `334-364 tok/s`) due to M4 Max's `4.35x` step-cost roofline, so
+  `--draft auto` keeps `mtp` as the default. [Results](results/2026-12-08-qwen4-dflash2/README.md).
 - Bake-off against Sushi's Qwen3.8-Flash-Next 3bpw on a second identical Mac Studio, same harness at the same time:
   same quality (QA 12/12 both, reasoning 28/28 both, coding 10/12 vs 11/12, tool calls 18/18 vs 12/12, two-hop recall
   at 99K both), ~2.2x faster end to end (394 vs 863 s for 66 requests). Tech Guard's Mac Studio now serves it in

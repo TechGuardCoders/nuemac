@@ -39,6 +39,7 @@ from mlx_lm.sample_utils import make_sampler  # noqa: E402
 
 from families import ContextFull, for_model  # noqa: E402
 from nuekernels.sample import Sampler, available as sample_kernel_ok, sample_step  # noqa: E402
+from prefix_cache import PrefixCache  # noqa: E402
 
 PROFILE = os.environ.get("NUEMAC_PROFILE") == "1"
 
@@ -52,7 +53,7 @@ def _tight_memory(limit, mem):
     allocations (1024-token chunks, 512 MB MLX cache pool, resident bf16 vision tower) that consume it back."""
     return limit < 20 * 2**30 or (mem > 0 and mem <= 24 * 2**30)
 
-BANDS = (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288)
+BANDS = (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)
 
 
 def band_for(n, ctx):
@@ -86,7 +87,10 @@ class Request:
         self.paused = False              # waiting for memory to grow its cache
         self.t1 = 0.0
         self.t_prompt = 0.0
-        self.drafter = None              # CopyDrafter or the family's MTP drafter while this request decodes alone
+        self.drafter = None              # CopyDrafter, MTP drafter, or DFlash2 stats
+        self.draft_kv = None             # per-request DFlash2 sliding context cache (<= 2048 tokens)
+        self._cap_buf = None             # transient tail hidden capture during prefill (<= 2048 tokens)
+        self._shared_pid = None          # (key_hash, shared_len) when sharing zero-copy prefix K/V in DecodeBatch
 
     def cancel(self):
         self.cancelled = True
@@ -219,7 +223,7 @@ class Engine:
         log.info("nuemac %s, family %s", __version__, self.family.NAME)
         self.model_path = model_path
         draft = "off" if os.environ.get("NUEMAC_NO_DRAFT") else options.get("draft", "auto")
-        options = dict(options, mtp=draft in ("auto", "mtp") and hasattr(self.family, "mtp_drafter"))
+        options = dict(options, draft=draft, mtp=draft in ("auto", "mtp") and hasattr(self.family, "mtp_drafter"))
         self.model, self.tok = self.family.load(model_path, options)
         self.decoder = None
         if options.get("compiled_decode", True) and hasattr(self.family, "make_decoder"):
@@ -242,15 +246,35 @@ class Engine:
         self.group = self.family.decode_batch(self.model) if hasattr(self.family, "decode_batch") else None
         if not hasattr(self.family, "batch_cache") and self.group is None:
             self.slots = 1
-        self.keep = max(0, int(options.get("keep_caches", 2)))
+        keep_opt = int(options.get("keep_caches", -1))
+        if keep_opt < 0:
+            self.keep = 2 if small else 16
+        else:
+            self.keep = keep_opt
         self.reply_reserve = max(256, int(options.get("reply_reserve", 8192)))
+        # Multi-turn hybrid checkpoint prefix cache (RAM + optional NVMe SSD spillover)
+        pc_dir = options.get("prefix_cache_dir") or ""
+        pc_gb = float(options.get("prefix_cache_gb", 0.0) or 0.0)
+        self.prefix_stride = max(0, int(options.get("prefix_checkpoint_stride", 4096)))
+        pc_sig = f"{os.path.realpath(model_path)}:kv{getattr(self.model, 'kv_bits', 16)}:{self.family.NAME}"
+        self.prefix_cache = PrefixCache(
+            self.family, self.model, pc_sig,
+            disk_dir=pc_dir, max_disk_gb=pc_gb,
+            max_ram_entries=(0 if small and self.keep <= 2 else max(self.keep, 8)),
+        )
+        # DFlash2 batched speculation (1..slots lanes): takes priority in "auto" when the draft checkpoint is loaded
+        self.dflash2 = None
+        if draft in ("auto", "dflash2") and hasattr(self.family, "dflash2_runner"):
+            self.dflash2 = self.family.dflash2_runner(self.model, fixed_k=options.get("dflash2_k"))
+        if draft == "dflash2" and self.dflash2 is None:
+            raise ValueError("--draft dflash2 requested, but this family/model has no DFlash2 draft loaded")
         # drafts while one request decodes alone: the checkpoint's MTP head where the family has one ("auto" or
         # "mtp"), else copying from the context ("auto" or "copy")
         self.mtp_depth = max(1, int(options.get("mtp_depth", 1)))
-        self.mtp = options["mtp"] and self.family.mtp_drafter(self.model, self.mtp_depth) is not None
+        self.mtp = (self.dflash2 is None) and options["mtp"] and self.family.mtp_drafter(self.model, self.mtp_depth) is not None
         if draft == "mtp" and not self.mtp:
             log.warning("--draft mtp: this model has no MTP head; drafting is off")
-        self.draft = draft == "copy" or (draft == "auto" and not self.mtp)
+        self.draft = (self.dflash2 is None) and (draft == "copy" or (draft == "auto" and not self.mtp))
         weights = mx.get_active_memory()
         # Plan for what macOS needs too, not just the GPU limit: GPU memory is wired, so whatever the engine takes
         # macOS can't page out, and on a 16 GB Mac (limit 14.5 GB) it was left ~1.5 GB: logged-in apps ran from
@@ -264,7 +288,9 @@ class Engine:
         reserve = float(options.get("reserve_gb", -1))
         if reserve < 0:
             reserve = 0.8 if small else 1.5
-        self.budget = plan - weights - int(reserve * 2**30) - self.prefill_pool
+        # Account for DFlash2 draft KV (~10 MiB/slot) and batched verify scratch (~0.5 GiB)
+        dflash_reserve = (self.slots * 10 * 2**20 + 512 * 2**20) if self.dflash2 is not None else 0
+        self.budget = plan - weights - int(reserve * 2**30) - self.prefill_pool - dflash_reserve
         full = self._bytes(band_for(ctx, ctx)) if hasattr(self, "family") else 0
         if self.budget < full:                  # one full-context conversation must always fit
             log.warning("memory plan leaves %.2f GiB for caches, a full %d-token context needs %.2f GiB: using that "
@@ -276,11 +302,13 @@ class Engine:
         self.idle = []                   # finished sequences kept for prompt reuse, oldest first
         self.decode_credit = 0.0         # decode time owed before the next prefill chunk
         self._prof = [0, 0.0, 0.0, 0.0, 0, time.perf_counter()]   # NUEMAC_PROFILE=1: per-step timing
+        draft_label = (f"dflash2 (batched 1..{self.slots})" if self.dflash2 is not None
+                       else f"mtp (depth {self.mtp_depth})" if self.mtp
+                       else "copy" if self.draft else "off")
         log.info("loaded %s: %.2f GiB weights, ctx %d, %d slots, memory plan %.1f of %.1f GiB (GPU limit %.1f), "
                  "cache budget %.2f GiB, prefill chunk %d (%d alone, pool %.1f GiB), drafts %s, stop ids %s", model_path,
                  weights / 2**30, ctx, self.slots, plan / 2**30, mem / 2**30, self.limit / 2**30, self.budget / 2**30,
-                 self.chunk, self.chunk_alone, self.prefill_pool / 2**30,
-                 f"mtp (depth {self.mtp_depth})" if self.mtp else "copy" if self.draft else "off", sorted(self.stop_ids))
+                 self.chunk, self.chunk_alone, self.prefill_pool / 2**30, draft_label, sorted(self.stop_ids))
 
     def family_hint(self, name, value):
         """Tell the family an engine setting its cache sizing depends on (if it cares)."""
@@ -295,7 +323,48 @@ class Engine:
         return 0
 
     def _in_use(self):
-        return sum(self._bytes(r.max_len) for r in self.prefilling + self.decoding + self.idle)
+        pc = getattr(self, "prefix_cache", None)
+        # Active decoding lanes sharing a prefix in RaggedQ8KV store that prefix ONCE, not N times!
+        seen_shared = set()
+        dec_bytes = 0
+        per_tok_kv = 0
+        if self.decoding and hasattr(self.family, "_per_token"):
+            try:
+                per_tok_kv = self.family._per_token(self.model)[0]
+            except Exception:  # noqa: BLE001
+                per_tok_kv = 0
+        for r in self.decoding:
+            b = self._bytes(r.max_len)
+            spid = getattr(r, "_shared_pid", None)
+            if spid is not None and per_tok_kv > 0:
+                if spid in seen_shared:
+                    b = max(0, b - int(per_tok_kv * spid[1]))
+                else:
+                    seen_shared.add(spid)
+            dec_bytes += b
+        other_bytes = sum(self._bytes(r.max_len) for r in self.prefilling + self.idle)
+        return dec_bytes + other_bytes + (pc.ram_bytes() if pc is not None else 0)
+
+    def _evict_for_budget(self, extra_bytes, *, exclude_idle=None):
+        """Evict LRU idle sequences and RAM prefix checkpoints (spilling to NVMe) until extra_bytes fits."""
+        pc = getattr(self, "prefix_cache", None)
+        while self._in_use() + extra_bytes > self.budget:
+            evictable_idle = [r for r in self.idle if r is not exclude_idle]
+            if evictable_idle:
+                evicted = evictable_idle[0]
+                self.idle.remove(evicted)
+                if pc is not None and pc.can_disk and evicted.cache is not None and len(evicted.tokens) >= pc.min_tokens:
+                    pc.put_ram(evicted.tokens, evicted.cache, evicted.max_len, self._bytes(evicted.max_len),
+                               clone=False, also_save_disk=True)
+                    pc.evict_one_ram(spill_to_disk=True)
+                evicted.cache = None
+                evicted.snap = None
+                mx.clear_cache()
+            elif pc is not None and pc.ram:
+                pc.evict_one_ram(spill_to_disk=True)
+                mx.clear_cache()
+            else:
+                break
 
     # -- admission ----------------------------------------------------------------------------------------------
     @staticmethod
@@ -323,10 +392,14 @@ class Engine:
         n, use_snap = self._reuse_len(req, r)
         self.idle.remove(r)
         req.cache, req.tokens, req.snap, req.max_len = r.cache, r.tokens, r.snap, r.max_len
+        req.draft_kv = r.draft_kv
         r.cache = None
+        r.draft_kv = None
         if use_snap:
             self.family.restore(req.cache, req.snap[1])
             req.tokens = req.tokens[:n]
+            if req.draft_kv is not None and len(req.snap) >= 3 and req.snap[2] is not None:
+                req.draft_kv.restore(req.snap[2])
         return n
 
     def _admit(self):
@@ -345,18 +418,40 @@ class Engine:
             req.want = len(req.ids) + req.max_tokens
             need = band_for(len(req.ids) + min(req.max_tokens, self.reply_reserve), self.ctx)
             # memory first: a new cache (or a reused one grown to `need`) must fit beside the running ones
+            pc = getattr(self, "prefix_cache", None)
             cand = self._peek_reusable(req) if req.cache_prompt else None
+            cand_n = self._reuse_len(req, cand)[0] if cand is not None else 0
+            pc_match = pc.peek_longest(req.ids) if (req.cache_prompt and pc is not None) else None
+            pc_n = pc_match[1] if pc_match is not None else 0
+            use_pc = pc_match is not None and pc_n > cand_n
+            if use_pc:
+                cand = None
             new_bytes = self._bytes(need) - (self._bytes(cand.max_len) if cand is not None else 0)
-            while self._in_use() + new_bytes > self.budget and [r for r in self.idle if r is not cand]:
-                evicted = [r for r in self.idle if r is not cand][0]
-                self.idle.remove(evicted)
-                evicted.cache = None
-                evicted.snap = None
-                mx.clear_cache()
+            self._evict_for_budget(new_bytes, exclude_idle=cand)
             if self._in_use() + new_bytes > self.budget and (self.prefilling or self.decoding):
                 return                              # wait for a running sequence to finish
             self.waiting.pop(0)
-            reused = self._claim(req, cand) if cand is not None else 0
+            reused = 0
+            if use_pc:
+                # Preserve shared RAM checkpoints when other requests may share them (e.g. system+tools <= 16K)
+                preserve = pc_match[0] == "ram" and pc_n <= 16384 and pc.can_clone
+                claimed = pc.claim(pc_match, need, preserve_ram=preserve)
+                if claimed is not None:
+                    req.cache, req.max_len, tok_copy, dkv_snap = claimed
+                    req.tokens = tok_copy if tok_copy is not None else list(req.ids[:pc_n])
+                    req.snap = None
+                    req._shared_pid = (pc_match[2], pc_n)
+                    if dkv_snap is not None and getattr(self, "dflash2", None) is not None:
+                        from families.qwen4.dflash2 import DraftKV
+
+                        req.draft_kv = DraftKV(self.dflash2.draft.n_layers, self.dflash2.draft.window)
+                        req.draft_kv.restore(dkv_snap)
+                    reused = pc_n
+            elif cand is not None:
+                reused = self._claim(req, cand)
+            else:
+                if pc is not None and req.cache_prompt:
+                    pc.stats["misses"] += 1
             if req.cache is not None and req.max_len < need:
                 self.family.fit_cache(req.cache, need)
                 req.max_len = need
@@ -373,21 +468,59 @@ class Engine:
         if self.prefill_pool:
             mx.set_cache_limit(self.prefill_pool)
         part = req.todo[: self.chunk if self.decoding else self.chunk_alone]
-        if req.images and any(t < 0 for t in part):
-            h = self.model.model(None, req.cache, input_embeddings=self._image_embeds(req, part))
+        rem_after = len(req.todo) - len(part)
+        need_logits = (rem_after == 0)
+        want_cap = self.dflash2 is not None and rem_after < self.dflash2.draft.window
+        cap = self.family.dflash2_capture_session(self.model, tail=self.dflash2.draft.window) if want_cap else None
+
+        def _run_model():
+            if req.images and any(t < 0 for t in part):
+                return self.model.model(None, req.cache, input_embeddings=self._image_embeds(req, part))
+            if not need_logits:
+                try:
+                    return self.model.model(mx.array(part)[None], req.cache, need_logits=False)
+                except TypeError:
+                    pass
+            return self.model.model(mx.array(part)[None], req.cache)
+
+        if cap is not None:
+            with cap:
+                h = _run_model()
+                cap_h = cap.concat()
         else:
-            h = self.model.model(mx.array(part)[None], req.cache)
-        logits = self.model.logits_from_hidden(h[:, -1:, :])[:, -1, :]
-        mx.eval(logits)
+            h = _run_model()
+            cap_h = None
+        logits = self.model.logits_from_hidden(h[:, -1:, :])[:, -1, :] if need_logits else h[:, -1:, :]
+        if cap_h is not None:
+            mx.eval(logits, cap_h)
+            win = self.dflash2.draft.window
+            if req._cap_buf is None:
+                req._cap_buf = cap_h[:, -win:, :]
+            else:
+                req._cap_buf = mx.concatenate([req._cap_buf, cap_h], axis=1)[:, -win:, :]
+            mx.eval(req._cap_buf)
+        else:
+            mx.eval(logits)
         del h
         if not self.prefill_pool:
             mx.clear_cache()                  # prefill workspaces are large; don't let the pool keep them
+        prev_len = len(req.tokens)
         req.tokens.extend(part)
         req.todo = req.todo[len(part):]
+        # Mid-prefill prefix checkpointing at stride boundaries (enables shared system+tools reuse & long prompt resume)
+        pc = getattr(self, "prefix_cache", None)
+        stride = getattr(self, "prefix_stride", 0)
+        if (pc is not None and stride > 0 and req.cache_prompt and req.todo and not req.cancelled
+                and pc.can_clone and (len(req.tokens) // stride > prev_len // stride)):
+            ck_bytes = self._bytes(band_for(len(req.tokens), self.ctx))
+            if self._in_use() + ck_bytes <= self.budget:
+                pc.put_ram(req.tokens, req.cache, band_for(len(req.tokens), self.ctx), ck_bytes,
+                           clone=True, also_save_disk=pc.can_disk)
         dt = time.time() - t
         req.t_prompt += dt
         self.decode_credit = dt               # decoding sequences get as much time before the next chunk
         if req.cancelled:
+            req._cap_buf = None
             self.prefilling.remove(req)
             self._pool_off()
             self._finish(req, "stop")
@@ -396,10 +529,35 @@ class Engine:
             had_images, req.images = bool(req.images), {}   # features and pixels only matter while reading the prompt
             if had_images and hasattr(self.family, "release_vision") and                     not any(r.images for r in self.prefilling + self.waiting if r is not req):
                 self.family.release_vision(self.model)
+            # Build or extend per-request DFlash2 sliding draft context from captured tail hidden states
+            dkv_snap = None
+            if self.dflash2 is not None:
+                if req._cap_buf is not None:
+                    cap_n = int(req._cap_buf.shape[1])
+                    start_pos = len(req.tokens) - cap_n
+                    if req.draft_kv is not None and req.draft_kv.pos == start_pos:
+                        ks, vs, hc = self.dflash2.draft.project_context(req._cap_buf, start_pos)
+                        req.draft_kv.append(ks, vs, cap_n, h_ctx=hc)
+                        mx.eval(req.draft_kv.k, req.draft_kv.v)
+                    else:
+                        req.draft_kv = self.dflash2.draft.build_single_context(req._cap_buf, start_pos=start_pos)
+                    req._cap_buf = None
+                if req.draft_kv is not None:
+                    dkv_snap = req.draft_kv.snapshot()
             log.info("prompt read: %d tokens in %.1f s, peak GPU memory %.2f GiB", len(req.tokens) - req.reused,
                      req.t_prompt, mx.get_peak_memory() / 2**30)
             mx.reset_peak_memory()
-            req.snap = (len(req.tokens), self.family.snapshot(req.cache))
+            req.snap = (len(req.tokens), self.family.snapshot(req.cache), dkv_snap)
+            # Cache completed prompt prefix in PrefixCache when memory permits (instant reuse for shared prompts)
+            pc = getattr(self, "prefix_cache", None)
+            if pc is not None and req.cache_prompt and len(req.tokens) >= pc.min_tokens and pc.can_clone:
+                ck_bytes = self._bytes(band_for(len(req.tokens), self.ctx))
+                if len(req.tokens) <= 16384 and self._in_use() + ck_bytes <= self.budget:
+                    pc.put_ram(req.tokens, req.cache, band_for(len(req.tokens), self.ctx), ck_bytes,
+                               clone=True, draft_kv_snap=dkv_snap, also_save_disk=pc.can_disk)
+                elif pc.can_disk and (len(req.tokens) - req.reused) >= pc.min_tokens:
+                    # Save directly to NVMe without extra GPU RAM copy for huge prompts
+                    pc.save_disk(req.tokens, req.cache)
             req.y = req.sampler(logits)
             mx.eval(req.y)
             req.t1 = time.time()
@@ -448,6 +606,8 @@ class Engine:
     # -- decode ---------------------------------------------------------------------------------------------------
     def _unbatch(self, r):
         """Give r its own caches back if it is in the family's persistent decode batch."""
+        if self.dflash2 is not None:
+            self.dflash2.release(r)
         if self.group is not None:
             self.group.release(r)
 
@@ -582,11 +742,7 @@ class Engine:
                 continue
             need = band_for(min(len(r.tokens) + self.GROW_MARGIN + 1, r.want), self.ctx)
             others = [x for x in self.decoding + self.prefilling if x is not r and not x.paused]
-            while self._in_use() + self._bytes(need) > self.budget and self.idle:
-                evicted = self.idle.pop(0)
-                evicted.cache = None
-                evicted.snap = None
-                mx.clear_cache()
+            self._evict_for_budget(self._bytes(need))
             if self._in_use() + self._bytes(need) > self.budget and others:
                 if not r.paused:
                     log.info("reply at %d tokens waits for memory to grow its cache", len(r.out))
@@ -605,6 +761,41 @@ class Engine:
         running = [r for r in self.decoding if not r.paused]
         if not running:                       # every reply waits for memory: let the prompts being read go on
             self.decode_credit = 0
+            return
+        if self.dflash2 is not None and self.group is not None:
+            # Batched DFlash2 for ALL running lanes (1..slots): a single request is just a batch of one
+            last = [r for r in running if len(r.out) + 1 >= r.max_tokens]
+            step = [r for r in running if r not in last]
+            for r in last:
+                self._unbatch(r)
+            if step:
+                self._use_decoder(None)
+                results = self.dflash2.step(step, self.group)
+                for r, emitted, nxt, _m, _k in results:
+                    r.tokens.extend(emitted)
+                    r.y = nxt
+                    stopped = False
+                    for tok in emitted:
+                        r.out.append(tok)
+                        stop = (tok in self.stop_ids and not r.ignore_eos) or r.cancelled
+                        if not stop and r.on_token is not None and r.on_token(tok) is False:
+                            stop = True
+                        if stop or len(r.out) >= r.max_tokens:
+                            self.decoding.remove(r)
+                            fin = "stop" if (stop or (tok in self.stop_ids and not r.ignore_eos)) else "length"
+                            self._finish(r, fin)
+                            stopped = True
+                            break
+                    if stopped:
+                        continue
+            for r in last:
+                tok = r.y.item()
+                r.out.append(tok)
+                if r.on_token is not None:
+                    r.on_token(tok)
+                self.decoding.remove(r)
+                self._finish(r, "stop" if tok in self.stop_ids and not r.ignore_eos else "length")
+            self.decode_credit -= time.time() - t
             return
         alone = (len(self.decoding) == 1 and running and not self.prefilling and not self.waiting
                  and len(self.decoding[0].out) + 3 < self.decoding[0].max_tokens)
@@ -695,7 +886,13 @@ class Engine:
                 "draft_accepted": req.drafter.stats[2] if req.drafter else 0}
 
     def _finish(self, req, finish):
-        if req.drafter is not None and req.drafter.stats[0] and not isinstance(req.drafter, CopyDrafter):
+        if req.drafter is not None and getattr(req.drafter, "is_dflash2", False) and req.drafter.stats[0]:
+            st = req.drafter.stats
+            tpc = (st[0] + st[2]) / max(st[0], 1)
+            mlanes = req.drafter.lane_sum / max(st[0], 1)
+            log.info("dflash2: %d cycles, %d drafted, %d accepted (%.2f tok/cycle, mean_lanes=%.1f), %d tokens in %.2f s",
+                     st[0], st[1], st[2], tpc, mlanes, len(req.out), time.time() - req.t1)
+        elif req.drafter is not None and req.drafter.stats[0] and not isinstance(req.drafter, CopyDrafter):
             st, sc = req.drafter.stats, req.drafter.secs
             log.info("mtp drafts: %d checks, %d drafted, %d accepted (%.0f%%); verify %.2f s, commit+draft %.2f s, "
                      "%d tokens in %.2f s", st[0], st[1], st[2], 100 * st[2] / max(st[1], 1), sc[0], sc[1],
@@ -709,7 +906,11 @@ class Engine:
             self._use_decoder(None)
         self._unbatch(req)
         req.on_token = None
+        pc = getattr(self, "prefix_cache", None)
         if req.cache_prompt and req.cache is not None and self.keep:
+            # Save finished multi-turn conversation to NVMe if enabled (for cross-turn / restart persistence)
+            if pc is not None and pc.can_disk and len(req.tokens) >= pc.min_tokens:
+                pc.save_disk(req.tokens, req.cache)
             self.idle.append(req)
             while len(self.idle) > self.keep:
                 evicted = self.idle.pop(0)
@@ -732,15 +933,23 @@ class Engine:
             self.dec_seq = None
         if self.group is not None:
             self.group.rows, self.group.cache = [], None
+        if getattr(self, "dflash2", None) is not None:
+            self.dflash2.reset_after_error()
         for r in self.prefilling + self.decoding:
             r.cache = None
             r.snap = None
+            r.draft_kv = None
+            r._cap_buf = None
             r.events.put(("error", e))
         self.prefilling, self.decoding = [], []
         for r in self.idle:
             r.cache = None
             r.snap = None
+            r.draft_kv = None
+            r._cap_buf = None
         self.idle = []
+        if getattr(self, "prefix_cache", None) is not None:
+            self.prefix_cache.clear_ram()
         if hasattr(self.family, "release_vision"):
             try:
                 self.family.release_vision(self.model)
@@ -765,7 +974,9 @@ class Engine:
             try:
                 self._admit()
                 if self.prefilling and (not self.decoding or self.decode_credit <= 0):
-                    self._prefill_chunk(self.prefilling[0])
+                    # Shortest-Remaining-Prefill-First prevents a 30K prompt from head-of-line blocking short turns
+                    nxt_pf = min(self.prefilling, key=lambda r: len(r.todo))
+                    self._prefill_chunk(nxt_pf)
                 elif self.decoding:
                     self._decode_step()
             except Exception as e:  # noqa: BLE001  fail the requests in flight, keep serving
@@ -1009,6 +1220,31 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"status": "ok"})
         if not self._authorized():
             return None
+        if self.path.rstrip("/") in ("/status", "/v1/status"):
+            pc = getattr(ENGINE, "prefix_cache", None)
+            bpt = None
+            if hasattr(ENGINE.family, "_per_token"):
+                try:
+                    kv_b, ix_b = ENGINE.family._per_token(ENGINE.model)
+                    bpt = round((kv_b + ix_b) / 1024.0, 2)
+                except Exception:  # noqa: BLE001
+                    pass
+            return self._json(200, {
+                "version": __version__,
+                "model": MODEL_ID,
+                "ctx": ENGINE.ctx,
+                "slots": ENGINE.slots,
+                "kv_bits": getattr(ENGINE.model, "kv_bits", None),
+                "kv_kb_per_token": bpt,
+                "cache_budget_gib": round(ENGINE.budget / 2**30, 2),
+                "decoding": len(ENGINE.decoding),
+                "prefilling": len(ENGINE.prefilling),
+                "waiting": len(ENGINE.waiting),
+                "idle": len(ENGINE.idle),
+                "draft": "dflash2" if ENGINE.dflash2 is not None else ("mtp" if ENGINE.mtp else ("copy" if ENGINE.draft else "off")),
+                "dflash2": ENGINE.dflash2.ctrl.telemetry() if ENGINE.dflash2 is not None else None,
+                "prefix_cache": pc.telemetry() if pc is not None else None,
+            })
         if self.path.rstrip("/") in ("/v1/models", "/models"):
             return self._json(200, {"object": "list", "data": [
                 {"id": MODEL_ID, "object": "model", "owned_by": "local",
@@ -1225,17 +1461,26 @@ def main():
     ap.add_argument("--expect-omlx", default="", help="oMLX version the model's recipe was tested with")
     ap.add_argument("--slots", type=int, default=4,
                     help="most sequences decoding at once (continuous batching); 1 = one request at a time")
-    ap.add_argument("--keep-caches", type=int, default=2,
-                    help="finished conversations whose caches stay for prompt reuse (memory permitting)")
+    ap.add_argument("--keep-caches", type=int, default=-1,
+                    help="finished conversations whose caches stay in RAM for prompt reuse; -1 = auto (2 on <=24 GB, 16 on 32+ GB)")
+    ap.add_argument("--prefix-cache-dir", default="",
+                    help="directory for persistent NVMe SSD prefix checkpoints (restores 30K turns in ~0.1s; empty = RAM only)")
+    ap.add_argument("--prefix-cache-gb", type=float, default=32.0,
+                    help="maximum NVMe disk quota in GiB for --prefix-cache-dir (default 32)")
+    ap.add_argument("--prefix-checkpoint-stride", type=int, default=4096,
+                    help="save mid-prefill shared prefix checkpoints every N tokens (0 = end-of-prompt/reply only)")
     ap.add_argument("--mem-headroom-gb", type=float, default=-1,
                     help="memory to leave macOS and other apps; the engine plans its own use within RAM minus this "
                          "(and the GPU limit). -1 = 3 GiB")
     ap.add_argument("--reply-reserve", type=int, default=8192,
                     help="reply tokens a request's cache starts with; it grows past this as the reply runs on")
-    ap.add_argument("--draft", default="auto", choices=("auto", "mtp", "copy", "off"),
-                    help="drafts while one request decodes alone: mtp = the checkpoint's own MTP head (families that "
-                         "support it), copy = tokens copied from the context (rewrites, edits); auto = mtp where "
-                         "available, else copy")
+    ap.add_argument("--draft", default="auto", choices=("auto", "dflash2", "mtp", "copy", "off"),
+                    help="speculative decoding mode: dflash2 = batched DFlash2 (1..slots lanes), mtp = single-lane MTP, "
+                         "copy = prompt-lookup copy drafts, off = disabled; auto = dflash2 if installed, else mtp/copy")
+    ap.add_argument("--draft-model", default="",
+                    help="path to DFlash2 draft checkpoint directory (default: sibling Qwen4-35B-A3B-Dflash2)")
+    ap.add_argument("--dflash2-k", type=int, default=None,
+                    help="override adaptive k with a fixed draft block length (0..7) for testing")
     ap.add_argument("--mtp-depth", type=int, default=1,
                     help="MTP drafts per cycle (1 was fastest overall on Qwen4-35B-A3B; 2 only helped JSON)")
     ap.add_argument("--no-compiled-decode", action="store_true",
@@ -1250,9 +1495,9 @@ def main():
     ap.add_argument("--vision-bits", type=int, default=-1, choices=(-1, 0, 4, 8),
                     help="inkling2: quantize the vision tower's linear layers (0: as stored; -1 auto: 8 below a "
                          "20 GiB GPU limit, else 0)")
-    ap.add_argument("--kv-bits", type=int, default=0, choices=(0, 8, 16),
-                    help="qwen4: attention K/V as 8-bit codes (2.2x the context in the same memory, unpadded decode "
-                         "batches) or bf16; 0 = the family's default (8 for qwen4)")
+    ap.add_argument("--kv-bits", type=int, default=0, choices=(0, 4, 8, 16),
+                    help="qwen4: QSA K/V precision: 8 = K8V8 (~11.5 KB/tok, bit-exact indexer), "
+                         "4 = K8V4 (8-bit K + 4-bit V, ~8.96 KB/tok, +58%% pool), 16 = bf16; 0 = family default")
     ap.add_argument("--ple", default="auto", choices=("auto", "mmap", "resident"),
                     help="qwen4: keep the n-gram embedding table memory-mapped (mmap) or in memory (resident: "
                          "~6%% faster decode, ~17 GB more); auto = mmap when the checkpoint is over 70%% of RAM")
@@ -1269,8 +1514,11 @@ def main():
     MAX_IMAGE_TOKENS = max(1, a.max_image_tokens)
     WORKER = EngineThread(a.model, a.ctx, a.prefill_chunk,
                           {"expect_omlx": a.expect_omlx, "head_bits": a.head_bits, "attn_bits": a.attn_bits,
-                           "compiled_decode": not a.no_compiled_decode, "slots": a.slots, "draft": a.draft, "mtp_depth": a.mtp_depth,
+                           "compiled_decode": not a.no_compiled_decode, "slots": a.slots, "draft": a.draft,
+                           "draft_model": a.draft_model, "dflash2_k": a.dflash2_k, "mtp_depth": a.mtp_depth,
                            "keep_caches": a.keep_caches, "reply_reserve": a.reply_reserve,
+                           "prefix_cache_dir": a.prefix_cache_dir, "prefix_cache_gb": a.prefix_cache_gb,
+                           "prefix_checkpoint_stride": a.prefix_checkpoint_stride,
                            "headroom_gb": a.mem_headroom_gb,
                            "prefill_chunk_alone": a.prefill_chunk_alone, "prefill_pool_gb": a.prefill_pool_gb,
                            "vision_bits": a.vision_bits, "vision": a.vision, "kv_bits": a.kv_bits,

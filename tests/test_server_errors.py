@@ -252,6 +252,146 @@ class OOMRecoveryAndMemory(unittest.TestCase):
         self.assertFalse(server._tight_memory(60 * gib, 64 * gib))
         self.assertTrue(server._tight_memory(18 * gib, 32 * gib))
 
+    def test_dflash2_missing_draft_raises_clean_error(self):
+        orig_for_model = server.for_model
+        orig_dev = getattr(server.mx, "device_info", None)
+        orig_wired = getattr(server.mx, "set_wired_limit", None)
+        orig_cache = getattr(server.mx, "set_cache_limit", None)
+        fake_family = types.SimpleNamespace(
+            NAME="fake",
+            load=lambda path, opts: (object(), object()),
+            dflash2_runner=lambda model, fixed_k=None: None,
+            stop_ids=lambda tok: set(),
+        )
+        server.for_model = lambda p: fake_family
+        server.mx.device_info = lambda: {"max_recommended_working_set_size": 60 * 2**30, "memory_size": 64 * 2**30}
+        server.mx.set_wired_limit = lambda n: None
+        server.mx.set_cache_limit = lambda n: None
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                server.Engine("/tmp/fake", 4096, 256, {"draft": "dflash2"})
+            self.assertIn("dflash2", str(ctx.exception).lower())
+        finally:
+            server.for_model = orig_for_model
+            if orig_dev is not None:
+                server.mx.device_info = orig_dev
+            if orig_wired is not None:
+                server.mx.set_wired_limit = orig_wired
+            if orig_cache is not None:
+                server.mx.set_cache_limit = orig_cache
+
+    def test_dflash2_mid_cycle_cancellation_keeps_other_lanes_running(self):
+        eng = server.Engine.__new__(server.Engine)
+        eng.stop_ids = {99}
+        eng.dec_seq = None
+        eng.decoder = None
+        eng.idle = []
+        eng.prefilling = []
+        eng.waiting = []
+        eng.keep = 0
+        eng.decode_credit = 1.0
+        eng.ctx = 4096
+        eng.budget = 10**12
+        eng.family = types.SimpleNamespace(cache_bytes=lambda m, n: 0)
+        eng.model = object()
+        released = []
+        eng.group = types.SimpleNamespace(release=lambda r: released.append(("group", r)))
+
+        def make_req(cancelled=False):
+            r = server.Request([1, 2], 64, None)
+            r.tokens = [1, 2]
+            r.max_len = 512
+            r.want = 66
+            r.t1 = 1.0
+            r.cancelled = cancelled
+            return r
+
+        reqs = [make_req(cancelled=(i == 3)) for i in range(16)]
+        eng.decoding = list(reqs)
+        eng.dflash2 = types.SimpleNamespace(
+            release=lambda r: released.append(("dflash2", r)),
+            step=lambda step_reqs, grp: [(r, [10, 11], 12, 1, 2) for r in step_reqs],
+        )
+        orig_clear = getattr(server.mx, "clear_cache", None)
+        server.mx.clear_cache = lambda: None
+        try:
+            eng._decode_step()
+            # Cancelled lane 3 finished and released; all other 15 lanes keep decoding cleanly
+            self.assertEqual(len(eng.decoding), 15)
+            self.assertNotIn(reqs[3], eng.decoding)
+            self.assertEqual(reqs[3].events.get_nowait()[0], "done")
+            for i, r in enumerate(reqs):
+                if i != 3:
+                    self.assertEqual(r.out, [10, 11])
+                    self.assertEqual(r.y, 12)
+        finally:
+            if orig_clear is not None:
+                server.mx.clear_cache = orig_clear
+
+    def test_bands_1m_context(self):
+        self.assertEqual(server.band_for(4000, 1048576), 4096)
+        self.assertEqual(server.band_for(300000, 1048576), 524288)
+        self.assertEqual(server.band_for(600000, 1048576), 1048576)
+        self.assertEqual(server.band_for(600000, 524288), 524288)
+
+    def test_prefix_cache_longest_match_and_clone(self):
+        import prefix_cache as pc_mod
+
+        class FakeFamily:
+            def clone_cache(self, model, src, max_len):
+                return {"copied_from": src["id"], "max_len": max_len}
+
+            def fit_cache(self, cache, max_len):
+                cache["max_len"] = max_len
+
+        pc = pc_mod.PrefixCache(FakeFamily(), None, "test-sig", max_ram_entries=4, min_tokens=64)
+        sys_toks = list(range(1, 201))
+        turn1_toks = sys_toks + list(range(1000, 1300))
+        pc.put_ram(sys_toks, {"id": "sys"}, 4096, 1024)
+        pc.put_ram(turn1_toks, {"id": "t1"}, 4096, 2048)
+
+        # Longer turn1 continuation matches 500 tokens over 200-token system prefix
+        m1 = pc.peek_longest(turn1_toks + [9999])
+        self.assertIsNotNone(m1)
+        self.assertEqual(m1[0], "ram")
+        self.assertEqual(m1[1], 500)
+
+        # Different agent sharing only the 200-token system prefix hits sys and clones without evicting it
+        m2 = pc.peek_longest(sys_toks + [7777, 8888])
+        self.assertIsNotNone(m2)
+        self.assertEqual(m2[1], 200)
+        cache, ml, toks, _ = pc.claim(m2, 8192, preserve_ram=True)
+        self.assertEqual(cache["copied_from"], "sys")
+        self.assertEqual(ml, 8192)
+        self.assertEqual(toks, sys_toks)
+        # Shared RAM entry still present for a 3rd agent!
+        self.assertEqual(pc.peek_longest(sys_toks + [5555])[1], 200)
+        self.assertEqual(pc.stats["ram_clones"], 1)
+
+    def test_recover_clears_prefix_cache_ram(self):
+        import prefix_cache as pc_mod
+
+        eng = server.Engine.__new__(server.Engine)
+        eng.dec_seq = None
+        eng.group = None
+        eng.dflash2 = None
+        eng.prefilling = []
+        eng.decoding = []
+        eng.idle = []
+        eng.family = types.SimpleNamespace()
+        eng.model = None
+        eng.prefix_cache = pc_mod.PrefixCache(eng.family, None, "sig", max_ram_entries=4, min_tokens=64)
+        eng.prefix_cache.put_ram(list(range(100)), {"dummy": True}, 4096, 1024)
+        self.assertEqual(len(eng.prefix_cache.ram), 1)
+        orig_clear = getattr(server.mx, "clear_cache", None)
+        server.mx.clear_cache = lambda: None
+        try:
+            eng._recover_after_error(RuntimeError("oom"))
+            self.assertEqual(len(eng.prefix_cache.ram), 0)
+        finally:
+            if orig_clear is not None:
+                server.mx.clear_cache = orig_clear
+
 
 if __name__ == "__main__":
     unittest.main()
