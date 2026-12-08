@@ -71,6 +71,26 @@ Speeds are from `nuemac bench`: a base Mac mini M4 (10-core GPU, 16 GB) at 96K c
   `x-api-key`, constant-time compare) on every route but `/health`. The key is never on the command line.
 - qwen4 maps the reasoning efforts OpenAI-style clients send onto the four its renderer knows (`none` -> off,
   `minimal` -> low, `medium` -> high, `max` -> xhigh; `enable_thinking: false` -> off) instead of failing.
+- **Studio Turbo upgrades for `qwen4` (1M native context, 32 concurrent slots, RAM + NVMe multi-turn prefix cache,
+  and batched kernel tuning):**
+  - **Direct 8-bit sparse QSA prefill (`nuekernels/qsa8.py` `prefill_sparse_attend`, `q8kv.py`):** prefill reads only
+    the indexer-selected 4-token blocks straight from 8-bit K/V instead of dequantizing the entire cache to BF16 per
+    chunk (eliminating the 5–10 GiB transient OOM past 256K) and caps the FP32 indexer score tile to <= 64 MiB. Unlocks
+    Qwen4's native **1,048,576 (1M) context** (`BANDS` extended to `1048576`) on 64 GB Macs with zero quality loss:
+    verified **380,829-token needle recall PASS** at **1,114.6 tok/s** sustained prefill (`50.86 GiB` peak GPU memory).
+  - **Two-tier RAM + NVMe prefix checkpoint cache (`engine/prefix_cache.py`, `--prefix-cache-dir`, `--prefix-cache-gb`,
+    `--prefix-checkpoint-stride`, `--keep-caches` auto=16 on 32+ GB):** longest-prefix SHA-256 checkpoint matching
+    across RAM (shared-prefix cloning for concurrent agents) and persistent `.safetensors` NVMe storage (survives
+    restarts). Head-to-head on Studio 2 vs Studio 1 baseline: **6-agent 4.5K multi-turn TTFT `6.35 s -> 0.11 s`
+    (`57.7x` faster, `99.6%` cache hit)**; **8-agent shared 3.2K system-prompt burst TTFT p95 `42.05 s -> 6.70 s`
+    (`6.3x` faster, `90.2%` cache hit, `4.94x` throughput)**; cold-restart NVMe restore of 4,096 tokens + delta + reply
+    in **`0.90 s`**.
+  - **Batched HC/MoE tuning + prefill scheduling (`engine/families/qwen4/turbo.py`, `server.py`):** switches HC mixers
+    past 8 rows to batched weight-sharing `prefill_forward`, extends oMLX's 2-launch fused MoE window to 32 lanes
+    (unlocking `--slots 32`), skips `lm_head` on intermediate prefill chunks, raises `PREFILL_CHUNK_ALONE` to 4096, and
+    schedules prefill Shortest-Remaining-Prefill-First (SRPF). Cold 6.4K prefill `6.26 -> 3.94 s` (`1,635 tok/s`);
+    aggregate decode scales **`401.5 -> 414.9` (`N=16`) -> `421.4` (`N=24`) -> `436.4 tok/s` (`N=32`)**, `12/12` QA.
+    [Results](results/2026-12-08-qwen4-studio-turbo-vs-baseline.json).
 - Batched DFlash2 speculative decoding for `qwen4` (opt-in via `--draft dflash2 --draft-model <path>`, optional
   `--dflash2-k N`, telemetry at `GET /status`): runs `RadixArk/Qwen4-35B-A3B-Dflash2` (Apache-2.0) across 1–16
   concurrent lanes with exact hyper-connection capture (`layers[20,24,28,32,36]`), fused Metal GDN commit+verify

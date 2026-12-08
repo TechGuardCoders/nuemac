@@ -328,6 +328,70 @@ class OOMRecoveryAndMemory(unittest.TestCase):
             if orig_clear is not None:
                 server.mx.clear_cache = orig_clear
 
+    def test_bands_1m_context(self):
+        self.assertEqual(server.band_for(4000, 1048576), 4096)
+        self.assertEqual(server.band_for(300000, 1048576), 524288)
+        self.assertEqual(server.band_for(600000, 1048576), 1048576)
+        self.assertEqual(server.band_for(600000, 524288), 524288)
+
+    def test_prefix_cache_longest_match_and_clone(self):
+        import prefix_cache as pc_mod
+
+        class FakeFamily:
+            def clone_cache(self, model, src, max_len):
+                return {"copied_from": src["id"], "max_len": max_len}
+
+            def fit_cache(self, cache, max_len):
+                cache["max_len"] = max_len
+
+        pc = pc_mod.PrefixCache(FakeFamily(), None, "test-sig", max_ram_entries=4, min_tokens=64)
+        sys_toks = list(range(1, 201))
+        turn1_toks = sys_toks + list(range(1000, 1300))
+        pc.put_ram(sys_toks, {"id": "sys"}, 4096, 1024)
+        pc.put_ram(turn1_toks, {"id": "t1"}, 4096, 2048)
+
+        # Longer turn1 continuation matches 500 tokens over 200-token system prefix
+        m1 = pc.peek_longest(turn1_toks + [9999])
+        self.assertIsNotNone(m1)
+        self.assertEqual(m1[0], "ram")
+        self.assertEqual(m1[1], 500)
+
+        # Different agent sharing only the 200-token system prefix hits sys and clones without evicting it
+        m2 = pc.peek_longest(sys_toks + [7777, 8888])
+        self.assertIsNotNone(m2)
+        self.assertEqual(m2[1], 200)
+        cache, ml, toks, _ = pc.claim(m2, 8192, preserve_ram=True)
+        self.assertEqual(cache["copied_from"], "sys")
+        self.assertEqual(ml, 8192)
+        self.assertEqual(toks, sys_toks)
+        # Shared RAM entry still present for a 3rd agent!
+        self.assertEqual(pc.peek_longest(sys_toks + [5555])[1], 200)
+        self.assertEqual(pc.stats["ram_clones"], 1)
+
+    def test_recover_clears_prefix_cache_ram(self):
+        import prefix_cache as pc_mod
+
+        eng = server.Engine.__new__(server.Engine)
+        eng.dec_seq = None
+        eng.group = None
+        eng.dflash2 = None
+        eng.prefilling = []
+        eng.decoding = []
+        eng.idle = []
+        eng.family = types.SimpleNamespace()
+        eng.model = None
+        eng.prefix_cache = pc_mod.PrefixCache(eng.family, None, "sig", max_ram_entries=4, min_tokens=64)
+        eng.prefix_cache.put_ram(list(range(100)), {"dummy": True}, 4096, 1024)
+        self.assertEqual(len(eng.prefix_cache.ram), 1)
+        orig_clear = getattr(server.mx, "clear_cache", None)
+        server.mx.clear_cache = lambda: None
+        try:
+            eng._recover_after_error(RuntimeError("oom"))
+            self.assertEqual(len(eng.prefix_cache.ram), 0)
+        finally:
+            if orig_clear is not None:
+                server.mx.clear_cache = orig_clear
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -463,3 +463,165 @@ def index_scores(iq, bank, needed, complete):
              output_shapes=[(B, needed)], output_dtypes=[mx.float32],
              grid=(-(-needed // 256) * 256, B, 1), threadgroup=(256, 1, 1))
     return out
+
+
+# Direct 8-bit sparse GQA-8 prefill kernel: reads ONLY the indexer-selected 4-token blocks + 0..3 tail tokens
+# directly from 8-bit cache.keys / cache.values (ZERO full-cache BF16 dequantization -> enables 512K-1M context!).
+# Grid: (256, H_kv, T_q), threadgroup: (256, 1, 1) -> 8 simdgroups = 8 query heads sharing 1 KV head.
+# Cooperative block load: sg 0..3 dequantize K[0..3], sg 4..7 dequantize V[0..3] into 4 KB threadgroup memory!
+_PREFILL_SPARSE = r"""
+    uint sg = simdgroup_index_in_threadgroup;      // 0..7 (query head within GQA-8 group)
+    uint lane = thread_index_in_simdgroup;         // 0..31 (8 dims/lane -> 256 dims)
+    uint h = threadgroup_position_in_grid.y;       // 0..H-1
+    uint t = threadgroup_position_in_grid.z;       // 0..T_q-1
+
+    int H = params[0], CAP = params[1], T_Q = params[2], K_BLK = params[3];
+    int RATIO = params[4], Q_OFF = params[5], HQ = params[6];
+    if (t >= (uint)T_Q) return;
+
+    const uint hq = h * 8u + sg;
+    const float sc = fparams[0];                   // scale * log2(e)
+
+    // Load this simdgroup's query head q[0, hq, t, :] (8 dims/lane)
+    float qv[8];
+    size_t qo = (((size_t)hq * (size_t)T_Q + (size_t)t) * 256u) + (size_t)lane * 8u;
+    for (int i = 0; i < 8; ++i) qv[i] = float(q[qo + i]) * sc;
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float o[8];
+    for (int i = 0; i < 8; ++i) o[i] = 0.0f;
+
+    const int q_pos = Q_OFF + (int)t;
+    const int visible = q_pos + 1;
+    const int complete = visible / RATIO;
+    const int n_blks = min(K_BLK, complete);
+    const int tail_start = complete * RATIO;
+    const int tail_len = visible - tail_start;     // 0..RATIO-1 (<= 3 for ratio=4)
+
+    // 4 KB threadgroup cache for 4 keys + 4 values (for ratio=4)
+    threadgroup bfloat16_t sk[4][256];
+    threadgroup bfloat16_t sv[4][256];
+
+    const uint g = lane >> 3;                      // group index 0..3 for 64-elem groups
+    const size_t h_base = (size_t)h * (size_t)CAP;
+    const device int* blks_t = blocks + (size_t)t * (size_t)K_BLK;
+
+    // 1. Attend all selected complete blocks (4 tokens per block)
+    for (int bi = 0; bi < n_blks; ++bi) {
+        const int b_id = blks_t[bi];
+        const int row0 = b_id * RATIO;
+        // Cooperative load: sg 0..3 load K[row0..row0+3], sg 4..7 load V[row0..row0+3]
+        const uint r_load = sg & 3u;
+        const size_t src = h_base + (size_t)(row0 + (int)r_load);
+        if (sg < 4u) {
+            uint2 kc = ((const device uint2*)(kq + src * 64u))[lane];
+            float ksc = float(ks[src * 4u + g]), kbi = float(kb[src * 4u + g]);
+            for (int i = 0; i < 4; ++i) {
+                sk[r_load][lane * 8u + i]      = bfloat16_t(ksc * float((kc.x >> (8 * i)) & 0xffu) + kbi);
+                sk[r_load][lane * 8u + 4u + i] = bfloat16_t(ksc * float((kc.y >> (8 * i)) & 0xffu) + kbi);
+            }
+        } else {
+            uint2 vc = ((const device uint2*)(vq + src * 64u))[lane];
+            float vsc = float(vs[src * 4u + g]), vbi = float(vb[src * 4u + g]);
+            for (int i = 0; i < 4; ++i) {
+                sv[r_load][lane * 8u + i]      = bfloat16_t(vsc * float((vc.x >> (8 * i)) & 0xffu) + vbi);
+                sv[r_load][lane * 8u + 4u + i] = bfloat16_t(vsc * float((vc.y >> (8 * i)) & 0xffu) + vbi);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int r = 0; r < 4; ++r) {
+            float d = 0.0f;
+            for (int i = 0; i < 8; ++i) d = fma(qv[i], float(sk[r][lane * 8u + i]), d);
+            float s = simd_sum(d);
+            if (s > m) {
+                float corr = fast::exp2(m - s);
+                l *= corr;
+                for (int i = 0; i < 8; ++i) o[i] *= corr;
+                m = s;
+            }
+            float p = fast::exp2(s - m);
+            l += p;
+            for (int i = 0; i < 8; ++i) o[i] = fma(p, float(sv[r][lane * 8u + i]), o[i]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 2. Attend 0..3 trailing visible tokens after the last complete block
+    if (tail_len > 0) {
+        const uint r_load = sg & 3u;
+        if ((int)r_load < tail_len) {
+            const size_t src = h_base + (size_t)(tail_start + (int)r_load);
+            if (sg < 4u) {
+                uint2 kc = ((const device uint2*)(kq + src * 64u))[lane];
+                float ksc = float(ks[src * 4u + g]), kbi = float(kb[src * 4u + g]);
+                for (int i = 0; i < 4; ++i) {
+                    sk[r_load][lane * 8u + i]      = bfloat16_t(ksc * float((kc.x >> (8 * i)) & 0xffu) + kbi);
+                    sk[r_load][lane * 8u + 4u + i] = bfloat16_t(ksc * float((kc.y >> (8 * i)) & 0xffu) + kbi);
+                }
+            } else {
+                uint2 vc = ((const device uint2*)(vq + src * 64u))[lane];
+                float vsc = float(vs[src * 4u + g]), vbi = float(vb[src * 4u + g]);
+                for (int i = 0; i < 4; ++i) {
+                    sv[r_load][lane * 8u + i]      = bfloat16_t(vsc * float((vc.x >> (8 * i)) & 0xffu) + vbi);
+                    sv[r_load][lane * 8u + 4u + i] = bfloat16_t(vsc * float((vc.y >> (8 * i)) & 0xffu) + vbi);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int r = 0; r < tail_len; ++r) {
+            float d = 0.0f;
+            for (int i = 0; i < 8; ++i) d = fma(qv[i], float(sk[r][lane * 8u + i]), d);
+            float s = simd_sum(d);
+            if (s > m) {
+                float corr = fast::exp2(m - s);
+                l *= corr;
+                for (int i = 0; i < 8; ++i) o[i] *= corr;
+                m = s;
+            }
+            float p = fast::exp2(s - m);
+            l += p;
+            for (int i = 0; i < 8; ++i) o[i] = fma(p, float(sv[r][lane * 8u + i]), o[i]);
+        }
+    }
+
+    // Write directly in [1, T_q, HQ, 256] layout (zero transpose needed!)
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    size_t oo = (((size_t)t * (size_t)HQ + (size_t)hq) * 256u) + (size_t)lane * 8u;
+    for (int i = 0; i < 8; ++i) out[oo + i] = bfloat16_t(o[i] * inv_l);
+"""
+
+
+def prefill_sparse_attend(q, kparts, vparts, selected_blocks, q_offset, H, kv_cap, scale, *, ratio=4):
+    """Direct 8-bit sparse GQA-8 prefill attention over Q8Cache without dequantizing the full cache.
+
+    Args:
+      q: [1, HQ, T_q, 256] bf16
+      kparts, vparts: cache.keys, cache.values (8-bit affine, shape [1, H, kv_cap, ...])
+      selected_blocks: [1, T_q, K_blk] or [T_q, K_blk] int32 selected block IDs
+      q_offset: int absolute position of query 0
+      H: int number of KV heads (HQ // H must be 8)
+      kv_cap: int capacity stride along the token axis of cache.keys/values
+      scale: float attention softmax scale (1 / sqrt(256))
+      ratio: int QSA micro-block size (4)
+    Returns:
+      [1, T_q, HQ, 256] bf16
+    """
+    _check(kparts, vparts)
+    if ratio != 4:
+        raise ValueError(f"prefill_sparse_attend requires ratio=4 (got {ratio})")
+    B, HQ, T_q, head_dim = q.shape
+    if B != 1 or head_dim != D or HQ // H != 8:
+        raise ValueError(f"prefill_sparse_attend expects [1, 8*H, T_q, 256] (got {q.shape}, H={H})")
+    blks = selected_blocks.reshape(T_q, -1).astype(mx.int32)
+    K_blk = int(blks.shape[1])
+    params = mx.array([H, kv_cap, T_q, K_blk, ratio, int(q_offset), HQ], dtype=mx.int32)
+    fparams = mx.array([scale * 1.4426950408889634], dtype=mx.float32)
+    k = _k("nuemac_qsa8_prefill_sparse_gqa8", _PREFILL_SPARSE,
+           ["q", "kq", "ks", "kb", "vq", "vs", "vb", "blocks", "params", "fparams"], ["out"])
+    out, = k(inputs=[mx.contiguous(q), *kparts, *vparts, mx.contiguous(blks), params, fparams],
+             output_shapes=[(1, T_q, HQ, D)], output_dtypes=[mx.bfloat16],
+             grid=(256, H, T_q), threadgroup=(256, 1, 1))
+    return out

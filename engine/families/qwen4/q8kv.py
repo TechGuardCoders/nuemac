@@ -629,24 +629,98 @@ def _single(self, x, cache, position_ids, verify):
     else:
         raw_all, pos_all = cache.update_indexer(raw_keys, text_pos)
         pk = pooled()
-        k_all, v_all = _deq(kq).astype(queries.dtype), _deq(vq).astype(queries.dtype)
         dense = min(length, max(0, budget + ratio - 1 - past))
         if length - dense == 1:
             dense -= 1
+        use_sparse_q8 = (
+            USE_KERNEL
+            and queries.dtype == mx.bfloat16
+            and ratio == 4
+            and self.num_attention_heads // self.num_key_value_heads == 8
+        )
         outs = []
         if dense:
+            # Dequantize ONLY the dense prefix (<= budget + ratio - 1 = 2051 tokens -> <= 2 MiB!)
+            dn = past + dense
+            k_d = _deq(tuple(p[..., :dn, :] for p in kq)).astype(queries.dtype)
+            v_d = _deq(tuple(p[..., :dn, :] for p in vq)).astype(queries.dtype)
             outs.append(mx.fast.scaled_dot_product_attention(
-                queries[:, :, :dense], k_all[:, :, : past + dense], v_all[:, :, : past + dense],
-                scale=self.scale, mask="causal").transpose(0, 2, 1, 3))
+                queries[:, :, :dense], k_d, v_d, scale=self.scale, mask="causal"
+            ).transpose(0, 2, 1, 3))
         if dense < length:
-            outs.append(q.contiguous_causal_gathered_qsa(
-                queries[:, :, dense:], k_all, v_all, iq[:, dense:], raw_all, pos_all,
-                num_query_heads=self.num_attention_heads, num_key_value_heads=self.num_key_value_heads,
-                head_dim=self.head_dim, indexer_head_dim=ix.head_dim, compress_ratio=ratio, token_budget=budget,
-                index_key_norm=ix.k_layernorm, apply_index_rope=ix._apply_rope, pooled_index_keys=pk))
+            if use_sparse_q8:
+                outs.append(_prefill_sparse_q8(
+                    queries[:, :, dense:], cache, iq[:, dense:], pk,
+                    past + dense, past + length,
+                    num_kv_heads=self.num_key_value_heads, indexer_head_dim=ix.head_dim,
+                    compress_ratio=ratio, token_budget=budget, scale=self.scale,
+                ))
+            else:
+                k_all, v_all = _deq(kq).astype(queries.dtype), _deq(vq).astype(queries.dtype)
+                outs.append(q.contiguous_causal_gathered_qsa(
+                    queries[:, :, dense:], k_all, v_all, iq[:, dense:], raw_all, pos_all,
+                    num_query_heads=self.num_attention_heads, num_key_value_heads=self.num_key_value_heads,
+                    head_dim=self.head_dim, indexer_head_dim=ix.head_dim, compress_ratio=ratio, token_budget=budget,
+                    index_key_norm=ix.k_layernorm, apply_index_rope=ix._apply_rope, pooled_index_keys=pk))
         out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=1)
     out = out.reshape(batch, length, -1) * mx.sigmoid(gate)
     return _target_verify_linear(self.o_proj, out) if verify else self.o_proj(out)
+
+
+def _prefill_sparse_q8(queries, cache, index_queries, pooled_keys, query_start, key_tokens, *,
+                       num_kv_heads, indexer_head_dim, compress_ratio, token_budget, scale):
+    """Zero-dequant 8-bit sparse QSA prefill using exact oMLX block selection + qsa8.prefill_sparse_attend.
+
+    Avoids materializing BF16 K/V over the full cache (which would allocate 5-10 GiB at 512K-1M context)
+    and bounds the FP32 indexer score tile to <= 64 MiB even at 1M tokens.
+    """
+    from mlx_vlm.models.qwen4_exp import qsa_fast as q
+    from nuekernels import qsa8
+
+    q_tokens = int(queries.shape[2])
+    max_blocks = key_tokens // compress_ratio
+    block_budget = token_budget // compress_ratio
+    # Keep FP32 [q_chunk, max_blocks] score tile <= 64 MiB even at 1M context (max_blocks = 262,144 -> q_chunk = 64)
+    q_chunk = min(q_tokens, 512, max(32, (64 * 1024 * 1024) // max(1, max_blocks * 4)))
+    selected_width = min(max_blocks, block_budget)
+
+    outs = []
+    for start in range(0, q_tokens, q_chunk):
+        stop = min(start + q_chunk, q_tokens)
+        ct = stop - start
+        abs_q = query_start + mx.arange(start, stop, dtype=mx.int32)
+        complete_counts = ((abs_q + 1) // compress_ratio)[None]  # [1, ct]
+
+        if max_blocks:
+            ciq = index_queries[:, start:stop]
+            block_scores = q._native_indexer_scores(
+                ciq, pooled_keys, head_dim=indexer_head_dim,
+                compress_ratio=compress_ratio, mask_q_offset=query_start + start,
+            )
+            if block_scores is None:
+                block_scores = q._portable_indexer_scores(ciq, pooled_keys, indexer_head_dim)
+                valid_blocks = mx.arange(max_blocks)[None, None, :] < complete_counts[..., None]
+                block_scores = mx.where(valid_blocks, block_scores, mx.finfo(block_scores.dtype).min)
+
+            canonical = mx.broadcast_to(
+                mx.arange(selected_width, dtype=mx.int32)[None, None], (1, ct, selected_width)
+            )
+            if max_blocks > block_budget:
+                ranked = q._native_topk_indices(block_scores, block_budget)
+                if ranked is None:
+                    ranked = mx.argpartition(block_scores, kth=-block_budget, axis=-1)[..., -block_budget:].astype(mx.int32)
+                    ranked = mx.sort(ranked, axis=-1)
+                selected_blocks = mx.where((complete_counts <= block_budget)[..., None], canonical, ranked)
+            else:
+                selected_blocks = canonical
+        else:
+            selected_blocks = mx.zeros((1, ct, 0), dtype=mx.int32)
+
+        outs.append(qsa8.prefill_sparse_attend(
+            queries[:, :, start:stop], cache.keys, cache.values, selected_blocks,
+            query_start + start, num_kv_heads, cache.capacity, scale, ratio=compress_ratio,
+        ))
+    return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=1)
 
 
 def _select_batch(iq, bank, needed, visible, ratio, topk):

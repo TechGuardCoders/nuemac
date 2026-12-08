@@ -24,7 +24,7 @@ TESTED_OMLX = ("0.8.5",)
 # Prompt reading (engine): keep 4 GiB of freed buffers between 2048-token chunks instead of clearing them each chunk.
 # 24K-token prompt on a 64 GB M4 Max: 36.4 s -> 29.0 s, +1.5 GiB peak (8 GiB with 8192 chunks: 26.3 s, +3.7 GiB).
 PREFILL_POOL_GB = 4.0
-PREFILL_CHUNK_ALONE = 2048
+PREFILL_CHUNK_ALONE = 4096
 BF16_SLACK = 1.3          # see _per_token
 # Attention K/V stored 8-bit by default (q8kv.py): 14.5 KB a token against 31.3 (bf16), so ~2.2x the context in the
 # same memory; with the qsa8 kernels decode is also faster (16 mixed-length rows: 421 tok/s against 306) and the
@@ -57,9 +57,12 @@ class TextModel:
         self.kv_bits = kv_bits  # 8: the attention layers' K/V is stored 8-bit (q8kv.py)
         self.dflash2 = dflash2  # DFlash2DraftModel when loaded
 
-    def model(self, ids, cache, input_embeddings=None):
+    def model(self, ids, cache, input_embeddings=None, need_logits=True):
         if ids is None:
             raise ValueError("qwen4: image input is not supported yet")
+        if not need_logits:
+            # Skip the 248K-vocab lm_head projection on intermediate prefill chunks
+            return self.lm.model(ids, cache=cache)[:, -1:, :]
         return self.lm(ids, cache=cache, logits_to_keep=1).logits
 
     @staticmethod
@@ -201,6 +204,9 @@ def load(model_path, options):
 
         log.info("qwen4: MoE gate/up fused in %d layers", apply_moe_gate_up_fusion(model))
         apply_kernel_patches(model)
+        from . import turbo
+
+        turbo.install()
     if options.get("ple_fast", True):
         # oMLX's SSD-backed n-gram table, read with one vectorized gather per file instead of per-row madvise and
         # per-shard copies (same bytes; decode +5% at 1 request, +10% at 8 on an M4 Max). See ple_fast.py.
@@ -223,18 +229,17 @@ def load(model_path, options):
 
     draft_mode = options.get("draft", "auto")
     draft_model = None
-    if draft_mode in ("auto", "dflash2"):
+    if draft_mode == "dflash2":
         explicit = options.get("draft_model") or ""
         cand_path = Path(explicit) if explicit else (Path(model_path).resolve().parent / "Qwen4-35B-A3B-Dflash2")
         has_draft = cand_path.is_dir() and (cand_path / "model.safetensors").is_file()
-        if draft_mode == "dflash2" and not has_draft:
+        if not has_draft:
             raise FileNotFoundError(f"qwen4: --draft dflash2 requested, but draft model not found at {cand_path}")
-        if draft_mode == "dflash2" and kv_bits != 8:
+        if kv_bits != 8:
             raise ValueError("qwen4: --draft dflash2 requires --kv-bits 8 (ragged 8-bit QSA cache)")
-        if has_draft and kv_bits == 8:
-            from .dflash2 import DFlash2DraftModel
+        from .dflash2 import DFlash2DraftModel
 
-            draft_model = DFlash2DraftModel(str(cand_path), lm)
+        draft_model = DFlash2DraftModel(str(cand_path), lm)
 
     return (TextModel(lm, model.config, model if mtp is not None else None, kv_bits, dflash2=draft_model),
             Tokenizer(processor, model_path))
@@ -419,6 +424,147 @@ def restore(cache, state):
                 c.trim(c.offset - s)
         else:
             c.cache = list(s)
+
+
+def clone_cache(model, src_cache, max_len):
+    """Deep-copy a single-sequence Qwen4 cache (Q8Cache + GDN/PLE ArraysCache) into a fresh cache
+    reserved to `max_len`. Used to share warm RAM system+tools prefix checkpoints across concurrent lanes."""
+    dst = make_cache(model, max_len)
+    eval_list = []
+    for s, d in zip(src_cache, dst):
+        if _is_kv(s):
+            n = int(s.offset)
+            if n > 0 and s.keys is not None:
+                if isinstance(s.keys, tuple):
+                    # Q8Cache: copy exact [0..n] slice into fresh buffer reserved to max_len
+                    d._ensure(
+                        mx.zeros((1, s.keys[0].shape[1], 1, s.keys[0].shape[3] * 32 // 8), dtype=s.keys[1].dtype),
+                        mx.zeros((1, s.values[0].shape[1], 1, s.values[0].shape[3] * 32 // 8), dtype=s.values[1].dtype),
+                        n,
+                    )
+                    for i in range(3):
+                        d.keys[i][..., :n, :] = s.keys[i][..., :n, :]
+                        d.values[i][..., :n, :] = s.values[i][..., :n, :]
+                    d.offset = n
+                    eval_list.extend(d.keys)
+                    eval_list.extend(d.values)
+                else:
+                    d.update_and_fetch(mx.contiguous(s.keys[..., :n, :]), mx.contiguous(s.values[..., :n, :]))
+                    eval_list.extend([d.keys, d.values])
+            # Copy raw indexer state & pooled blocks if present
+            ix_n = int(getattr(s, "_index_offset", 0))
+            if ix_n > 0 and getattr(s, "_index_keys", None) is not None:
+                rk = mx.contiguous(s._index_keys[:, :ix_n, :])
+                rp = mx.contiguous(s._index_position_ids[..., :ix_n])
+                d.update_indexer(rk, rp)
+                eval_list.extend([d._index_keys, d._index_position_ids])
+                po = int(getattr(s, "_pooled_index_offset", 0))
+                pk = getattr(s, "_pooled_index_keys", None)
+                if po > 0 and pk is not None:
+                    d._pooled_index_keys = mx.contiguous(pk[:, :po, :])
+                    d._pooled_index_offset = po
+                    d._pooled_index_ratio = s._pooled_index_ratio
+                    d._pooled_index_tag = s._pooled_index_tag
+                    eval_list.append(d._pooled_index_keys)
+        else:
+            # GDN / PLE ArraysCache: immutable array references (next step allocates new arrays)
+            d.cache = [mx.contiguous(a) if a is not None else None for a in s.cache]
+            if hasattr(s, "offset") and hasattr(d, "offset"):
+                d.offset = s.offset
+            eval_list.extend([a for a in d.cache if a is not None])
+    if eval_list:
+        mx.eval(eval_list)
+    return dst
+
+
+def serialize_cache(cache):
+    """Flatten a single-sequence Qwen4 cache into a dict[str, mx.array] + metadata dict for NVMe safetensors."""
+    tensors = {}
+    meta = {"n_layers": str(len(cache))}
+    for li, c in enumerate(cache):
+        if _is_kv(c):
+            n = int(c.offset)
+            meta[f"l{li}.kind"] = "q8" if isinstance(c.keys, tuple) else "kv"
+            meta[f"l{li}.off"] = str(n)
+            if n > 0 and c.keys is not None:
+                if isinstance(c.keys, tuple):
+                    for p in range(3):
+                        tensors[f"l{li}.k{p}"] = mx.contiguous(c.keys[p][..., :n, :])
+                        tensors[f"l{li}.v{p}"] = mx.contiguous(c.values[p][..., :n, :])
+                else:
+                    tensors[f"l{li}.k"] = mx.contiguous(c.keys[..., :n, :])
+                    tensors[f"l{li}.v"] = mx.contiguous(c.values[..., :n, :])
+            ix_n = int(getattr(c, "_index_offset", 0))
+            meta[f"l{li}.ix_off"] = str(ix_n)
+            if ix_n > 0 and getattr(c, "_index_keys", None) is not None:
+                tensors[f"l{li}.ix_k"] = mx.contiguous(c._index_keys[:, :ix_n, :])
+                tensors[f"l{li}.ix_p"] = mx.contiguous(c._index_position_ids[..., :ix_n])
+            po = int(getattr(c, "_pooled_index_offset", 0))
+            pk = getattr(c, "_pooled_index_keys", None)
+            if po > 0 and pk is not None:
+                meta[f"l{li}.po"] = str(po)
+                meta[f"l{li}.pr"] = str(getattr(c, "_pooled_index_ratio", 4))
+                tensors[f"l{li}.pk"] = mx.contiguous(pk[:, :po, :])
+        else:
+            meta[f"l{li}.kind"] = "arr"
+            meta[f"l{li}.n_arr"] = str(len(c.cache))
+            if hasattr(c, "offset"):
+                meta[f"l{li}.off"] = str(int(c.offset))
+            for ai, a in enumerate(c.cache):
+                if a is not None:
+                    tensors[f"l{li}.a{ai}"] = mx.contiguous(a)
+    if tensors:
+        mx.eval(list(tensors.values()))
+    return tensors, meta
+
+
+def deserialize_cache(model, tensors, meta, max_len):
+    """Reconstruct a single-sequence Qwen4 cache from NVMe safetensors tensors + metadata."""
+    dst = make_cache(model, max_len)
+    if int(meta.get("n_layers", -1)) != len(dst):
+        raise ValueError("prefix cache layer count mismatch")
+    eval_list = []
+    for li, d in enumerate(dst):
+        kind = meta.get(f"l{li}.kind")
+        if kind in ("q8", "kv"):
+            n = int(meta.get(f"l{li}.off", 0))
+            if n > 0:
+                if kind == "q8":
+                    k0, k1, k2 = tensors[f"l{li}.k0"], tensors[f"l{li}.k1"], tensors[f"l{li}.k2"]
+                    v0, v1, v2 = tensors[f"l{li}.v0"], tensors[f"l{li}.v1"], tensors[f"l{li}.v2"]
+                    d._ensure(
+                        mx.zeros((1, k0.shape[1], 1, k0.shape[3] * 32 // 8), dtype=k1.dtype),
+                        mx.zeros((1, v0.shape[1], 1, v0.shape[3] * 32 // 8), dtype=v1.dtype),
+                        n,
+                    )
+                    for p, (ka, va) in enumerate(((k0, v0), (k1, v1), (k2, v2))):
+                        d.keys[p][..., :n, :] = ka
+                        d.values[p][..., :n, :] = va
+                    d.offset = n
+                    eval_list.extend(d.keys)
+                    eval_list.extend(d.values)
+                else:
+                    d.update_and_fetch(tensors[f"l{li}.k"], tensors[f"l{li}.v"])
+                    eval_list.extend([d.keys, d.values])
+            ix_n = int(meta.get(f"l{li}.ix_off", 0))
+            if ix_n > 0 and f"l{li}.ix_k" in tensors:
+                d.update_indexer(tensors[f"l{li}.ix_k"], tensors[f"l{li}.ix_p"])
+                eval_list.extend([d._index_keys, d._index_position_ids])
+            po = int(meta.get(f"l{li}.po", 0))
+            if po > 0 and f"l{li}.pk" in tensors:
+                d._pooled_index_keys = mx.contiguous(tensors[f"l{li}.pk"])
+                d._pooled_index_offset = po
+                d._pooled_index_ratio = int(meta.get(f"l{li}.pr", 4))
+                eval_list.append(d._pooled_index_keys)
+        elif kind == "arr":
+            n_arr = int(meta.get(f"l{li}.n_arr", len(d.cache)))
+            d.cache = [tensors.get(f"l{li}.a{ai}") for ai in range(n_arr)]
+            if hasattr(d, "offset") and f"l{li}.off" in meta:
+                d.offset = int(meta[f"l{li}.off"])
+            eval_list.extend([a for a in d.cache if a is not None])
+    if eval_list:
+        mx.eval(eval_list)
+    return dst
 
 
 def fit_cache(cache, max_len):
