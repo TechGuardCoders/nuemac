@@ -185,9 +185,14 @@ class PrefixCache:
             entry.hits += 1
             self.stats["ram_hits"] += 1
             self.stats["saved_tokens"] += ln
+            spid = (h, ln)
             if preserve_ram and self.can_clone:
                 t0 = time.perf_counter()
-                cloned = self.family.clone_cache(self.model, entry.cache, max(need_max_len, entry.max_len))
+                try:
+                    cloned = self.family.clone_cache(self.model, entry.cache, max(need_max_len, entry.max_len),
+                                                     shared_pid=spid)
+                except TypeError:
+                    cloned = self.family.clone_cache(self.model, entry.cache, max(need_max_len, entry.max_len))
                 self.stats["ram_clones"] += 1
                 log.debug("prefix cache: RAM clone hit (%d tokens in %.1f ms)", ln, (time.perf_counter() - t0) * 1000)
                 return cloned, max(need_max_len, entry.max_len), list(entry.tokens), entry.draft_kv_snap
@@ -200,6 +205,8 @@ class PrefixCache:
             if ml < need_max_len:
                 self.family.fit_cache(cache, need_max_len)
                 ml = need_max_len
+            if callable(getattr(self.family, "tag_shared_prefix", None)):
+                self.family.tag_shared_prefix(cache, h, ln)
             return cache, ml, list(entry.tokens), entry.draft_kv_snap
 
         if tier == "disk":
@@ -207,6 +214,8 @@ class PrefixCache:
             try:
                 tensors, meta = mx.load(str(entry.path), return_metadata=True)
                 cache = self.family.deserialize_cache(self.model, tensors, meta, need_max_len)
+                if callable(getattr(self.family, "tag_shared_prefix", None)):
+                    self.family.tag_shared_prefix(cache, h, ln)
                 entry.last_used = time.monotonic()
                 self.stats["disk_hits"] += 1
                 self.stats["saved_tokens"] += ln

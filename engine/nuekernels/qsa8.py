@@ -39,15 +39,24 @@ _GATHER = r"""
     }
     size_t src = (size_t)row * rs + (size_t)h * hs;
     uint2 kc = ((const device uint2*)(kq + src * 64))[lane];
-    uint2 vc = ((const device uint2*)(vq + src * 64))[lane];
     uint g = lane >> 3;
     float ksc = float(ks[src * 4 + g]), kbi = float(kb[src * 4 + g]);
     float vsc = float(vs[src * 4 + g]), vbi = float(vb[src * 4 + g]);
     for (int i = 0; i < 4; i++) {
         ko[o + i] = bfloat16_t(ksc * float((kc.x >> (8 * i)) & 0xffu) + kbi);
         ko[o + 4 + i] = bfloat16_t(ksc * float((kc.y >> (8 * i)) & 0xffu) + kbi);
-        vo[o + i] = bfloat16_t(vsc * float((vc.x >> (8 * i)) & 0xffu) + vbi);
-        vo[o + 4 + i] = bfloat16_t(vsc * float((vc.y >> (8 * i)) & 0xffu) + vbi);
+    }
+    if (VBITS == 8) {
+        uint2 vc = ((const device uint2*)(vq + src * 64))[lane];
+        for (int i = 0; i < 4; i++) {
+            vo[o + i] = bfloat16_t(vsc * float((vc.x >> (8 * i)) & 0xffu) + vbi);
+            vo[o + 4 + i] = bfloat16_t(vsc * float((vc.y >> (8 * i)) & 0xffu) + vbi);
+        }
+    } else {
+        uint vc = vq[src * 32u + lane];
+        for (int i = 0; i < 8; i++) {
+            vo[o + i] = bfloat16_t(vsc * float((vc >> (4 * i)) & 0xfu) + vbi);
+        }
     }
 """
 
@@ -91,15 +100,24 @@ _ATTEND1 = r"""
         if (row < 0) continue;
         size_t src = (size_t)row * rs + (size_t)h * hs;
         uint2 kc = ((const device uint2*)(kq + src * 64))[lane];
-        uint2 vc = ((const device uint2*)(vq + src * 64))[lane];
         float ksc = float(ks[src * 4 + g]), kbi = float(kb[src * 4 + g]);
         float vsc = float(vs[src * 4 + g]), vbi = float(vb[src * 4 + g]);
         float c[8], v[8];
         for (int i = 0; i < 4; i++) {
             c[i] = float((kc.x >> (8 * i)) & 0xffu);
             c[4 + i] = float((kc.y >> (8 * i)) & 0xffu);
-            v[i] = vsc * float((vc.x >> (8 * i)) & 0xffu) + vbi;
-            v[4 + i] = vsc * float((vc.y >> (8 * i)) & 0xffu) + vbi;
+        }
+        if (VBITS == 8) {
+            uint2 vc = ((const device uint2*)(vq + src * 64))[lane];
+            for (int i = 0; i < 4; i++) {
+                v[i] = vsc * float((vc.x >> (8 * i)) & 0xffu) + vbi;
+                v[4 + i] = vsc * float((vc.y >> (8 * i)) & 0xffu) + vbi;
+            }
+        } else {
+            uint vc = vq[src * 32u + lane];
+            for (int i = 0; i < 8; i++) {
+                v[i] = vsc * float((vc >> (4 * i)) & 0xfu) + vbi;
+            }
         }
         for (int r = 0; r < RT; r++) {
             float d = 0.0f;
@@ -210,16 +228,21 @@ def _k(name, source, inputs, outputs):
 
 def _check(kparts, vparts):
     if kparts[0].dtype != mx.uint32 or kparts[0].shape[-1] != D * 8 // 32 or kparts[1].shape[-1] != D // GROUP:
-        raise ValueError("qsa8 kernels expect 8-bit codes, group 64, head dim 256")
+        raise ValueError("qsa8 kernels expect 8-bit K codes, group 64, head dim 256")
+    vw = vparts[0].shape[-1]
+    if vparts[0].dtype != mx.uint32 or vw not in (D * 8 // 32, D * 4 // 32) or vparts[1].shape[-1] != D // GROUP:
+        raise ValueError("qsa8 kernels expect 8-bit or 4-bit V codes, group 64, head dim 256")
+    return 4 if vw == D * 4 // 32 else 8
 
 
 def gather_dequant(kparts, vparts, at, H, row_stride, head_stride):
     """K, V [B, H, S, 256] bf16 for pool rows at [B, S] (-1: zeros)."""
-    _check(kparts, vparts)
+    vbits = _check(kparts, vparts)
     B, S = at.shape
     params = mx.array([H, S, row_stride, head_stride, B * S], dtype=mx.int32)
-    k = _k("nuemac_qsa8_gather", _GATHER, ["kq", "ks", "kb", "vq", "vs", "vb", "at", "params"], ["ko", "vo"])
+    k = _k(f"nuemac_qsa8_gather_v{vbits}", _GATHER, ["kq", "ks", "kb", "vq", "vs", "vb", "at", "params"], ["ko", "vo"])
     ko, vo = k(inputs=[*kparts, *vparts, at.astype(mx.int32), params],
+               template=[("VBITS", vbits)],
                output_shapes=[(B, H, S, D), (B, H, S, D)], output_dtypes=[mx.bfloat16, mx.bfloat16],
                grid=(B * S * H * 32, 1, 1), threadgroup=(256, 1, 1))
     return ko, vo
@@ -227,7 +250,7 @@ def gather_dequant(kparts, vparts, at, H, row_stride, head_stride):
 
 def attend(q, kparts, vparts, at, H, row_stride, head_stride, scale, *, chunk=256, sg=4, rt=4):
     """Decode attention: q [B, HQ, 1, 256] against the K/V rows at [B, S] (-1 = skipped). Returns [B, HQ, 1, 256]."""
-    _check(kparts, vparts)
+    vbits = _check(kparts, vparts)
     B, HQ = q.shape[:2]
     S = at.shape[1]
     rep = HQ // H
@@ -236,8 +259,8 @@ def attend(q, kparts, vparts, at, H, row_stride, head_stride, scale, *, chunk=25
     tiles = rep // rt
     params = mx.array([H, S, row_stride, head_stride, nc, HQ, B * HQ * D], dtype=mx.int32)
     fparams = mx.array([scale * 1.4426950408889634], dtype=mx.float32)
-    tmpl = [("RT", rt), ("SG", sg), ("CH", chunk)]
-    k1 = _k(f"nuemac_qsa8_attend1_{rt}_{sg}_{chunk}", _ATTEND1,
+    tmpl = [("RT", rt), ("SG", sg), ("CH", chunk), ("VBITS", vbits)]
+    k1 = _k(f"nuemac_qsa8_attend1_{rt}_{sg}_{chunk}_v{vbits}", _ATTEND1,
             ["q", "kq", "ks", "kb", "vq", "vs", "vb", "at", "params", "fparams"], ["pm", "pl", "pacc"])
     nparts = B * H * tiles * nc * rt
     pm, pl, pacc = k1(inputs=[mx.contiguous(q), *kparts, *vparts, at.astype(mx.int32), params, fparams],
@@ -303,15 +326,24 @@ _ATTEND_VERIFY1 = r"""
         if (row >= 0) {
             size_t src = (size_t)row * rs + (size_t)h * hs;
             uint2 kc = ((const device uint2*)(kq + src * 64))[lane];
-            uint2 vc = ((const device uint2*)(vq + src * 64))[lane];
             float ksc = float(ks[src * 4 + g]), kbi = float(kb[src * 4 + g]);
             float vsc = float(vs[src * 4 + g]), vbi = float(vb[src * 4 + g]);
             size_t dst = (size_t)sg * 256u + (size_t)lane * 8u;
             for (int i = 0; i < 4; i++) {
                 tk[dst + i]     = bfloat16_t(ksc * float((kc.x >> (8 * i)) & 0xffu) + kbi);
                 tk[dst + 4 + i] = bfloat16_t(ksc * float((kc.y >> (8 * i)) & 0xffu) + kbi);
-                tv[dst + i]     = bfloat16_t(vsc * float((vc.x >> (8 * i)) & 0xffu) + vbi);
-                tv[dst + 4 + i] = bfloat16_t(vsc * float((vc.y >> (8 * i)) & 0xffu) + vbi);
+            }
+            if (VBITS == 8) {
+                uint2 vc = ((const device uint2*)(vq + src * 64))[lane];
+                for (int i = 0; i < 4; i++) {
+                    tv[dst + i]     = bfloat16_t(vsc * float((vc.x >> (8 * i)) & 0xffu) + vbi);
+                    tv[dst + 4 + i] = bfloat16_t(vsc * float((vc.y >> (8 * i)) & 0xffu) + vbi);
+                }
+            } else {
+                uint vc = vq[src * 32u + lane];
+                for (int i = 0; i < 8; i++) {
+                    tv[dst + i] = bfloat16_t(vsc * float((vc >> (4 * i)) & 0xfu) + vbi);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -349,15 +381,24 @@ _ATTEND_VERIFY1 = r"""
             if (row >= 0) {
                 size_t src = (size_t)row * rs + (size_t)h * hs;
                 uint2 kc = ((const device uint2*)(kq + src * 64))[lane];
-                uint2 vc = ((const device uint2*)(vq + src * 64))[lane];
                 float ksc = float(ks[src * 4 + g]), kbi = float(kb[src * 4 + g]);
                 float vsc = float(vs[src * 4 + g]), vbi = float(vb[src * 4 + g]);
                 size_t dst = (size_t)sg * 256u + (size_t)lane * 8u;
                 for (int i = 0; i < 4; i++) {
                     tk[dst + i]     = bfloat16_t(ksc * float((kc.x >> (8 * i)) & 0xffu) + kbi);
                     tk[dst + 4 + i] = bfloat16_t(ksc * float((kc.y >> (8 * i)) & 0xffu) + kbi);
-                    tv[dst + i]     = bfloat16_t(vsc * float((vc.x >> (8 * i)) & 0xffu) + vbi);
-                    tv[dst + 4 + i] = bfloat16_t(vsc * float((vc.y >> (8 * i)) & 0xffu) + vbi);
+                }
+                if (VBITS == 8) {
+                    uint2 vc = ((const device uint2*)(vq + src * 64))[lane];
+                    for (int i = 0; i < 4; i++) {
+                        tv[dst + i]     = bfloat16_t(vsc * float((vc.x >> (8 * i)) & 0xffu) + vbi);
+                        tv[dst + 4 + i] = bfloat16_t(vsc * float((vc.y >> (8 * i)) & 0xffu) + vbi);
+                    }
+                } else {
+                    uint vc = vq[src * 32u + lane];
+                    for (int i = 0; i < 8; i++) {
+                        tv[dst + i] = bfloat16_t(vsc * float((vc >> (4 * i)) & 0xfu) + vbi);
+                    }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -424,7 +465,7 @@ _ATTEND_VERIFY2 = r"""
 def attend_verify(q, kparts, vparts, at_hist, at_blk, H, row_stride, head_stride, scale, *, chunk=256):
     """Multi-row verify attention: q [B, HQ, W, 256] attends lane-shared history at_hist [B, S_hist]
     (-1 = skipped) plus causal verify block rows at_blk [B, W] (row w sees 0..w). Returns [B, HQ, W, 256]."""
-    _check(kparts, vparts)
+    vbits = _check(kparts, vparts)
     B, HQ, W = q.shape[:3]
     S = at_hist.shape[1]
     if HQ // H != 8:
@@ -435,8 +476,8 @@ def attend_verify(q, kparts, vparts, at_hist, at_blk, H, row_stride, head_stride
     total = B * HQ * W * D
     params = mx.array([H, S, row_stride, head_stride, nc, HQ, W, total], dtype=mx.int32)
     fparams = mx.array([scale * 1.4426950408889634], dtype=mx.float32)
-    tmpl = [("WR", wr), ("CH", chunk)]
-    k1 = _k(f"nuemac_qsa8_vattend1_gqa8_{wr}_{chunk}", _ATTEND_VERIFY1,
+    tmpl = [("WR", wr), ("CH", chunk), ("VBITS", vbits)]
+    k1 = _k(f"nuemac_qsa8_vattend1_gqa8_{wr}_{chunk}_v{vbits}", _ATTEND_VERIFY1,
             ["q", "kq", "ks", "kb", "vq", "vs", "vb", "at_hist", "at_blk", "params", "fparams"],
             ["pm", "pl", "pacc"])
     nparts = B * HQ * wtiles * nc * wr
@@ -522,11 +563,18 @@ _PREFILL_SPARSE = r"""
                 sk[r_load][lane * 8u + 4u + i] = bfloat16_t(ksc * float((kc.y >> (8 * i)) & 0xffu) + kbi);
             }
         } else {
-            uint2 vc = ((const device uint2*)(vq + src * 64u))[lane];
             float vsc = float(vs[src * 4u + g]), vbi = float(vb[src * 4u + g]);
-            for (int i = 0; i < 4; ++i) {
-                sv[r_load][lane * 8u + i]      = bfloat16_t(vsc * float((vc.x >> (8 * i)) & 0xffu) + vbi);
-                sv[r_load][lane * 8u + 4u + i] = bfloat16_t(vsc * float((vc.y >> (8 * i)) & 0xffu) + vbi);
+            if (VBITS == 8) {
+                uint2 vc = ((const device uint2*)(vq + src * 64u))[lane];
+                for (int i = 0; i < 4; ++i) {
+                    sv[r_load][lane * 8u + i]      = bfloat16_t(vsc * float((vc.x >> (8 * i)) & 0xffu) + vbi);
+                    sv[r_load][lane * 8u + 4u + i] = bfloat16_t(vsc * float((vc.y >> (8 * i)) & 0xffu) + vbi);
+                }
+            } else {
+                uint vc = vq[src * 32u + lane];
+                for (int i = 0; i < 8; ++i) {
+                    sv[r_load][lane * 8u + i] = bfloat16_t(vsc * float((vc >> (4 * i)) & 0xfu) + vbi);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -561,11 +609,18 @@ _PREFILL_SPARSE = r"""
                     sk[r_load][lane * 8u + 4u + i] = bfloat16_t(ksc * float((kc.y >> (8 * i)) & 0xffu) + kbi);
                 }
             } else {
-                uint2 vc = ((const device uint2*)(vq + src * 64u))[lane];
                 float vsc = float(vs[src * 4u + g]), vbi = float(vb[src * 4u + g]);
-                for (int i = 0; i < 4; ++i) {
-                    sv[r_load][lane * 8u + i]      = bfloat16_t(vsc * float((vc.x >> (8 * i)) & 0xffu) + vbi);
-                    sv[r_load][lane * 8u + 4u + i] = bfloat16_t(vsc * float((vc.y >> (8 * i)) & 0xffu) + vbi);
+                if (VBITS == 8) {
+                    uint2 vc = ((const device uint2*)(vq + src * 64u))[lane];
+                    for (int i = 0; i < 4; ++i) {
+                        sv[r_load][lane * 8u + i]      = bfloat16_t(vsc * float((vc.x >> (8 * i)) & 0xffu) + vbi);
+                        sv[r_load][lane * 8u + 4u + i] = bfloat16_t(vsc * float((vc.y >> (8 * i)) & 0xffu) + vbi);
+                    }
+                } else {
+                    uint vc = vq[src * 32u + lane];
+                    for (int i = 0; i < 8; ++i) {
+                        sv[r_load][lane * 8u + i] = bfloat16_t(vsc * float((vc >> (4 * i)) & 0xfu) + vbi);
+                    }
                 }
             }
         }
@@ -609,7 +664,7 @@ def prefill_sparse_attend(q, kparts, vparts, selected_blocks, q_offset, H, kv_ca
     Returns:
       [1, T_q, HQ, 256] bf16
     """
-    _check(kparts, vparts)
+    vbits = _check(kparts, vparts)
     if ratio != 4:
         raise ValueError(f"prefill_sparse_attend requires ratio=4 (got {ratio})")
     B, HQ, T_q, head_dim = q.shape
@@ -619,9 +674,10 @@ def prefill_sparse_attend(q, kparts, vparts, selected_blocks, q_offset, H, kv_ca
     K_blk = int(blks.shape[1])
     params = mx.array([H, kv_cap, T_q, K_blk, ratio, int(q_offset), HQ], dtype=mx.int32)
     fparams = mx.array([scale * 1.4426950408889634], dtype=mx.float32)
-    k = _k("nuemac_qsa8_prefill_sparse_gqa8", _PREFILL_SPARSE,
+    k = _k(f"nuemac_qsa8_prefill_sparse_gqa8_v{vbits}", _PREFILL_SPARSE,
            ["q", "kq", "ks", "kb", "vq", "vs", "vb", "blocks", "params", "fparams"], ["out"])
     out, = k(inputs=[mx.contiguous(q), *kparts, *vparts, mx.contiguous(blks), params, fparams],
+             template=[("VBITS", vbits)],
              output_shapes=[(1, T_q, HQ, D)], output_dtypes=[mx.bfloat16],
              grid=(256, H, T_q), threadgroup=(256, 1, 1))
     return out

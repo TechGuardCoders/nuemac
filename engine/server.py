@@ -90,6 +90,7 @@ class Request:
         self.drafter = None              # CopyDrafter, MTP drafter, or DFlash2 stats
         self.draft_kv = None             # per-request DFlash2 sliding context cache (<= 2048 tokens)
         self._cap_buf = None             # transient tail hidden capture during prefill (<= 2048 tokens)
+        self._shared_pid = None          # (key_hash, shared_len) when sharing zero-copy prefix K/V in DecodeBatch
 
     def cancel(self):
         self.cancelled = True
@@ -323,8 +324,26 @@ class Engine:
 
     def _in_use(self):
         pc = getattr(self, "prefix_cache", None)
-        return (sum(self._bytes(r.max_len) for r in self.prefilling + self.decoding + self.idle)
-                + (pc.ram_bytes() if pc is not None else 0))
+        # Active decoding lanes sharing a prefix in RaggedQ8KV store that prefix ONCE, not N times!
+        seen_shared = set()
+        dec_bytes = 0
+        per_tok_kv = 0
+        if self.decoding and hasattr(self.family, "_per_token"):
+            try:
+                per_tok_kv = self.family._per_token(self.model)[0]
+            except Exception:  # noqa: BLE001
+                per_tok_kv = 0
+        for r in self.decoding:
+            b = self._bytes(r.max_len)
+            spid = getattr(r, "_shared_pid", None)
+            if spid is not None and per_tok_kv > 0:
+                if spid in seen_shared:
+                    b = max(0, b - int(per_tok_kv * spid[1]))
+                else:
+                    seen_shared.add(spid)
+            dec_bytes += b
+        other_bytes = sum(self._bytes(r.max_len) for r in self.prefilling + self.idle)
+        return dec_bytes + other_bytes + (pc.ram_bytes() if pc is not None else 0)
 
     def _evict_for_budget(self, extra_bytes, *, exclude_idle=None):
         """Evict LRU idle sequences and RAM prefix checkpoints (spilling to NVMe) until extra_bytes fits."""
@@ -421,6 +440,7 @@ class Engine:
                     req.cache, req.max_len, tok_copy, dkv_snap = claimed
                     req.tokens = tok_copy if tok_copy is not None else list(req.ids[:pc_n])
                     req.snap = None
+                    req._shared_pid = (pc_match[2], pc_n)
                     if dkv_snap is not None and getattr(self, "dflash2", None) is not None:
                         from families.qwen4.dflash2 import DraftKV
 
@@ -1202,11 +1222,21 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if self.path.rstrip("/") in ("/status", "/v1/status"):
             pc = getattr(ENGINE, "prefix_cache", None)
+            bpt = None
+            if hasattr(ENGINE.family, "_per_token"):
+                try:
+                    kv_b, ix_b = ENGINE.family._per_token(ENGINE.model)
+                    bpt = round((kv_b + ix_b) / 1024.0, 2)
+                except Exception:  # noqa: BLE001
+                    pass
             return self._json(200, {
                 "version": __version__,
                 "model": MODEL_ID,
                 "ctx": ENGINE.ctx,
                 "slots": ENGINE.slots,
+                "kv_bits": getattr(ENGINE.model, "kv_bits", None),
+                "kv_kb_per_token": bpt,
+                "cache_budget_gib": round(ENGINE.budget / 2**30, 2),
                 "decoding": len(ENGINE.decoding),
                 "prefilling": len(ENGINE.prefilling),
                 "waiting": len(ENGINE.waiting),
@@ -1465,9 +1495,9 @@ def main():
     ap.add_argument("--vision-bits", type=int, default=-1, choices=(-1, 0, 4, 8),
                     help="inkling2: quantize the vision tower's linear layers (0: as stored; -1 auto: 8 below a "
                          "20 GiB GPU limit, else 0)")
-    ap.add_argument("--kv-bits", type=int, default=0, choices=(0, 8, 16),
-                    help="qwen4: attention K/V as 8-bit codes (2.2x the context in the same memory, unpadded decode "
-                         "batches) or bf16; 0 = the family's default (8 for qwen4)")
+    ap.add_argument("--kv-bits", type=int, default=0, choices=(0, 4, 8, 16),
+                    help="qwen4: QSA K/V precision: 8 = K8V8 (~11.5 KB/tok, bit-exact indexer), "
+                         "4 = K8V4 (8-bit K + 4-bit V, ~8.96 KB/tok, +58%% pool), 16 = bf16; 0 = family default")
     ap.add_argument("--ple", default="auto", choices=("auto", "mmap", "resident"),
                     help="qwen4: keep the n-gram embedding table memory-mapped (mmap) or in memory (resident: "
                          "~6%% faster decode, ~17 GB more); auto = mmap when the checkpoint is over 70%% of RAM")

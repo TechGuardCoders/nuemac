@@ -23,13 +23,14 @@ MODEL_TYPES = frozenset({"qwen4_moe"})
 TESTED_OMLX = ("0.8.5",)
 # Prompt reading (engine): keep 4 GiB of freed buffers between 2048-token chunks instead of clearing them each chunk.
 # 24K-token prompt on a 64 GB M4 Max: 36.4 s -> 29.0 s, +1.5 GiB peak (8 GiB with 8192 chunks: 26.3 s, +3.7 GiB).
-PREFILL_POOL_GB = 4.0
+PREFILL_POOL_GB = 2.0
 PREFILL_CHUNK_ALONE = 4096
 BF16_SLACK = 1.3          # see _per_token
-# Attention K/V stored 8-bit by default (q8kv.py): 14.5 KB a token against 31.3 (bf16), so ~2.2x the context in the
-# same memory; with the qsa8 kernels decode is also faster (16 mixed-length rows: 421 tok/s against 306) and the
-# teacher-forced KL against bf16 is 0.003-0.014, the size of batched-vs-single noise. --kv-bits 16 keeps bf16.
-KV_BITS = 8
+# Attention K/V stored compactly by default (q8kv.py):
+#   kv_bits=4 (K8V4: 8-bit K, 4-bit V + compacted rolling-tail indexer, default): ~8.96 KB/tok (+58% pool, KL 0.0017 vs bf16)
+#   kv_bits=8 (K8V8 + compacted rolling-tail indexer): ~11.52 KB/tok (bit-exact indexer, KL 0.0014 vs bf16)
+#   kv_bits=16: BF16 (~31.3 KB/tok)
+KV_BITS = 4
 
 
 def check_omlx(expect):
@@ -214,14 +215,14 @@ def load(model_path, options):
 
         ple_fast.install()
     kv_bits = int(options.get("kv_bits") or KV_BITS)
-    if kv_bits == 8:
-        # K/V of the 10 attention layers stored as 8-bit codes; decode reads only the rows QSA selects, and a decode
-        # batch keeps each row's K/V unpadded (see q8kv.py)
+    if kv_bits in (4, 8):
+        # Compact K8V8 (kv_bits=8) or K8V4 (kv_bits=4: 8-bit K + 4-bit V) with compacted rolling-tail indexer
+        # and zero-copy shared-prefix pool (see q8kv.py)
         from . import q8kv
 
-        q8kv.install()
+        q8kv.install(v_bits=kv_bits)
     elif kv_bits != 16:
-        raise ValueError(f"qwen4: kv_bits {kv_bits} (8 or 16)")
+        raise ValueError(f"qwen4: kv_bits {kv_bits} (4, 8 or 16)")
     log.info("qwen4: %d layers (%d linear-attention), %.2f GiB resident", len(lm.model.layers),
              sum(1 for l in lm.model.layers if getattr(l, "is_linear", False)), mx.get_active_memory() / 2**30)
     if mtp is not None:
@@ -235,8 +236,8 @@ def load(model_path, options):
         has_draft = cand_path.is_dir() and (cand_path / "model.safetensors").is_file()
         if not has_draft:
             raise FileNotFoundError(f"qwen4: --draft dflash2 requested, but draft model not found at {cand_path}")
-        if kv_bits != 8:
-            raise ValueError("qwen4: --draft dflash2 requires --kv-bits 8 (ragged 8-bit QSA cache)")
+        if kv_bits not in (4, 8):
+            raise ValueError("qwen4: --draft dflash2 requires --kv-bits 8 or 4 (ragged QSA cache)")
         from .dflash2 import DFlash2DraftModel
 
         draft_model = DFlash2DraftModel(str(cand_path), lm)
@@ -389,7 +390,7 @@ def make_cache(model, ctx):
     the QSA caches grow as keys arrive. Their sparse-attention indexer is sized for `ctx` keys up front (as oMLX's
     scheduler does before a prefill), so it isn't regrown by doubling while a prompt is read."""
     cache = model.lm.make_cache()
-    if getattr(model, "kv_bits", 16) == 8:
+    if getattr(model, "kv_bits", 16) in (4, 8):
         from . import q8kv
 
         cache = [q8kv.make() if _is_kv(c) else c for c in cache]
@@ -412,23 +413,33 @@ def _is_kv(c):
 
 
 def snapshot(cache):
-    """KV caches: the offset (keys below it are never rewritten). Linear-attention caches: references to their
-    state arrays (each step replaces them with new arrays, so the old ones stay valid)."""
-    return [c.offset if _is_kv(c) else list(c.cache) for c in cache]
+    """KV caches: compact indexer snapshot (<=19 tail tokens + offsets). Linear-attention caches: state refs."""
+    return [(c.snapshot_indexer() if hasattr(c, "snapshot_indexer") else c.offset) if _is_kv(c) else list(c.cache)
+            for c in cache]
 
 
 def restore(cache, state):
     for c, s in zip(cache, state):
         if _is_kv(c):
-            if c.offset > s:
+            if hasattr(c, "restore_indexer_snapshot") and isinstance(s, tuple):
+                c.restore_indexer_snapshot(s)
+            elif c.offset > s:
                 c.trim(c.offset - s)
         else:
             c.cache = list(s)
 
 
-def clone_cache(model, src_cache, max_len):
+def tag_shared_prefix(cache, key_hash, prefix_len):
+    """Tag Q8Cache layers with a shared prefix identity so RaggedQ8KV deduplicates them zero-copy across lanes."""
+    pid = (key_hash, int(prefix_len)) if (key_hash and prefix_len > 0) else None
+    for c in cache:
+        if _is_kv(c) and hasattr(c, "_shared_pid"):
+            c._shared_pid = pid
+
+
+def clone_cache(model, src_cache, max_len, *, shared_pid=None):
     """Deep-copy a single-sequence Qwen4 cache (Q8Cache + GDN/PLE ArraysCache) into a fresh cache
-    reserved to `max_len`. Used to share warm RAM system+tools prefix checkpoints across concurrent lanes."""
+    reserved to `max_len`. Preserves compacted rolling-tail indexer & tags shared_pid for batch dedup."""
     dst = make_cache(model, max_len)
     eval_list = []
     for s, d in zip(src_cache, dst):
@@ -436,10 +447,11 @@ def clone_cache(model, src_cache, max_len):
             n = int(s.offset)
             if n > 0 and s.keys is not None:
                 if isinstance(s.keys, tuple):
-                    # Q8Cache: copy exact [0..n] slice into fresh buffer reserved to max_len
+                    vbits = getattr(s, "v_bits", 8)
+                    d.v_bits = vbits
                     d._ensure(
                         mx.zeros((1, s.keys[0].shape[1], 1, s.keys[0].shape[3] * 32 // 8), dtype=s.keys[1].dtype),
-                        mx.zeros((1, s.values[0].shape[1], 1, s.values[0].shape[3] * 32 // 8), dtype=s.values[1].dtype),
+                        mx.zeros((1, s.values[0].shape[1], 1, s.values[0].shape[3] * 32 // vbits), dtype=s.values[1].dtype),
                         n,
                     )
                     for i in range(3):
@@ -451,23 +463,24 @@ def clone_cache(model, src_cache, max_len):
                 else:
                     d.update_and_fetch(mx.contiguous(s.keys[..., :n, :]), mx.contiguous(s.values[..., :n, :]))
                     eval_list.extend([d.keys, d.values])
-            # Copy raw indexer state & pooled blocks if present
-            ix_n = int(getattr(s, "_index_offset", 0))
-            if ix_n > 0 and getattr(s, "_index_keys", None) is not None:
-                rk = mx.contiguous(s._index_keys[:, :ix_n, :])
-                rp = mx.contiguous(s._index_position_ids[..., :ix_n])
-                d.update_indexer(rk, rp)
-                eval_list.extend([d._index_keys, d._index_position_ids])
-                po = int(getattr(s, "_pooled_index_offset", 0))
-                pk = getattr(s, "_pooled_index_keys", None)
-                if po > 0 and pk is not None:
-                    d._pooled_index_keys = mx.contiguous(pk[:, :po, :])
-                    d._pooled_index_offset = po
-                    d._pooled_index_ratio = s._pooled_index_ratio
-                    d._pooled_index_tag = s._pooled_index_tag
-                    eval_list.append(d._pooled_index_keys)
+            # Copy compacted rolling-tail indexer + pooled blocks
+            d._index_offset = int(getattr(s, "_index_offset", 0))
+            d._tail_start = int(getattr(s, "_tail_start", 0))
+            if getattr(s, "_tail_k", None) is not None:
+                d._tail_k = mx.contiguous(s._tail_k)
+                d._tail_p = mx.contiguous(s._tail_p)
+                eval_list.extend([d._tail_k, d._tail_p])
+            po = int(getattr(s, "_pooled_index_offset", 0))
+            pk = getattr(s, "_pooled_index_keys", None)
+            if po > 0 and pk is not None:
+                d._pooled_index_keys = mx.contiguous(pk[:, :po, :])
+                d._pooled_index_offset = po
+                d._pooled_index_ratio = getattr(s, "_pooled_index_ratio", 4)
+                d._pooled_index_tag = getattr(s, "_pooled_index_tag", None)
+                eval_list.append(d._pooled_index_keys)
+            if shared_pid is not None and hasattr(d, "_shared_pid"):
+                d._shared_pid = shared_pid
         else:
-            # GDN / PLE ArraysCache: immutable array references (next step allocates new arrays)
             d.cache = [mx.contiguous(a) if a is not None else None for a in s.cache]
             if hasattr(s, "offset") and hasattr(d, "offset"):
                 d.offset = s.offset
@@ -478,7 +491,7 @@ def clone_cache(model, src_cache, max_len):
 
 
 def serialize_cache(cache):
-    """Flatten a single-sequence Qwen4 cache into a dict[str, mx.array] + metadata dict for NVMe safetensors."""
+    """Flatten a single-sequence Qwen4 cache for NVMe safetensors (compacted indexer + FP16 GDN state on disk)."""
     tensors = {}
     meta = {"n_layers": str(len(cache))}
     for li, c in enumerate(cache):
@@ -486,6 +499,7 @@ def serialize_cache(cache):
             n = int(c.offset)
             meta[f"l{li}.kind"] = "q8" if isinstance(c.keys, tuple) else "kv"
             meta[f"l{li}.off"] = str(n)
+            meta[f"l{li}.vb"] = str(getattr(c, "v_bits", 8))
             if n > 0 and c.keys is not None:
                 if isinstance(c.keys, tuple):
                     for p in range(3):
@@ -494,11 +508,11 @@ def serialize_cache(cache):
                 else:
                     tensors[f"l{li}.k"] = mx.contiguous(c.keys[..., :n, :])
                     tensors[f"l{li}.v"] = mx.contiguous(c.values[..., :n, :])
-            ix_n = int(getattr(c, "_index_offset", 0))
-            meta[f"l{li}.ix_off"] = str(ix_n)
-            if ix_n > 0 and getattr(c, "_index_keys", None) is not None:
-                tensors[f"l{li}.ix_k"] = mx.contiguous(c._index_keys[:, :ix_n, :])
-                tensors[f"l{li}.ix_p"] = mx.contiguous(c._index_position_ids[..., :ix_n])
+            meta[f"l{li}.ix_off"] = str(int(getattr(c, "_index_offset", 0)))
+            meta[f"l{li}.ts"] = str(int(getattr(c, "_tail_start", 0)))
+            if getattr(c, "_tail_k", None) is not None and c._tail_k.shape[1] > 0:
+                tensors[f"l{li}.tk"] = mx.contiguous(c._tail_k)
+                tensors[f"l{li}.tp"] = mx.contiguous(c._tail_p)
             po = int(getattr(c, "_pooled_index_offset", 0))
             pk = getattr(c, "_pooled_index_keys", None)
             if po > 0 and pk is not None:
@@ -512,7 +526,12 @@ def serialize_cache(cache):
                 meta[f"l{li}.off"] = str(int(c.offset))
             for ai, a in enumerate(c.cache):
                 if a is not None:
-                    tensors[f"l{li}.a{ai}"] = mx.contiguous(a)
+                    # Compress 4D float32 GDN recurrent state (60 MB -> 30 MB) on NVMe disk; restored to float32 on load
+                    if ai == 1 and a.ndim == 4 and a.dtype == mx.float32:
+                        tensors[f"l{li}.a{ai}"] = mx.contiguous(a.astype(mx.float16))
+                        meta[f"l{li}.a{ai}.f32"] = "1"
+                    else:
+                        tensors[f"l{li}.a{ai}"] = mx.contiguous(a)
     if tensors:
         mx.eval(list(tensors.values()))
     return tensors, meta
@@ -530,11 +549,13 @@ def deserialize_cache(model, tensors, meta, max_len):
             n = int(meta.get(f"l{li}.off", 0))
             if n > 0:
                 if kind == "q8":
+                    vbits = int(meta.get(f"l{li}.vb", getattr(d, "v_bits", 8)))
+                    d.v_bits = vbits
                     k0, k1, k2 = tensors[f"l{li}.k0"], tensors[f"l{li}.k1"], tensors[f"l{li}.k2"]
                     v0, v1, v2 = tensors[f"l{li}.v0"], tensors[f"l{li}.v1"], tensors[f"l{li}.v2"]
                     d._ensure(
                         mx.zeros((1, k0.shape[1], 1, k0.shape[3] * 32 // 8), dtype=k1.dtype),
-                        mx.zeros((1, v0.shape[1], 1, v0.shape[3] * 32 // 8), dtype=v1.dtype),
+                        mx.zeros((1, v0.shape[1], 1, v0.shape[3] * 32 // vbits), dtype=v1.dtype),
                         n,
                     )
                     for p, (ka, va) in enumerate(((k0, v0), (k1, v1), (k2, v2))):
@@ -546,10 +567,12 @@ def deserialize_cache(model, tensors, meta, max_len):
                 else:
                     d.update_and_fetch(tensors[f"l{li}.k"], tensors[f"l{li}.v"])
                     eval_list.extend([d.keys, d.values])
-            ix_n = int(meta.get(f"l{li}.ix_off", 0))
-            if ix_n > 0 and f"l{li}.ix_k" in tensors:
-                d.update_indexer(tensors[f"l{li}.ix_k"], tensors[f"l{li}.ix_p"])
-                eval_list.extend([d._index_keys, d._index_position_ids])
+            d._index_offset = int(meta.get(f"l{li}.ix_off", 0))
+            d._tail_start = int(meta.get(f"l{li}.ts", 0))
+            if f"l{li}.tk" in tensors:
+                d._tail_k = mx.contiguous(tensors[f"l{li}.tk"])
+                d._tail_p = mx.contiguous(tensors[f"l{li}.tp"])
+                eval_list.extend([d._tail_k, d._tail_p])
             po = int(meta.get(f"l{li}.po", 0))
             if po > 0 and f"l{li}.pk" in tensors:
                 d._pooled_index_keys = mx.contiguous(tensors[f"l{li}.pk"])
@@ -558,7 +581,13 @@ def deserialize_cache(model, tensors, meta, max_len):
                 eval_list.append(d._pooled_index_keys)
         elif kind == "arr":
             n_arr = int(meta.get(f"l{li}.n_arr", len(d.cache)))
-            d.cache = [tensors.get(f"l{li}.a{ai}") for ai in range(n_arr)]
+            arrs = []
+            for ai in range(n_arr):
+                t = tensors.get(f"l{li}.a{ai}")
+                if t is not None and meta.get(f"l{li}.a{ai}.f32") == "1":
+                    t = t.astype(mx.float32)
+                arrs.append(t)
+            d.cache = arrs
             if hasattr(d, "offset") and f"l{li}.off" in meta:
                 d.offset = int(meta[f"l{li}.off"])
             eval_list.extend([a for a in d.cache if a is not None])
@@ -574,21 +603,36 @@ def fit_cache(cache, max_len):
 
 
 def _per_token(model):
-    """(K/V bytes, indexer bytes) per token over all full-attention layers. Indexer: the raw key (bf16, one head),
-    its 3 MRoPE positions (int32) and the pooled-block bank (a quarter of the raw keys)."""
+    """(K/V bytes, indexer bytes) per token over all full-attention layers.
+    With compacted rolling-tail indexer (kv_bits in 4, 8), only the pooled-block bank (0.64 KB/tok)
+    grows with context length; raw keys stay bounded to <= 19 tail tokens."""
     text = getattr(model.config, "text_config", model.config)
     n_layers = text.num_hidden_layers
     interval = text.full_attention_interval
     n_full = sum(1 for i in range(n_layers) if i % interval == interval - 1)
-    elems = 2 * text.num_key_value_heads * text.head_dim
-    ix = getattr(text, "indexer_kv_heads", 1) * text.indexer_head_dim * 2
-    ix = ix + 12 + ix / max(1, getattr(text, "indexer_compress_ratio", 4))
-    if getattr(model, "kv_bits", 16) == 8:
-        # measured on Qwen4-35B-A3B at 24K and 48K tokens: 14.46 KB a token (this gives 14.2; capacity rounds to 4096)
-        return n_full * elems * (1 + 4 / 64), n_full * ix
-    # oMLX's bf16 cache reserves a spare 8192-token step on top of the prompt and grows the indexer bank in steps:
-    # measured 31.3 KB a token at 24K and 48K against 23.8 KB of content, so plan with that slack
-    return n_full * elems * 2 * BF16_SLACK, n_full * ix * BF16_SLACK
+    k_elems = text.num_key_value_heads * text.head_dim
+    ratio = max(1, getattr(text, "indexer_compress_ratio", 4))
+    ix_raw = getattr(text, "indexer_kv_heads", 1) * text.indexer_head_dim * 2
+    ix_pooled = ix_raw / ratio
+    kv_bits = getattr(model, "kv_bits", 16)
+    if kv_bits == 4:
+        # K8V4 (8-bit K + 4-bit V, group 64) + compacted pooled indexer: ~8.96 KB/tok!
+        k_bytes = k_elems * (1.0 + 4.0 / 64.0)
+        v_bytes = k_elems * (0.5 + 4.0 / 64.0)
+        return n_full * (k_bytes + v_bytes), n_full * ix_pooled
+    if kv_bits == 8:
+        # K8V8 (8-bit K + 8-bit V, group 64) + compacted pooled indexer: ~11.52 KB/tok!
+        kv_bytes = 2 * k_elems * (1.0 + 4.0 / 64.0)
+        return n_full * kv_bytes, n_full * ix_pooled
+    # oMLX's bf16 cache keeps full raw indexer + positions + slack: ~31.3 KB/tok
+    ix_full = ix_raw + 12 + ix_pooled
+    return n_full * (2 * k_elems) * 2 * BF16_SLACK, n_full * ix_full * BF16_SLACK
+
+
+def pad_bytes(model):
+    """Bytes a decode batch spends per padding token: only pooled indexer blocks (0.64 KB/tok) on compact QSA."""
+    kv, ix = _per_token(model)
+    return ix if getattr(model, "kv_bits", 16) in (4, 8) else kv + ix
 
 
 def cache_bytes(model, max_len):
@@ -604,13 +648,6 @@ def cache_bytes(model, max_len):
     except AttributeError:
         state = 64 * 2**20
     return int((kv + ix) * max_len) + state
-
-
-def pad_bytes(model):
-    """Bytes a decode batch spends per padding token (a row shorter than the batch's longest): the whole cache on the
-    bf16 path, only the indexer state with 8-bit K/V (its K/V pool is ragged)."""
-    kv, ix = _per_token(model)
-    return ix if getattr(model, "kv_bits", 16) == 8 else kv + ix
 
 
 def stop_ids(tok):

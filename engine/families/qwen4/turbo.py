@@ -45,7 +45,7 @@ def install():
     except Exception as e:  # noqa: BLE001
         log.warning("qwen4 turbo: hc_fused tuning skipped: %s", e)
 
-    # 2. Extend MoE 2-launch fused routed window from 16 -> 32 lanes (unlocks --slots 24..32)
+    # 2. Extend MoE 2-launch fused routed window and GDN batched decode kernel from 16 -> 32 lanes
     try:
         from omlx.patches import qwen35_moe_routed_decode as M
         from omlx.patches import qwen35_moe_router as R
@@ -58,6 +58,16 @@ def install():
             applied.append(f"moe_window_max={old_m}->{moe_max}")
     except Exception as e:  # noqa: BLE001
         log.warning("qwen4 turbo: MoE window extension skipped: %s", e)
+
+    try:
+        from omlx.patches import qwen35_gdn_prework as G
+
+        if hasattr(G, "_QWEN4_BATCH_DECODE_MAX_ROWS") and moe_max > G._QWEN4_BATCH_DECODE_MAX_ROWS:
+            old_g = G._QWEN4_BATCH_DECODE_MAX_ROWS
+            G._QWEN4_BATCH_DECODE_MAX_ROWS = moe_max
+            applied.append(f"gdn_batch_max={old_g}->{moe_max}")
+    except Exception as e:  # noqa: BLE001
+        log.warning("qwen4 turbo: GDN batch extension skipped: %s", e)
 
     _INSTALLED = True
     if applied:

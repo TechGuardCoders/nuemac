@@ -220,24 +220,41 @@ request's tools, so `duration_minutes` came back as `"45"` and a list as a JSON 
 18/18. Qwen4 was ~2.2x faster end to end (~4x on coding, where Sushi also used twice the tokens) and holds twice the
 context a request. Images were not compared.
 
-## Studio Turbo: 1M context, 32 slots, and RAM + NVMe prefix cache
+## Studio Turbo: 1M context, 32 slots, 2.65M GPU KV pool, and RAM + NVMe prefix cache
 
 On 64 GB Mac Studios, Qwen4-35B-A3B supports its full native **1,048,576-token context** (`--ctx 1048576`), up to
-**32 concurrent lanes** (`--slots 32`), and persistent **RAM + NVMe prefix checkpointing**
+**32 concurrent lanes** (`--slots 32`), a **`23.13 GiB` / `8.75 KB/tok` (`~2.54M–2.65M` active GPU tokens/Studio)**
+aggregate KV pool, and persistent **RAM + NVMe prefix checkpointing**
 (`--prefix-cache-dir ~/.nuemac/prefix-cache --prefix-cache-gb 32`):
 
-- **Zero-dequant 8-bit sparse QSA prefill (`qsa8.prefill_sparse_attend`):** reads only the 512 selected 4-token blocks
-  directly from 8-bit K/V instead of dequantizing the whole cache per chunk (`max_err = 0.000244` vs BF16 gathered
-  SDPA). Verified **380,829-token needle recall PASS** at **1,114.6 tok/s** (`50.86 GiB` peak GPU memory on 64 GB).
+- **Aggregate KV pool upgrades (`q8kv.py`, `nuekernels/qsa8.py`, `qwen4/__init__.py`, `server.py`):**
+  - **Compacted rolling-tail raw indexer:** discards already-pooled raw BF16 indexer keys (keeping `<= 19` tail tokens +
+    `0.64 KB/tok` pooled block keys, bit-exact, saving `2.68 KB/tok`).
+  - **`K8V4` asymmetric KV cache (default, `--kv-bits 4`; `--kv-bits {0,4,8,16}`):** 8-bit K + 4-bit V (group-64) across
+    all 4 Metal kernels (`max_err <= 0.000488`), cutting QSA attention cache from **`14.5 -> 8.75 KB/tok`**. Teacher-forced
+    KL vs BF16 at 6K tokens is **`0.00168`** (`100.0%` top-1 agreement, `KL vs K8V8 = 0.00045`); `12/12` QA.
+  - **Zero-copy shared-prefix pool (`_RaggedQ8KV`):** concurrent lanes sharing a cached prefix read a single shared K/V
+    slab instead of duplicating it per lane (`32` lanes × `6,144` shared tokens: **`518.8 MiB` vs `1,720.3 MiB`**, `3.3x`
+    smaller).
+  - **`+2.0 GiB` reclaimed prefill pool (`PREFILL_POOL_GB = 2.0`):** lifts the active GPU cache budget from
+    **`21.13 -> 23.13 GiB`**, raising raw active GPU capacity from `~1.45M -> ~2.54M–2.65M` tokens per Studio (`+79%`,
+    or `~5.1M–5.5M+` across two Studios; `5M–8M+` effective per Studio with shared-prefix dedup).
+- **Zero-dequant sparse QSA prefill (`qsa8.prefill_sparse_attend`):** reads only the 512 selected 4-token blocks
+  directly from quantized K/V instead of dequantizing the whole cache per chunk (`max_err = 0.000244` vs BF16 gathered
+  SDPA). Verified **520,452-token needle recall PASS** at **992.4 tok/s** (**`47.88 GiB`** peak GPU memory on 64 GB,
+  `10.7 GiB` headroom left).
 - **RAM + NVMe prefix cache (`engine/prefix_cache.py`):** clones shared system+tools checkpoints across concurrent
-  agents and spills LRU turn checkpoints to `.safetensors` on NVMe. Head-to-head vs baseline (`0.7.4`):
-  - **6-agent multi-turn (4.5K context):** Turn 2 TTFT **`6.35 s -> 0.11 s` (`57.7x` faster, `99.6%` cache hit)**.
-  - **8-agent shared 3.2K system-prompt burst:** TTFT p95 **`42.05 s -> 6.70 s` (`6.3x` faster, `4.94x` throughput)**.
+  agents and spills LRU turn checkpoints to `.safetensors` on NVMe (with FP16 GDN state compression on disk, restored to
+  FP32 on GPU load so oMLX's fused GDN decode kernel stays engaged). Head-to-head vs baseline (`0.7.4`):
+  - **6-agent multi-turn (4.5K context):** Turn 2 TTFT **`6.35 s -> 0.095 s` (`66.8x` faster, `99.6%` cache hit)**.
+  - **8-agent shared 3.2K system-prompt burst:** TTFT p95 **`42.05 s -> 6.49 s` (`6.5x` faster, `5.12x` throughput)**.
   - **Cold-restart NVMe restore:** 4,096 cached tokens + 434-token delta + 16-token reply in **`0.90 s`**.
-- **Batched HC/MoE tuning (`turbo.py`) + SRPF prefill (`server.py`):** `hc_max_rows=8`, `moe_window_max=32`,
-  `PREFILL_CHUNK_ALONE=4096`, intermediate `lm_head` skip, and Shortest-Remaining-Prefill-First scheduling. Aggregate
-  decode scales **`401.5 -> 414.9` (`N=16`) -> `421.4` (`N=24`) -> `436.4 tok/s` (`N=32`)** (`12/12` QA).
-  Raw results: [2026-12-08-qwen4-studio-turbo-vs-baseline.json](../../results/2026-12-08-qwen4-studio-turbo-vs-baseline.json).
+- **Batched HC/MoE/GDN tuning (`turbo.py`) + SRPF prefill (`server.py`):** `hc_max_rows=8`, `moe_window_max=32`,
+  `gdn_batch_max=32`, `PREFILL_CHUNK_ALONE=4096`, intermediate `lm_head` skip, and Shortest-Remaining-Prefill-First
+  scheduling. Aggregate decode scales **`401.5 -> 413.4` (`N=16`) -> `433.8` (`N=24`) -> `456.1 tok/s` (`N=32`, `+13.6%`
+  over baseline max@16 + `2x` slots)** (`12/12` QA).
+  Raw results: [2026-12-08-qwen4-studio-turbo-k8v4.json](../../results/2026-12-08-qwen4-studio-turbo-k8v4.json) |
+  [2026-12-08-qwen4-studio-turbo-vs-baseline.json](../../results/2026-12-08-qwen4-studio-turbo-vs-baseline.json).
 
 ## DFlash2 drafts (experimental)
 
