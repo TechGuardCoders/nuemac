@@ -61,12 +61,12 @@ Tell the user:
 Re-run the step 2 command; it keeps `~/.nuemac/settings`. To switch a 16 GB Mac from the older `inkling-2-mini`
 build to `inkling-2-mini-tg`: `~/.nuemac/bin/nuemac use inkling-2-mini-tg` (downloads it, then restarts).
 
-## 64 GB Mac Studio (`qwen4-35b-a3b-oq4e`, Studio Turbo)
+## Nuemac Turbo — 64 GB Mac Studio (`qwen4-35b-a3b-oq4e`)
 
-On a **64 GB Mac Studio M4 Max** (or 64 GB+ Apple Silicon Mac), Nuemac also supports **Qwen4-35B-A3B**
-(`models/qwen4-35b-a3b-oq4e.conf`) with **1M native context**, **up to 32 concurrent agents (456.1 tok/s)**,
-`K8V4` (`8.75 KiB/tok`, `2.55M–2.76M` live GPU KV pool), and a persistent **32 GiB RAM + NVMe prefix cache**
-(`0.095 s` multi-turn TTFT).
+On a **64 GB Mac Studio M4 Max** (or 64 GB+ Apple Silicon Mac), **Nuemac Turbo** runs **Qwen4-35B-A3B**
+(`models/qwen4-35b-a3b-oq4e.conf`) at **131.0 tok/s single-user** (**270.2 tok/s** with opt-in `--draft dflash2`),
+**up to 32 concurrent agents (456.1 tok/s)**, **1M native context**, `K8V4` (`8.75 KiB/tok`, `2.55M–2.76M` live GPU
+KV pool), and a persistent **32 GiB RAM + NVMe prefix cache** (`0.095 s` multi-turn TTFT).
 
 It uses a `uv` Python venv with `oMLX 0.8.5` and `xgrammar` (separate from the Homebrew oMLX installer):
 

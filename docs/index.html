@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Nuemac: private inference at the edge</title>
-<meta name="description" content="Nuemac: private inference at the edge. Local LLM engine for Apple Silicon with custom Metal kernels: Inkling 2 Mini on 16–24 GB Macs, and Qwen4-35B-A3B on a 64 GB Mac Studio M4 Max with 1M context and 32 concurrent agents at 456 tok/s.">
+<meta name="description" content="Nuemac: private inference at the edge. Local LLM engine for Apple Silicon with custom Metal kernels: Inkling 2 Mini on 16–24 GB Macs, and Nuemac Turbo on a 64 GB Mac Studio M4 Max (131 tok/s solo, 270 tok/s DFlash2, 32 concurrent agents at 456 tok/s, 1M context).">
 <meta property="og:title" content="Nuemac: private inference at the edge">
-<meta property="og:description" content="From 16 GB Mac mini (Inkling 2 Mini, 96K ctx, 4 users) to 64 GB Mac Studio M4 Max (Qwen4-35B-A3B, 1M ctx, 32 concurrent agents at 456 tok/s, 2.55M–2.76M GPU KV pool). MLX with custom Metal kernels.">
+<meta property="og:description" content="From 16 GB Mac mini (Inkling 2 Mini, 96K ctx, 4 users) to Nuemac Turbo on a 64 GB Mac Studio M4 Max (131 tok/s solo, 270 tok/s DFlash2 code, 32 concurrent agents at 456 tok/s, 1M ctx, 2.55M–2.76M GPU KV pool).">
 <meta property="og:image" content="https://techguardcoders.github.io/nuemac/assets/infographic.png">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="assets/tg-monogram.png">
@@ -120,7 +120,7 @@ footer img{height:16px;opacity:.8}
       <a href="https://github.com/TechGuardCoders" aria-label="Tech Guard"><img src="assets/techguard-wordmark.png" alt="Tech Guard"></a>
       <div class="links">
         <a href="#m4">16 GB M4 Macs</a>
-        <a href="#studio64">64 GB Mac Studio</a>
+        <a href="#studio64">Nuemac Turbo (Studio)</a>
         <a href="#why" class="hide-sm">Why it's different</a>
         <a href="#numbers" class="hide-sm">Numbers</a>
         <a href="#concurrency" class="hide-sm">Several users</a>
@@ -134,7 +134,7 @@ footer img{height:16px;opacity:.8}
       <div>
         <div class="eyebrow">Nuemac · private inference at the edge</div>
         <h1>Bring your Mac to life.</h1>
-        <p class="lede">Nuemac turns the Mac you already own into a private AI machine — from a <b>16 GB Mac mini</b> (Inkling 2 Mini, 96K context + images, 4 users) to a <b>64 GB Mac Studio M4 Max</b> (Qwen4-35B-A3B, <b>1M native context</b> and <b>32 concurrent agents at 456 tok/s</b>). OpenAI-compatible API. Nothing leaves the machine.</p>
+        <p class="lede">Nuemac turns the Mac you already own into a private AI machine — from a <b>16 GB Mac mini</b> (Inkling 2 Mini, 96K context + images, 4 users) to <b>Nuemac Turbo</b> on a <b>64 GB Mac Studio M4 Max</b> (Qwen4-35B-A3B: <b>131 tok/s solo</b>, up to <b>270 tok/s</b> w/ DFlash2, <b>1M native context</b>, and <b>32 concurrent agents at 456 tok/s</b>). OpenAI-compatible API. Nothing leaves the machine.</p>
         <div class="install">
           <code id="cmd"><span class="p">$ </span>curl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/main/install.sh | bash</code>
           <button class="copy" id="copy" type="button">Copy</button>
@@ -151,7 +151,7 @@ footer img{height:16px;opacity:.8}
           <div><b>$0</b><span>per token, runs on your Mac</span></div>
         </div>
         <div class="sub" style="margin-top:18px"><b>24 GB Mac mini M4 Pro:</b> <b>42.5 tok/s</b> with a <b>256K</b> context, <b>61.5 tok/s</b> at 4 requests, <b>0.5 s</b> next-turn TTFT. <a href="#m4">16–24 GB Macs</a></div>
-        <div class="sub" style="margin-top:8px"><b>64 GB Mac Studio M4 Max (Qwen4-35B-A3B):</b> <b>1M native context</b>, <b>32 concurrent agents</b> at <b>456.1 tok/s</b> total, <b>2.55M–2.76M</b> live GPU KV pool, <b>0.095 s</b> multi-turn TTFT. <a href="#studio64">64 GB Studio</a></div>
+        <div class="sub" style="margin-top:8px"><b>Nuemac Turbo · 64 GB Mac Studio M4 Max:</b> <b>131.0 tok/s</b> single-user (<b>270.2 tok/s</b> w/ DFlash2), <b>32 concurrent agents</b> at <b>456.1 tok/s</b> total, <b>1M native context</b>, <b>2.55M–2.76M</b> GPU KV pool, <b>0.095 s</b> multi-turn TTFT. <a href="#studio64">Nuemac Turbo</a></div>
         <div class="sub" style="margin-top:8px"><b>Reads images</b> on Inkling (0.7.0), rewrites files at <b>69 tok/s</b> on M4 Pro, and offers opt-in <b>DFlash2</b> (<b>270 tok/s</b> solo code on Studio). <a href="#agents">Agents &amp; images</a></div>
       </div>
     </div>
@@ -182,7 +182,7 @@ footer img{height:16px;opacity:.8}
       <div class="card"><div class="n">M4 · 16 GB</div><h3>MacBook Pro 14" (M4, 2024)</h3><p>10-core CPU, 10-core GPU, 16 GB base, with a fan for sustained work. Expect Mac mini speeds.</p></div>
       <div class="card"><div class="n">M4 · 16 GB</div><h3>iMac 24" (M4, 2024)</h3><p>16 GB base on every configuration, 8- or 10-core GPU.</p></div>
       <div class="card"><div class="n">24 GB OR MORE</div><h3>M4 Pro and M4 Max Macs</h3><p>Mac mini M4 Pro, MacBook Pro M4 Pro/Max, and any M4 Mac ordered with 24 GB or more get the 256K-context build: 42.5 tok/s on a 24 GB M4 Pro.</p></div>
-      <div class="card"><div class="n">64 GB MAC STUDIO</div><h3>M4 Max (40-core GPU)</h3><p>Runs <b>Qwen4-35B-A3B</b> at <b>1M native context</b>, up to <b>32 concurrent agents</b> (<b>456.1 tok/s</b> total), <b>2.55M–2.76M</b> live GPU KV pool, and <b>0.095 s</b> next-turn TTFT. <a href="#studio64">Numbers</a></p></div>
+      <div class="card"><div class="n">NUEMAC TURBO · 64 GB STUDIO</div><h3>M4 Max (40-core GPU)</h3><p>Runs <b>Qwen4-35B-A3B</b> at <b>131.0 tok/s</b> solo (<b>270.2 tok/s</b> w/ DFlash2), <b>1M native context</b>, up to <b>32 concurrent agents</b> (<b>456.1 tok/s</b> total), <b>2.55M–2.76M</b> GPU KV pool, and <b>0.095 s</b> TTFT. <a href="#studio64">Numbers</a></p></div>
       <div class="card"><div class="n">16 GB, OTHER CHIPS</div><h3>M1, M2, M3 and newer with 16 GB</h3><p>Should install and run the same build; we have not measured them. Run <code>nuemac bench</code> for your own numbers.</p></div>
     </div>
     <p class="note">Every M4 reads memory at the same 120 GB/s, and decode speed follows memory, so 8-core-GPU models should decode close to the Mac mini; prompt reading scales with GPU cores and will be slower on them. All of these need the GPU memory limit raised to 14.5 GB (the installer does it with your OK) and want big apps closed while the model runs. iPads with M4 run iPadOS, which Nuemac does not support.</p>
@@ -191,12 +191,12 @@ footer img{height:16px;opacity:.8}
 
 <section id="studio64">
   <div class="wrap">
-    <div class="eyebrow">Single 64 GB Mac Studio M4 Max · Built to win on concurrency</div>
-    <h2>One 64 GB Mac Studio. 32 concurrent agents. 1M context.</h2>
-    <p class="intro">Have a <b>64 GB Mac Studio M4 Max (40-core GPU)</b>? Nuemac's Qwen4 Studio Turbo build is designed for what actually bottlenecks teams and multi-agent workflows: <b>high concurrency</b>. Where most MLX and speculative servers optimize for a single user and top out at 4&ndash;8 lanes, one 64 GB Mac Studio running Nuemac serves <b>up to 32 simultaneous agents</b> with a <b>23.13 GiB live shared GPU KV pool</b>, <b>1,048,576-token native context</b>, and a <b>32+ GiB NVMe prefix cache</b> that survives restarts.</p>
+    <div class="eyebrow">Nuemac Turbo · Single 64 GB Mac Studio M4 Max · Fast solo, built to win on concurrency</div>
+    <h2>Nuemac Turbo: 131 tok/s solo. 456 tok/s at 32 agents. 1M context.</h2>
+    <p class="intro">Have a <b>64 GB Mac Studio M4 Max (40-core GPU)</b>? <b>Nuemac Turbo</b> gives you <b>131.0 tok/s</b> single-user decode out of the box (up to <b>270.2 tok/s</b> on code with opt-in <code>--draft dflash2</code>) — and is built to dominate what actually bottlenecks teams and multi-agent workflows: <b>high concurrency</b>. Where most MLX and speculative servers top out at 1&ndash;8 lanes, one 64 GB Mac Studio running Nuemac Turbo serves <b>up to 32 simultaneous agents</b> with a <b>23.13 GiB live shared GPU KV pool</b>, <b>1,048,576-token native context</b>, and a <b>32+ GiB NVMe prefix cache</b> that survives restarts.</p>
     <div class="why-hero">
-      <div class="mem">456<small style="font-size:24px;color:var(--muted);margin-left:4px">tok/s</small></div>
-      <p><b>32 simultaneous agents on one 64 GB Mac Studio M4 Max</b> (<code>Qwen4-35B-A3B-oQ4e-mtp</code>, <code>K8V4</code> at <code>8.75 KiB/tok</code>). <b>0.095 s</b> multi-turn TTFT (66.8&times; faster), <b>520,452-token</b> needle recall verified at <b>47.88 GiB</b> peak RAM (10.7 GiB headroom left), and <b>KL 0.00168</b> (100% top-1 vs BF16, 12/12 QA).</p>
+      <div class="mem">131<small style="font-size:20px;color:var(--muted);margin:0 10px 0 4px">solo</small>&middot;<small style="font-size:20px;color:var(--muted);margin-left:10px"></small>456<small style="font-size:20px;color:var(--muted);margin-left:4px">tok/s @ 32</small></div>
+      <p><b>One 64 GB Mac Studio M4 Max</b> (<code>Qwen4-35B-A3B-oQ4e-mtp</code>, <code>K8V4</code> at <code>8.75 KiB/tok</code>): <b>131.0 tok/s</b> single-user (<b>270.2 tok/s</b> w/ opt-in DFlash2), <b>456.1 tok/s</b> across <b>32 simultaneous agents</b>, <b>0.095 s</b> multi-turn TTFT (66.8&times; faster), <b>520,452-token</b> needle recall verified at <b>47.88 GiB</b> peak RAM (10.7 GiB headroom left), and <b>KL 0.00168</b> (100% top-1 vs BF16, 12/12 QA).</p>
     </div>
     <div class="cmp-wrap">
       <table class="cmp">
