@@ -30,8 +30,11 @@ model gets a row here only after its recipe passes the quality gate (token match
 needle at depth) and an end-to-end A/B against the best existing engine. See
 [adding a family](recipes/adding-a-family.md).
 
-In progress: **Qwen4-35B-A3B** (`qwen4_moe`, oQ4e MLX) on a 64 GB Mac Studio. It runs with an 8-bit K/V cache, MTP
-drafts and up to 16 requests at once: 129 tok/s for one request, 405 tok/s across 16, 262K tokens a request. It
-passes the known-answer, needle, reasoning, coding and tool-call checks, and matched Sushi's Qwen3.8-Flash-Next on
-quality at ~2.2x the speed. The token match and installer support are still to do; see
-[its recipe](recipes/qwen4-35b-a3b.md).
+In progress: **Qwen4-35B-A3B** (`qwen4_moe`, oQ4e MLX) on a 64 GB Mac Studio (**Studio Turbo**). Runs at its full
+native **1,048,576 (1M) context**, up to **32 concurrent slots**, with `K8V4` asymmetric KV + compacted indexer
+(`8.75 KiB/tok`), zero-copy shared-prefix pooling (`~2.55M–2.76M` unique live GPU tokens / Studio, `3.3x` smaller
+shared slabs), and a two-tier RAM + NVMe prefix cache (`32+ GiB` on disk): **131.0 tok/s** decode (`270.2 tok/s` with
+opt-in `--draft dflash2` on code), **456.1 tok/s** aggregate across 32 slots, **0.095 s** multi-turn TTFT (`66.8x`
+faster), and **520,452-token needle recall PASS** (`47.88 GiB` peak). Passes `12/12` QA, KL `0.00168` (`100%` top-1)
+vs BF16, reasoning, coding and tool-call checks. Installer support is still to do; see
+[its recipe](recipes/qwen4-35b-a3b.md) and [Studio Turbo report](../results/2026-12-08-qwen4-studio-turbo/README.md).
