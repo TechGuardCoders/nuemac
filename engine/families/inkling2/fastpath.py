@@ -140,11 +140,11 @@ class RingKV:
 
 
 class Q8DecodeKV:
-    """A global visit during decode: fixed 8-bit buffers, dynamic write, split-K read over a fixed grid."""
+    """A global visit during decode: fixed 8-bit K / 4-or-8-bit V buffers, dynamic write, split-K read."""
 
-    def __init__(self, arrays, offset, bucket, group=64, bits=8):
+    def __init__(self, arrays, offset, bucket, group=64, bits=8, v_bits=8):
         self.kq, self.ks, self.kb, self.vq, self.vs, self.vb = arrays
-        self.offset, self.bucket, self.group, self.bits = offset, bucket, group, bits
+        self.offset, self.bucket, self.group, self.bits, self.v_bits = offset, bucket, group, bits, v_bits
 
     def arrays(self):
         return (self.kq, self.ks, self.kb, self.vq, self.vs, self.vb)
@@ -153,7 +153,7 @@ class Q8DecodeKV:
         o = self.offset
         at = o.reshape(1)
         kq, ks, kb = mx.quantize(k, group_size=self.group, bits=self.bits)
-        vq, vs, vb = mx.quantize(v, group_size=self.group, bits=self.bits)
+        vq, vs, vb = mx.quantize(v, group_size=self.group, bits=self.v_bits)
         self.kq = mx.slice_update(self.kq, kq, at, axes=(2,))
         self.ks = mx.slice_update(self.ks, ks, at, axes=(2,))
         self.kb = mx.slice_update(self.kb, kb, at, axes=(2,))
@@ -170,7 +170,8 @@ class Q8DecodeKV:
         pm, pl, pacc = _pass1(
             inputs=[q.reshape(hq * D), self.kq, self.ks, self.kb, self.vq, self.vs, self.vb,
                     rel[0, 0], params, fparams],
-            template=[("REP", rep), ("RELN", rel.shape[-1]), ("CHUNK", chunk), ("SG", SG), ("PF", PF)],
+            template=[("REP", rep), ("RELN", rel.shape[-1]), ("CHUNK", chunk), ("SG", SG), ("PF", PF),
+                      ("VBITS", self.v_bits)],
             grid=(chunks * 32 * SG, hkv, 1),
             threadgroup=(32 * SG, 1, 1),
             output_shapes=[(hkv, P, rep), (hkv, P, rep), (hkv, P, rep, D)],
@@ -193,6 +194,7 @@ class Decoder:
     def __init__(self, model, window_cls, q8_cls):
         self.model = model
         self.window_cls, self.q8_cls = window_cls, q8_cls
+        self.v_bits = getattr(model, "kv_bits", 8)
         self.fns = {}
         self.state = None
 
@@ -266,7 +268,7 @@ class Decoder:
             if kind == "w":
                 kv = RingKV(next(it), next(it), o)
             else:
-                kv = Q8DecodeKV(tuple(next(it) for _ in range(6)), o, bucket)
+                kv = Q8DecodeKV(tuple(next(it) for _ in range(6)), o, bucket, v_bits=self.v_bits)
             conv = ArraysCache(4)
             conv.cache = [next(it) for _ in range(4)]
             caches.append([kv, conv])

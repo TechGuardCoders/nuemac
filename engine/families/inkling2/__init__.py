@@ -24,6 +24,7 @@ log = logging.getLogger("nuemac.inkling2")
 NAME = "inkling2"
 MODEL_TYPES = frozenset({"inkling2_loop", "inkling2"})
 TESTED_OMLX = ("0.8.2", "0.8.3")
+KV_BITS = 4
 
 # Below this many cached keys the plain MLX-ops path decodes faster end to end:
 # the custom kernel's own time is lower at every depth, but on a base M4 it cost
@@ -66,25 +67,41 @@ class WindowKVCache(KVCache):
     def restore(self, snap):
         self.keys, self.values, self.n, self.offset = snap
 
+    def compact(self, slack=64):
+        """Trim oversized prefill window buffers down to (window - 1 + slack) after prefill finishes."""
+        if self.keys is None or self.keys.shape[2] <= self.window + slack + 64:
+            return
+        B, H, _, D = self.keys.shape
+        n_old = min(self.n, self.window - 1)
+        cap = max(n_old + slack, self.window + slack)
+        nk = mx.zeros((B, H, cap, D), self.keys.dtype)
+        nv = mx.zeros((B, H, cap, self.values.shape[3]), self.values.dtype)
+        if n_old:
+            nk[..., :n_old, :] = self.keys[..., self.n - n_old : self.n, :]
+            nv[..., :n_old, :] = self.values[..., self.n - n_old : self.n, :]
+        self.keys, self.values, self.n = nk, nv, n_old
+
 
 class Q8GlobalKVCache(KVCache):
-    """Global visit: full history as 8-bit affine codes, allocated once.
-    Prefill fetches a bf16 copy for the flash kernel; decode reads the codes."""
+    """Global visit: full history as 8-bit K / 4-or-8-bit V affine codes (group 64), allocated once.
+    Prefill and decode both read straight from the quantized codes (zero full-cache BF16 dequant)."""
 
     bits = 8
     group = 64
 
-    def __init__(self, max_len):
+    def __init__(self, max_len, v_bits=8):
         super().__init__()
         self.max_len = max_len
+        self.v_bits = int(v_bits) if int(v_bits) in (4, 8) else 8
         self.kq = None
 
     def _alloc(self, keys):
         B, H, _, D = keys.shape
-        w = D * self.bits // 32
+        wk = D * self.bits // 32
+        wv = D * self.v_bits // 32
         g = D // self.group
         z = lambda last, dt: mx.zeros((B, H, self.max_len, last), dt)  # noqa: E731
-        self.kq, self.vq = z(w, mx.uint32), z(w, mx.uint32)
+        self.kq, self.vq = z(wk, mx.uint32), z(wv, mx.uint32)
         self.ks, self.kb = z(g, keys.dtype), z(g, keys.dtype)
         self.vs, self.vb = z(g, keys.dtype), z(g, keys.dtype)
         self.dtype = keys.dtype
@@ -96,7 +113,7 @@ class Q8GlobalKVCache(KVCache):
         if b > self.max_len:
             raise ContextFull(f"prompt + reply need {b} tokens; context is {self.max_len}")
         kq, ks, kb = mx.quantize(keys, group_size=self.group, bits=self.bits)
-        vq, vs, vb = mx.quantize(values, group_size=self.group, bits=self.bits)
+        vq, vs, vb = mx.quantize(values, group_size=self.group, bits=self.v_bits)
         self.kq[..., a:b, :] = kq
         self.ks[..., a:b, :] = ks
         self.kb[..., a:b, :] = kb
@@ -114,7 +131,7 @@ class Q8GlobalKVCache(KVCache):
         self.append(keys, values)
         (kq, ks, kb), (vq, vs, vb) = self.codes()
         k = mx.dequantize(kq, ks, kb, group_size=self.group, bits=self.bits)
-        v = mx.dequantize(vq, vs, vb, group_size=self.group, bits=self.bits)
+        v = mx.dequantize(vq, vs, vb, group_size=self.group, bits=self.v_bits)
         return k.astype(self.dtype), v.astype(self.dtype)
 
     def snapshot(self):
@@ -144,8 +161,9 @@ class Q8GlobalKVCache(KVCache):
             self.max_len = max_len
 
 
-def q8_decode_attention(q, kc, vc, rel, sink, scale, group, bits):
-    """One query over 8-bit K/V via quantized_matmul (short contexts)."""
+def q8_decode_attention(q, kc, vc, rel, sink, scale, group, bits, v_bits=None):
+    """One query over 8-bit K / 4-or-8-bit V via quantized_matmul (short contexts)."""
+    v_bits = bits if v_bits is None else v_bits
     B, hq, L, D = q.shape
     hkv = kc[0].shape[1]
     s = kc[0].shape[2]
@@ -162,7 +180,7 @@ def q8_decode_attention(q, kc, vc, rel, sink, scale, group, bits):
     sk = sink[0, 0].astype(mx.float32).reshape(B, hkv, rep, 1, 1)
     p = mx.softmax(mx.concatenate([scores, sk], axis=-1), axis=-1, precise=True)
     out = mx.quantized_matmul(p[..., :s].astype(q.dtype), *vc, transpose=False,
-                              group_size=group, bits=bits)
+                              group_size=group, bits=v_bits)
     return out.reshape(B, hq, L, D)
 
 
@@ -199,7 +217,7 @@ def q8_rows_attention(q, kv, rel, sink, scale):
         scores = scores + bias
     sk = sink[0].transpose(1, 0).astype(mx.float32).reshape(B, hkv, rep, L, 1)   # [hq, L] per row
     p = mx.softmax(mx.concatenate([scores, sk], axis=-1), axis=-1, precise=True)
-    out = mx.quantized_matmul(p[..., :s].astype(q.dtype), *vc, transpose=False, group_size=kv.group, bits=kv.bits)
+    out = mx.quantized_matmul(p[..., :s].astype(q.dtype), *vc, transpose=False, group_size=kv.group, bits=kv.v_bits)
     return out.reshape(B, hq, L, D)
 
 
@@ -223,9 +241,10 @@ def check_omlx(expect):
 
 def install_attend_patch():
     from omlx.patches.inkling2 import model as ink
-    from .q8attn import q8_flash_decode
+    from .q8attn import D, q8_flash_decode, q8_prefill_attend
 
     orig = ink.Inkling2Attention.attend
+    direct_prefill = bool(os.environ.get("NUEMAC_Q8_PREFILL"))
 
     def attend(self, q, k, v, rel, sink, kv, state=None):
         if hasattr(kv, "decode_attend"):   # compiled decode (fastpath.py)
@@ -235,11 +254,16 @@ def install_attend_patch():
             if kv.offset > FLASH_MIN:
                 return q8_flash_decode(q, kv, rel, sink, self.scale)
             kc, vc = kv.codes()
-            return q8_decode_attention(q, kc, vc, rel, sink, self.scale, kv.group, kv.bits)
+            return q8_decode_attention(q, kc, vc, rel, sink, self.scale, kv.group, kv.bits, kv.v_bits)
         if isinstance(kv, Q8GlobalKVCache) and q.shape[0] == 1 and q.shape[2] <= VERIFY_MAX_ROWS:
-            # a few rows (a draft being checked): read the 8-bit codes, no bf16 copy of the whole history
+            # a few rows (a draft being checked): read the quantized codes, no bf16 copy of the whole history
             kv.append(k, v)
             return q8_rows_attention(q, kv, rel, sink, self.scale)
+        if (direct_prefill and isinstance(kv, Q8GlobalKVCache)
+                and q.shape[0] == 1 and q.shape[2] > VERIFY_MAX_ROWS and q.shape[-1] == D):
+            # direct quantized global FlashPrefill: zero full-cache BF16 dequantization per chunk
+            kv.append(k, v)
+            return q8_prefill_attend(q, kv, rel, sink, self.scale)
         return orig(self, q, k, v, rel, sink, kv)   # kv is never None here, so 0.8.3's `state` is unused
 
     ink.Inkling2Attention.attend = attend
@@ -271,15 +295,15 @@ def install_bf16_loop_patch():
 
     import os
 
-    from .mixkernel import mix_messages_row
+    from .mixkernel import mix_messages_batch
 
     fused = not os.environ.get("NUEMAC_NO_FUSED_MIX")   # debug switch: the MLX-ops path
 
     def _mix_messages(x, message, down, gain_forget):
         n, b, length, hidden = x.shape
         rows = b * length
-        if fused and rows == 1 and hidden % 256 == 0 and down.shape[-1] == 64:
-            return mix_messages_row(x, message, down, gain_forget)   # decode: 2 fused kernels instead of ~12
+        if fused and 1 <= rows <= 16 and hidden % 256 == 0 and down.shape[-1] == 64:
+            return mix_messages_batch(x, message, down, gain_forget)   # decode (solo & batched): 2 fused kernels
         z = mx.stack([ink._unit_rms(x), ink._unit_rms(message)], axis=1)
         z = z.astype(mx.bfloat16).reshape(2 * n, rows, hidden)
         low = (z @ down.reshape(2 * n, hidden, -1)).astype(mx.float32)
@@ -346,6 +370,11 @@ def load(model_path, options):
     if nrot:
         log.info("inkling2: %d expert projections in a Hadamard-rotated basis", nrot)
     shrink_weights(model, int(options.get("head_bits", 6)), int(options.get("attn_bits", 8)))
+    kv_bits = int(options.get("kv_bits", 0) or KV_BITS)
+    if kv_bits not in (4, 8):
+        kv_bits = KV_BITS
+    model.kv_bits = kv_bits
+    log.info("inkling2: global KV cache K8V%d (%.1f KiB/tok)", kv_bits, 13.0 if kv_bits == 4 else 17.0)
     setup_vision(model, dict(options, model_path=model_path))
     return model, tok
 
@@ -616,12 +645,15 @@ def set_hint(name, value):
 
 
 def cache_bytes(model, max_len):
-    """Estimated bytes one sequence's caches take: 8-bit global K/V for max_len keys, the window caches."""
+    """Estimated bytes one sequence's caches take: quantized global K/V for max_len keys + window caches."""
     args = model.args.text if hasattr(model.args, "text") else model.args
     sched = model.model._schedule
     n_global = sum(1 for idx, _p in sched if not args.is_sliding(idx))
     n_window = len(sched) - n_global
-    per_key = 2 * args.num_key_value_heads * (args.head_dim + 2 * 2 * (args.head_dim // 64))   # codes + scales/biases
+    v_bits = getattr(model, "kv_bits", KV_BITS)
+    k_per_head = args.head_dim + 2 * 2 * (args.head_dim // 64)
+    v_per_head = (args.head_dim * v_bits // 8) + 2 * 2 * (args.head_dim // 64)
+    per_key = args.num_key_value_heads * (k_per_head + v_per_head)
     window_keys = args.sliding_window_size + HINTS["prefill_chunk"] + 256                       # keep + chunk + slack
     win = 2 * args.swa_num_key_value_heads * args.swa_head_dim * 2 * window_keys
     return n_global * per_key * max_len + n_window * win
@@ -634,17 +666,163 @@ def fit_cache(cache, max_len):
             c[0].grow(max_len)
 
 
+def compact_cache(cache):
+    """Trim oversized prefill window buffers once prompt prefill finishes."""
+    eval_list = []
+    for c in cache:
+        if isinstance(c[0], WindowKVCache):
+            before = c[0].keys
+            c[0].compact()
+            if c[0].keys is not before and c[0].keys is not None:
+                eval_list.extend([c[0].keys, c[0].values])
+    if eval_list:
+        mx.eval(eval_list)
+
+
 def make_cache(model, ctx):
-    """Caches for one sequence; `ctx` is the most keys it will hold (the 8-bit global buffers' length)."""
+    """Caches for one sequence; `ctx` is the most keys it will hold (the quantized global buffers' length)."""
     args = model.args.text if hasattr(model.args, "text") else model.args
+    v_bits = getattr(model, "kv_bits", KV_BITS)
     out = []
     for idx, _pass in model.model._schedule:
         if args.is_sliding(idx):
             kv = WindowKVCache(args.sliding_window_size)
         else:
-            kv = Q8GlobalKVCache(ctx)
+            kv = Q8GlobalKVCache(ctx, v_bits=v_bits)
         out.append(CacheList(kv, ArraysCache(4)))
     return out
+
+
+def clone_cache(model, src, max_len):
+    """Deep-copy an inkling2 cache list for concurrent shared-prefix reuse."""
+    dst = make_cache(model, max_len)
+    eval_list = []
+    for d_pair, s_pair in zip(dst, src):
+        dkv, dconv = d_pair[0], d_pair[1]
+        skv, sconv = s_pair[0], s_pair[1]
+        if isinstance(skv, WindowKVCache):
+            if skv.keys is not None and skv.n > 0:
+                n_keep = min(skv.n, skv.window - 1)
+                B, H, _, D = skv.keys.shape
+                cap = max(n_keep + 64, skv.window + 64)
+                dkv.keys = mx.zeros((B, H, cap, D), skv.keys.dtype)
+                dkv.values = mx.zeros((B, H, cap, skv.values.shape[3]), skv.values.dtype)
+                if n_keep:
+                    dkv.keys[..., :n_keep, :] = skv.keys[..., skv.n - n_keep : skv.n, :]
+                    dkv.values[..., :n_keep, :] = skv.values[..., skv.n - n_keep : skv.n, :]
+                dkv.n = n_keep
+                eval_list.extend([dkv.keys, dkv.values])
+            dkv.offset = skv.offset
+        elif isinstance(skv, Q8GlobalKVCache):
+            if skv.kq is not None and skv.offset > 0:
+                n = skv.offset
+                dkv.v_bits = skv.v_bits
+                B, H, _, _ = skv.kq.shape
+                wk, wv = skv.kq.shape[3], skv.vq.shape[3]
+                g = skv.ks.shape[3]
+                z = lambda last, dt: mx.zeros((B, H, dkv.max_len, last), dt)  # noqa: E731
+                dkv.kq, dkv.vq = z(wk, mx.uint32), z(wv, mx.uint32)
+                dkv.ks, dkv.kb = z(g, skv.dtype), z(g, skv.dtype)
+                dkv.vs, dkv.vb = z(g, skv.dtype), z(g, skv.dtype)
+                dkv.dtype = skv.dtype
+                dkv.kq[..., :n, :] = skv.kq[..., :n, :]
+                dkv.ks[..., :n, :] = skv.ks[..., :n, :]
+                dkv.kb[..., :n, :] = skv.kb[..., :n, :]
+                dkv.vq[..., :n, :] = skv.vq[..., :n, :]
+                dkv.vs[..., :n, :] = skv.vs[..., :n, :]
+                dkv.vb[..., :n, :] = skv.vb[..., :n, :]
+                eval_list.extend([dkv.kq, dkv.ks, dkv.kb, dkv.vq, dkv.vs, dkv.vb])
+            dkv.offset = skv.offset
+        dconv.cache = [mx.contiguous(a) if a is not None else None for a in sconv.cache]
+        eval_list.extend([a for a in dconv.cache if a is not None])
+    if eval_list:
+        mx.eval(eval_list)
+    return dst
+
+
+def serialize_cache(cache):
+    """Flatten an inkling2 cache list into (tensors, metadata) for NVMe .safetensors persistence."""
+    tensors, meta = {}, {"n_visits": str(len(cache))}
+    for vi, pair in enumerate(cache):
+        kv, conv = pair[0], pair[1]
+        if isinstance(kv, WindowKVCache):
+            meta[f"v{vi}.kind"] = "win"
+            meta[f"v{vi}.off"] = str(int(kv.offset))
+            if kv.keys is not None and kv.n > 0:
+                m = min(kv.n, kv.window - 1)
+                if m > 0:
+                    tensors[f"v{vi}.k"] = mx.contiguous(kv.keys[..., kv.n - m : kv.n, :])
+                    tensors[f"v{vi}.v"] = mx.contiguous(kv.values[..., kv.n - m : kv.n, :])
+        elif isinstance(kv, Q8GlobalKVCache):
+            meta[f"v{vi}.kind"] = "q8"
+            meta[f"v{vi}.off"] = str(int(kv.offset))
+            meta[f"v{vi}.vb"] = str(int(kv.v_bits))
+            if kv.kq is not None and kv.offset > 0:
+                n = kv.offset
+                tensors[f"v{vi}.kq"] = mx.contiguous(kv.kq[..., :n, :])
+                tensors[f"v{vi}.ks"] = mx.contiguous(kv.ks[..., :n, :])
+                tensors[f"v{vi}.kb"] = mx.contiguous(kv.kb[..., :n, :])
+                tensors[f"v{vi}.vq"] = mx.contiguous(kv.vq[..., :n, :])
+                tensors[f"v{vi}.vs"] = mx.contiguous(kv.vs[..., :n, :])
+                tensors[f"v{vi}.vb"] = mx.contiguous(kv.vb[..., :n, :])
+        meta[f"v{vi}.nc"] = str(len(conv.cache))
+        for ci, a in enumerate(conv.cache):
+            if a is not None:
+                tensors[f"v{vi}.c{ci}"] = mx.contiguous(a)
+    if tensors:
+        mx.eval(list(tensors.values()))
+    return tensors, meta
+
+
+def deserialize_cache(model, tensors, meta, max_len):
+    """Rebuild an inkling2 cache list from NVMe .safetensors tensors and metadata."""
+    dst = make_cache(model, max_len)
+    eval_list = []
+    for vi, pair in enumerate(dst):
+        kv, conv = pair[0], pair[1]
+        kind = meta.get(f"v{vi}.kind")
+        if kind == "win" and isinstance(kv, WindowKVCache):
+            kv.offset = int(meta.get(f"v{vi}.off", 0))
+            if f"v{vi}.k" in tensors:
+                k, v = tensors[f"v{vi}.k"], tensors[f"v{vi}.v"]
+                B, H, m, D = k.shape
+                cap = max(m + 64, kv.window + 64)
+                kv.keys = mx.zeros((B, H, cap, D), k.dtype)
+                kv.values = mx.zeros((B, H, cap, v.shape[3]), v.dtype)
+                kv.keys[..., :m, :] = k
+                kv.values[..., :m, :] = v
+                kv.n = m
+                eval_list.extend([kv.keys, kv.values])
+        elif kind == "q8" and isinstance(kv, Q8GlobalKVCache):
+            n = int(meta.get(f"v{vi}.off", 0))
+            kv.v_bits = int(meta.get(f"v{vi}.vb", kv.v_bits))
+            if n > 0 and f"v{vi}.kq" in tensors:
+                kq, ks, kb = tensors[f"v{vi}.kq"], tensors[f"v{vi}.ks"], tensors[f"v{vi}.kb"]
+                vq, vs, vb = tensors[f"v{vi}.vq"], tensors[f"v{vi}.vs"], tensors[f"v{vi}.vb"]
+                B, H, _, wk = kq.shape
+                wv, g = vq.shape[3], ks.shape[3]
+                cap = max(kv.max_len, n)
+                kv.max_len = cap
+                z = lambda last, dt: mx.zeros((B, H, cap, last), dt)  # noqa: E731
+                kv.kq, kv.vq = z(wk, mx.uint32), z(wv, mx.uint32)
+                kv.ks, kv.kb = z(g, ks.dtype), z(g, ks.dtype)
+                kv.vs, kv.vb = z(g, vs.dtype), z(g, vs.dtype)
+                kv.dtype = ks.dtype
+                kv.kq[..., :n, :] = kq
+                kv.ks[..., :n, :] = ks
+                kv.kb[..., :n, :] = kb
+                kv.vq[..., :n, :] = vq
+                kv.vs[..., :n, :] = vs
+                kv.vb[..., :n, :] = vb
+                eval_list.extend([kv.kq, kv.ks, kv.kb, kv.vq, kv.vs, kv.vb])
+            kv.offset = n
+        nc = int(meta.get(f"v{vi}.nc", len(conv.cache)))
+        conv.cache = [mx.contiguous(tensors[f"v{vi}.c{ci}"]) if f"v{vi}.c{ci}" in tensors else None
+                      for ci in range(nc)]
+        eval_list.extend([a for a in conv.cache if a is not None])
+    if eval_list:
+        mx.eval(eval_list)
+    return dst
 
 
 def snapshot(cache):

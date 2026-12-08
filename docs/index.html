@@ -145,12 +145,12 @@ footer img{height:16px;opacity:.8}
         <div class="big">27.1<small>tok/s</small></div>
         <div class="k">Inkling 2 Mini decode, one user · base Mac mini M4 16 GB</div>
         <div class="kv">
-          <div><b>96K</b><span>context, 8-bit global KV cache</span></div>
-          <div><b>4 at once</b><span>users or agents, 37 tok/s total</span></div>
+          <div><b>96K</b><span>context, K8V4 global KV (-23.5%)</span></div>
+          <div><b>4 at once</b><span>39.0 tok/s total (+10–15%)</span></div>
           <div><b>94%</b><span>next-token match to the full model</span></div>
           <div><b>$0</b><span>per token, runs on your Mac</span></div>
         </div>
-        <div class="sub" style="margin-top:18px"><b>24 GB Mac mini M4 Pro:</b> <b>42.5 tok/s</b> with a <b>256K</b> context, <b>61.5 tok/s</b> at 4 requests, <b>0.5 s</b> next-turn TTFT. <a href="#m4">16–24 GB Macs</a></div>
+        <div class="sub" style="margin-top:18px"><b>Nuemac Turbo · 24 GB Mac mini M4 Pro:</b> <b>42.5 tok/s</b> solo, <b>8 concurrent agents</b> at <b>71.5 tok/s</b> total, <b>256K</b> context, <b>0.44 s</b> multi-turn TTFT (22.2&times;), <b>2.23 s</b> 4-agent burst TTFT (26.8&times;), NVMe prefix cache. <a href="#concurrency">Numbers</a></div>
         <div class="sub" style="margin-top:8px"><b>Nuemac Turbo · 64 GB Mac Studio M4 Max:</b> <b>131.0 tok/s</b> single-user (<b>270.2 tok/s</b> w/ DFlash2), <b>32 concurrent agents</b> at <b>456.1 tok/s</b> total, <b>1M native context</b>, <b>2.55M–2.76M</b> GPU KV pool, <b>0.095 s</b> multi-turn TTFT. <a href="#studio64">Nuemac Turbo</a></div>
         <div class="sub" style="margin-top:8px"><b>Reads images</b> on Inkling (0.7.0), rewrites files at <b>69 tok/s</b> on M4 Pro, and offers opt-in <b>DFlash2</b> (<b>270 tok/s</b> solo code on Studio). <a href="#agents">Agents &amp; images</a></div>
       </div>
@@ -275,17 +275,20 @@ cd engine
 
 <section id="concurrency">
   <div class="wrap">
-    <h2>Several users at once</h2>
-    <p class="intro">Since 0.5.0, up to 4 requests run together. They join and leave one decode batch between steps, and a long prompt is read in chunks that take turns with the replies already streaming. One request alone is exactly as fast as before and gives the same text.</p>
+    <h2>Several users at once (Nuemac Turbo)</h2>
+    <p class="intro">With Nuemac Turbo's batched fused loop-mixer (<code>mix_messages_batch</code>, 2.63&times; faster), <code>K8V4</code> global KV (KL 0.00053, 100% top-1 vs BF16, &minus;23.5% KV bytes), and two-tier RAM + NVMe prefix caching, up to <b>4 agents</b> run together on 16 GB and up to <b>8 agents</b> on 24 GB M4 Pro:</p>
     <div class="cmp-wrap">
       <table class="cmp">
-        <thead><tr><th>Short prompts, 200-token replies</th><th>16 GB M4 Mac mini</th><th class="us">24 GB M4 Pro Mac mini</th></tr></thead>
+        <thead><tr><th>Short prompts, 200-token replies</th><th>16 GB M4 Mac mini (Turbo)</th><th class="us">24 GB M4 Pro Mac mini (Turbo)</th></tr></thead>
         <tbody>
-          <tr><td>1 request</td><td>25.5 tok/s</td><td class="us">42.4 tok/s</td></tr>
-          <tr><td>2 at once, total</td><td>29.1 tok/s (~15 each)</td><td class="us">45.7 tok/s (~24 each)</td></tr>
-          <tr><td>4 at once, total</td><td>36.3 tok/s (~9.5 each)</td><td class="us">60.4 tok/s (~16 each)</td></tr>
-          <tr><td>Two quality checks at once</td><td>12/12, 12/12</td><td class="us">12/12, 12/12</td></tr>
-          <tr><td>Longest pause in a reply while a 39K-token prompt is read</td><td>1.5 s</td><td class="us">0.95 s</td></tr>
+          <tr><td>1 request</td><td>26.4 tok/s</td><td class="us">41.9&ndash;42.5 tok/s</td></tr>
+          <tr><td>2 at once, total</td><td>34.1 tok/s (+15%)</td><td class="us">55.1 tok/s (+17%)</td></tr>
+          <tr><td>4 at once, total</td><td>39.0 tok/s (+10%)</td><td class="us">63.2 tok/s (+12%)</td></tr>
+          <tr><td><b>8 at once, total</b></td><td>&mdash;</td><td class="us">71.5 tok/s (+27% over 0.7.4 max; beats mlx-serve 70.4)</td></tr>
+          <tr><td>4-agent shared 4.1K prompt burst (TTFT p95)</td><td>&mdash;</td><td class="us">2.23 s (26.8&times; vs 59.9 s, 99.5% hit)</td></tr>
+          <tr><td>4-agent multi-turn (3.2K ctx, Turn 2 TTFT)</td><td>&mdash;</td><td class="us">0.44 s (22.2&times; vs 9.80 s, 99.2% hit)</td></tr>
+          <tr><td>Cold-restart NVMe prefix restore (4K + reply)</td><td>&mdash;</td><td class="us">0.68 s TTFT (19.4&times; vs 13.2 s)</td></tr>
+          <tr><td>Quality (QA / KL vs BF16 / 32K needle)</td><td>12/12, KL 0.00053</td><td class="us">12/12, KL 0.00053 (100% top-1), 32K needle PASS</td></tr>
         </tbody>
       </table>
     </div>

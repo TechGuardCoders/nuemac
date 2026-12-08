@@ -260,7 +260,7 @@ class Engine:
         self.prefix_cache = PrefixCache(
             self.family, self.model, pc_sig,
             disk_dir=pc_dir, max_disk_gb=pc_gb,
-            max_ram_entries=(0 if small and self.keep <= 2 else max(self.keep, 8)),
+            max_ram_entries=(max(self.keep, 2) if (pc_dir or self.keep >= 2) else (0 if small else max(self.keep, 8))),
         )
         # DFlash2 batched speculation (1..slots lanes): takes priority in "auto" when the draft checkpoint is loaded
         self.dflash2 = None
@@ -547,6 +547,8 @@ class Engine:
             log.info("prompt read: %d tokens in %.1f s, peak GPU memory %.2f GiB", len(req.tokens) - req.reused,
                      req.t_prompt, mx.get_peak_memory() / 2**30)
             mx.reset_peak_memory()
+            if hasattr(self.family, "compact_cache"):
+                self.family.compact_cache(req.cache)
             req.snap = (len(req.tokens), self.family.snapshot(req.cache), dkv_snap)
             # Cache completed prompt prefix in PrefixCache when memory permits (instant reuse for shared prompts)
             pc = getattr(self, "prefix_cache", None)

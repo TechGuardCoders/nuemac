@@ -183,19 +183,27 @@ _Q8_PASS1 = """
     const size_t hrow = size_t(kvh) * cap;
     const device uint* kq = kqp[slot];
     const device uint* vq = vqp[slot];
+    const device ushort* vq16 = (const device ushort*)vq;
     const device T* ksc = ksp[slot];
     const device T* kbi = kbp[slot];
     const device T* vsc = vsp[slot];
     const device T* vbi = vbp[slot];
     for (int j = kbeg + int(sg); j < kend; j += NSG) {
         const size_t r = hrow + size_t(j);
-        const uint kw = kq[r * 32 + lane], vw = vq[r * 32 + lane];
+        const uint kw = kq[r * 32 + lane];
+        const uint vw = (VBITS == 4) ? uint(vq16[r * 32 + lane]) : vq[r * 32 + lane];
         const float a = float(ksc[r * 2 + grp]), b = float(kbi[r * 2 + grp]);
         const float va = float(vsc[r * 2 + grp]), vb = float(vbi[r * 2 + grp]);
         const float c0 = float(kw & 0xffu), c1 = float((kw >> 8) & 0xffu);
         const float c2 = float((kw >> 16) & 0xffu), c3 = float(kw >> 24);
-        const float v0 = float(vw & 0xffu), v1 = float((vw >> 8) & 0xffu);
-        const float v2 = float((vw >> 16) & 0xffu), v3 = float(vw >> 24);
+        float v0, v1, v2, v3;
+        if (VBITS == 4) {
+            v0 = float(vw & 0xfu); v1 = float((vw >> 4) & 0xfu);
+            v2 = float((vw >> 8) & 0xfu); v3 = float((vw >> 12) & 0xfu);
+        } else {
+            v0 = float(vw & 0xffu); v1 = float((vw >> 8) & 0xffu);
+            v2 = float((vw >> 16) & 0xffu); v3 = float(vw >> 24);
+        }
         const int d = S - 1 - j;
         for (int g = 0; g < G; g++) {
             float s = simd_sum(a * (qv[g][0] * c0 + qv[g][1] * c1 + qv[g][2] * c2 + qv[g][3] * c3) + b * qsum[g]);
@@ -326,12 +334,14 @@ def global_slots_attend(q, kvs, rel, sink, scale):
         bufs = []
         for name in ("kq", "vq", "ks", "kb", "vs", "vb"):
             bufs += pad([getattr(kv, name) for kv in group])
+        vbits = getattr(group[0], "v_bits", 8)
         part, ml = _q8_pass1(
             inputs=[q[a:a + ns].reshape(ns * hq * D), *bufs, rel[a:a + ns].reshape(ns * hq * rel.shape[-1]),
                     sink[a:a + ns].astype(q.dtype).reshape(ns * hq),
                     mx.array([kb] + pad(keys) + pad([kv.max_len for kv in group]), dtype=mx.int32),
                     mx.array([scale], dtype=mx.float32)],
-            template=[("T", q.dtype), ("HQ", hq), ("HKV", hkv), ("R", rel.shape[-1]), ("NS", ns), ("NSG", NSG)],
+            template=[("T", q.dtype), ("HQ", hq), ("HKV", hkv), ("R", rel.shape[-1]), ("NS", ns), ("NSG", NSG),
+                      ("VBITS", vbits)],
             grid=(splits * 32 * NSG, hkv, ns),
             threadgroup=(32 * NSG, 1, 1),
             output_shapes=[(splits, ns * hq, D), (splits, ns * hq, 2)],
