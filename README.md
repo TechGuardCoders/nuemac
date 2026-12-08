@@ -2,7 +2,7 @@
 
 **Private inference at the edge.**
 
-<p align="center"><img src="docs/assets/infographic.png" alt="Nuemac: private inference at the edge. Inkling 2 Mini at 27.1 tok/s with a 96K context and images on a base 16 GB M4 Mac mini, 94% match to the full model, up to 4 requests at once" width="820"></p>
+<p align="center"><img src="docs/assets/infographic-turbo.png" alt="Nuemac Turbo across 16 GB M4 Mac mini (27.1 tok/s solo, 39.0 at 4 agents, 96K ctx), 24 GB M4 Pro (42.5 solo, 71.5 at 8 agents, 256K ctx), and 64 GB M4 Max Mac Studio (131 solo, 270.2 w/ DFlash2, 456.1 at 32 agents, 1M ctx, 2.55M-4.5M+ GPU KV pool)" width="880"></p>
 
 Nuemac gives the Mac you already own a new life as a private AI machine — from a **16 GB Mac mini** up to a
 **64 GB Mac Studio**. It's a local LLM engine for Apple Silicon that tunes its KV-cache layout and Metal kernels for

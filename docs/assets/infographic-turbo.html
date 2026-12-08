@@ -1,0 +1,253 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;width:1600px;height:960px;background:#000;color:#e9e9e9;font-family:Inter,system-ui,sans-serif;overflow:hidden;-webkit-font-smoothing:antialiased}
+.canvas{position:relative;width:1600px;height:960px;padding:24px;background:#000}
+.frame{position:relative;width:100%;height:100%;border:1px solid #222;border-radius:22px;background:radial-gradient(ellipse 65% 50% at 86% 12%,rgba(255,255,255,.045),transparent 70%),#050505;overflow:hidden;display:flex;flex-direction:column;padding:22px 32px 20px}
+.rings{position:absolute;right:-160px;top:-210px;width:720px;height:720px;border-radius:50%;pointer-events:none;
+  background:repeating-radial-gradient(circle,rgba(255,255,255,.065) 0 1px,transparent 1px 10px);
+  -webkit-mask:radial-gradient(circle,#000 25%,transparent 68%);mask:radial-gradient(circle,#000 25%,transparent 68%)}
+
+/* Top bar */
+.top{display:flex;justify-content:space-between;align-items:center;position:relative;z-index:2}
+.top img{height:17px;opacity:.82}
+.top .tag{font:600 12px "JetBrains Mono",monospace;letter-spacing:.18em;color:#9a9a9a;text-transform:uppercase}
+
+/* Hero row */
+.hero{display:flex;justify-content:space-between;align-items:center;gap:20px;margin-top:14px;padding-bottom:16px;border-bottom:1px solid #1b1b1b;position:relative;z-index:2}
+.hero-left h1{font:700 50px/1 "Chakra Petch",sans-serif;margin:0;background:linear-gradient(180deg,#ffffff 0%,#b8b8b8 65%,#7a7a7a 100%);-webkit-background-clip:text;color:transparent;letter-spacing:.01em}
+.hero-left .sub{font:500 16px/1.3 Inter,sans-serif;color:#a8a8a8;margin-top:7px;white-space:nowrap}
+.hero-left .sub strong{color:#f0f0f0;font-weight:600}
+.hero-pills{display:grid;grid-template-columns:auto auto;gap:8px;justify-content:end}
+.pill{font:500 12px "JetBrains Mono",monospace;border:1px solid #2b2b2b;background:#0c0c0c;color:#dcdcdc;border-radius:999px;padding:6px 12px;white-space:nowrap;text-align:center}
+.pill.hi{border-color:#5a5a5a;background:#141414;color:#fff}
+
+/* 3 Mac Columns */
+.cols{display:grid;grid-template-columns:1fr 1fr 1.12fr;gap:16px;margin-top:16px;flex:1;min-height:0;position:relative;z-index:2}
+.tier{border:1px solid #222;border-radius:16px;background:linear-gradient(180deg,#0c0c0c 0%,#070707 100%);padding:18px 20px 15px;display:flex;flex-direction:column;justify-content:space-between;position:relative}
+.tier.flagship{border-color:#4a4a4a;background:linear-gradient(180deg,#121212 0%,#080808 100%);box-shadow:inset 0 1px 0 rgba(255,255,255,.16)}
+.tier-head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.eyebrow{font:600 11px "JetBrains Mono",monospace;letter-spacing:.14em;color:#8e8e8e;text-transform:uppercase}
+.tier.flagship .eyebrow{color:#d8d8d8}
+.badge{font:600 10.5px "JetBrains Mono",monospace;letter-spacing:.08em;text-transform:uppercase;padding:3px 8px;border-radius:999px;border:1px solid #2f2f2f;color:#bdbdbd;background:#101010}
+.tier.flagship .badge{border-color:#fff;background:#fff;color:#000}
+
+.tier h2{font:700 25px/1.12 "Chakra Petch",sans-serif;color:#fff;margin:7px 0 3px}
+.model-line{font:400 12.5px Inter,sans-serif;color:#8c8c8c;margin-bottom:12px}
+.model-line b{color:#cfcfcf;font-weight:600}
+
+/* Big dual stats */
+.big-pair{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:12px 13px;border:1px solid #1e1e1e;border-radius:12px;background:#060606;margin-bottom:10px}
+.tier.flagship .big-pair{border-color:#323232;background:#090909}
+.stat-box{display:flex;flex-direction:column}
+.stat-box.div{border-left:1px solid #1f1f1f;padding-left:12px}
+.stat-num{display:flex;align-items:baseline;gap:5px}
+.stat-num b{font:700 44px/0.95 "Chakra Petch",sans-serif;color:#fff;letter-spacing:-.02em}
+.stat-num span{font:600 14px "Chakra Petch",sans-serif;color:#9a9a9a}
+.stat-lbl{font:500 11.5px Inter,sans-serif;color:#8e8e8e;margin-top:4px}
+.stat-lbl em{font-style:normal;color:#e0e0e0;font-weight:600}
+.dflash-note{font:500 11.5px "JetBrains Mono",monospace;color:#d6d6d6;background:#151515;border:1px solid #303030;border-radius:7px;padding:5px 9px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center}
+.dflash-note b{color:#fff}
+
+/* 2x2 KPI grid */
+.kpis{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
+.kpi{border:1px solid #1a1a1a;border-radius:10px;padding:8px 10px;background:#090909}
+.tier.flagship .kpi{border-color:#262626;background:#0c0c0c}
+.kpi b{display:block;font:700 20px/1.1 "Chakra Petch",sans-serif;color:#fff}
+.kpi span{display:block;font:400 11.5px/1.25 Inter,sans-serif;color:#8c8c8c;margin-top:2px}
+.kpi span strong{color:#cfcfcf;font-weight:600}
+
+/* Mini charts */
+.chart{border-top:1px solid #1a1a1a;padding-top:10px;margin-bottom:10px}
+.chart-title{font:600 10.5px "JetBrains Mono",monospace;letter-spacing:.1em;text-transform:uppercase;color:#9a9a9a;margin-bottom:7px;display:flex;justify-content:space-between}
+.chart-title small{font-weight:400;text-transform:none;letter-spacing:0;color:#686868}
+.brow{display:grid;grid-template-columns:126px 1fr;align-items:center;height:21px;font-size:12px;color:#8e8e8e}
+.brow.us{color:#fff;font-weight:600}
+.bwrap{display:flex;align-items:center;gap:8px}
+.bwrap i{display:block;height:11px;border-radius:2px}
+.bwrap em{font:600 12px "JetBrains Mono",monospace;font-style:normal;color:#e5e5e5;white-space:nowrap}
+.b-hi i{background:linear-gradient(90deg,#cfcfcf,#ffffff)}
+.b-mid i{background:#888}
+.b-lo i{background:#424242}
+
+/* Quality pill footer inside card */
+.qbar{font:500 11px "JetBrains Mono",monospace;color:#a8a8a8;background:#060606;border:1px solid #1e1e1e;border-radius:8px;padding:7px 10px;line-height:1.35}
+.qbar b{color:#fff}
+
+/* Why Nuemac strip */
+.why-strip{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:14px;position:relative;z-index:2}
+.why-item{border:1px solid #1d1d1d;border-radius:10px;background:#090909;padding:9px 12px}
+.why-item b{display:block;font:600 12px "JetBrains Mono",monospace;color:#fff;letter-spacing:.03em;margin-bottom:2px}
+.why-item span{display:block;font:400 11.5px/1.3 Inter,sans-serif;color:#8f8f8f}
+
+/* Footer */
+.foot{display:flex;justify-content:space-between;align-items:center;margin-top:14px;padding-top:12px;border-top:1px solid #1b1b1b;position:relative;z-index:2}
+.cmd{font:400 12.5px "JetBrains Mono",monospace;border:1px solid #2b2b2b;border-radius:8px;padding:7px 13px;background:#0b0b0b;color:#e9e9e9}
+.cmd span{color:#666}
+.meta{text-align:right;font:400 12px/1.45 Inter,sans-serif;color:#8d8d8d}
+.meta b{color:#d8d8d8;font-weight:600}
+</style>
+</head>
+<body>
+<div class="canvas">
+  <div class="frame">
+    <div class="rings"></div>
+
+    <div class="top">
+      <img src="techguard-wordmark.png" alt="Tech Guard">
+      <div class="tag">NUEMAC TURBO · MLX · CUSTOM METAL KERNELS · APACHE-2.0</div>
+    </div>
+
+    <div class="hero">
+      <div class="hero-left">
+        <h1>Nuemac Turbo</h1>
+        <div class="sub"><strong>Single-node Apple Silicon inference</strong> — fast solo, built to win on <strong>concurrency</strong>, <strong>shared KV</strong>, and <strong>1M context</strong>.</div>
+      </div>
+      <div class="hero-pills">
+        <div class="pill hi">K8V4 Asymmetric KV</div>
+        <div class="pill hi">Zero-Copy Shared Prefix</div>
+        <div class="pill">RAM + NVMe Cache</div>
+        <div class="pill">100% Local · $0/Token</div>
+      </div>
+    </div>
+
+    <div class="cols">
+      <!-- TIER 1: 16 GB M4 -->
+      <div class="tier">
+        <div>
+          <div class="tier-head">
+            <div class="eyebrow">Tier 1 · 16 GB M4 (10-Core GPU)</div>
+            <div class="badge">Base Mac</div>
+          </div>
+          <h2>Mac mini · Air · Pro 16 GB</h2>
+          <div class="model-line"><b>Inkling 2 Mini</b> · Tech Guard Quant (11.2 GB) · <b>Text + Images</b></div>
+
+          <div class="big-pair">
+            <div class="stat-box">
+              <div class="stat-num"><b>27.1</b><span>tok/s</span></div>
+              <div class="stat-lbl">Solo decode · <em>44.7</em> rewrite</div>
+            </div>
+            <div class="stat-box div">
+              <div class="stat-num"><b>39.0</b><span>tok/s</span></div>
+              <div class="stat-lbl"><em>4 agents</em> (+10–15%)</div>
+            </div>
+          </div>
+
+          <div class="kpis">
+            <div class="kpi"><b>96K ctx</b><span>vs <strong>~7K</strong> stock MLX</span></div>
+            <div class="kpi"><b>94.2%</b><span>match to full model</span></div>
+            <div class="kpi"><b>13 KiB/tok</b><span>K8V4 (<strong>-23.5%</strong> KV)</span></div>
+            <div class="kpi"><b>8+ GiB</b><span>NVMe prefix cache</span></div>
+          </div>
+
+          <div class="chart">
+            <div class="chart-title"><span>16 GB Decode &amp; 94K Prompt</span><small>same M4 mini</small></div>
+            <div class="brow us"><span>Nuemac Turbo (4×)</span><div class="bwrap b-hi"><i style="width:190px"></i><em>39.0 tok/s</em></div></div>
+            <div class="brow us"><span>Nuemac Turbo (1×)</span><div class="bwrap b-mid"><i style="width:132px"></i><em>27.1 tok/s</em></div></div>
+            <div class="brow"><span>llama.cpp (1×)</span><div class="bwrap b-lo"><i style="width:84px"></i><em>17.3 tok/s</em></div></div>
+            <div class="brow"><span>94K prompt wait</span><div class="bwrap b-hi"><i style="width:53px"></i><em>11.9m</em> <span style="color:#6f6f6f;font-size:11px">vs 42.6m</span></div></div>
+          </div>
+        </div>
+        <div class="qbar"><b>12/12</b> QA · <b>6/6</b> vision (lazy 8-bit, 0 text tax) · <b>KL 0.00053</b> · 94K needle <b>PASS</b></div>
+      </div>
+
+      <!-- TIER 2: 24 GB M4 PRO -->
+      <div class="tier">
+        <div>
+          <div class="tier-head">
+            <div class="eyebrow">Tier 2 · 24 GB M4 Pro (16-Core)</div>
+            <div class="badge">8 Agents</div>
+          </div>
+          <h2>Mac mini · MBP 24 GB</h2>
+          <div class="model-line"><b>Inkling 2 Mini oQ3e</b> (13.1 GB) · 256K · <b>Text + Images</b></div>
+
+          <div class="big-pair">
+            <div class="stat-box">
+              <div class="stat-num"><b>42.5</b><span>tok/s</span></div>
+              <div class="stat-lbl">Solo decode · <em>69.4</em> rewrite</div>
+            </div>
+            <div class="stat-box div">
+              <div class="stat-num"><b>71.5</b><span>tok/s</span></div>
+              <div class="stat-lbl"><em>8 agents</em> (+27% · 2× slots)</div>
+            </div>
+          </div>
+
+          <div class="kpis">
+            <div class="kpi"><b>256K ctx</b><span><strong>~660K+</strong> live GPU pool</span></div>
+            <div class="kpi"><b>0.44 s</b><span>next-turn TTFT (<strong>22.2×</strong>)</span></div>
+            <div class="kpi"><b>2.23 s</b><span>4-agent burst (<strong>26.8×</strong>)</span></div>
+            <div class="kpi"><b>0.68 s</b><span>cold NVMe restore (<strong>19.4×</strong>)</span></div>
+          </div>
+
+          <div class="chart">
+            <div class="chart-title"><span>24 GB Concurrency &amp; Burst</span><small>same M4 Pro</small></div>
+            <div class="brow us"><span>Nuemac Turbo (8×)</span><div class="bwrap b-hi"><i style="width:186px"></i><em>71.5 tok/s</em></div></div>
+            <div class="brow"><span>mlx-serve (4× max)</span><div class="bwrap b-mid"><i style="width:183px"></i><em>70.4 tok/s</em></div></div>
+            <div class="brow us"><span>4-agent burst TTFT</span><div class="bwrap b-hi"><i style="width:12px"></i><em>2.23 s</em> <span style="color:#6f6f6f;font-size:11px">vs 59.9s (0.7.4)</span></div></div>
+            <div class="brow"><span>6-turn agent total</span><div class="bwrap b-mid"><i style="width:49px"></i><em>52 s</em> <span style="color:#6f6f6f;font-size:11px">vs 195s mlx-serve</span></div></div>
+          </div>
+        </div>
+        <div class="qbar"><b>12/12</b> QA · <b>KL 0.00053</b> (100% top-1) · <b>8.70 GiB</b> KV + <b>16 GiB</b> NVMe · 32K/120K <b>PASS</b></div>
+      </div>
+
+      <!-- TIER 3: 64 GB M4 MAX MAC STUDIO (FLAGSHIP) -->
+      <div class="tier flagship">
+        <div>
+          <div class="tier-head">
+            <div class="eyebrow">Tier 3 · Single 64 GB M4 Max (40-Core)</div>
+            <div class="badge">32 Agents · 1M Ctx</div>
+          </div>
+          <h2>Mac Studio 64 GB</h2>
+          <div class="model-line"><b>Qwen4-35B-A3B oQ4e</b> (32 GiB) · Native <b>1,048,576</b> Context</div>
+
+          <div class="big-pair">
+            <div class="stat-box">
+              <div class="stat-num"><b>131</b><span>tok/s</span></div>
+              <div class="stat-lbl">Solo decode (MTP)</div>
+            </div>
+            <div class="stat-box div">
+              <div class="stat-num"><b>456</b><span>tok/s</span></div>
+              <div class="stat-lbl"><em>32 concurrent agents</em></div>
+            </div>
+          </div>
+
+          <div class="dflash-note">
+            <span>Opt-in <b>--draft dflash2</b> solo code:</span>
+            <b>270.2 tok/s (1.77×)</b>
+          </div>
+
+          <div class="kpis">
+            <div class="kpi"><b>1M native</b><span><strong>520K</strong> needle @ 47.9 GiB</span></div>
+            <div class="kpi"><b>2.55–4.5M+</b><span>live GPU KV (<strong>23.1 GiB</strong>)</span></div>
+            <div class="kpi"><b>0.095 s</b><span>next-turn TTFT (<strong>66.8×</strong>)</span></div>
+            <div class="kpi"><b>8.75 KiB</b><span>/tok · <strong>3.3×</strong> shared dedup</span></div>
+          </div>
+
+          <div class="chart">
+            <div class="chart-title"><span>1-Studio Concurrency Scaling</span><small>others cap at 4–8 lanes</small></div>
+            <div class="brow us"><span>32 agents (Turbo)</span><div class="bwrap b-hi"><i style="width:224px"></i><em>456.1 tok/s</em></div></div>
+            <div class="brow us"><span>16 agents (Turbo)</span><div class="bwrap b-hi"><i style="width:203px"></i><em>413.4 tok/s</em></div></div>
+            <div class="brow"><span>8 agents (Turbo)</span><div class="bwrap b-mid"><i style="width:169px"></i><em>345.0 tok/s</em></div></div>
+            <div class="brow"><span>1 agent (MTP / DF2)</span><div class="bwrap b-lo"><i style="width:132px;background:linear-gradient(90deg,#888 0 49%,#3e3e3e 49% 100%)"></i><em>131 / 270 tok/s</em></div></div>
+          </div>
+        </div>
+        <div class="qbar"><b>12/12</b> QA · <b>KL 0.00168</b> (100% top-1) · <b>18/18</b> tools · <b>0.90 s</b> cold NVMe (<b>32 GiB</b>)</div>
+      </div>
+    </div>
+
+    <div class="why-strip">
+      <div class="why-item"><b>K8V4 + Compact Indexer</b><span>8-bit K preserves attention; 4-bit V cuts KV 23.5%–72% at 100% top-1 match.</span></div>
+      <div class="why-item"><b>Zero-Copy Shared Prefix</b><span>Store shared system prompts &amp; tool schemas once across 32 agents (3.3× less KV).</span></div>
+      <div class="why-item"><b>Two-Tier RAM + NVMe</b><span>LRU .safetensors checkpoints cut turn TTFT 22×–67× and restore in &lt;1 s on restart.</span></div>
+      <div class="why-item"><b>Model-Native Metal</b><span>Direct quantized sparse prefill, batched loop-mixer (2.63×), fused 32-lane GDN/MoE.</span></div>
+    </div>
+
+    <div class="foot">
+      <div class="cmd"><span>$ </span>curl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/main/install.sh | bash</div>
+      <div class="meta"><b>github.com/TechGuardCoders/nuemac</b> · techguardcoders.github.io/nuemac<br>Single-node Apple Silicon benchmarks · Raw JSON published in results/ · December 2026</div>
+    </div>
+  </div>
+</div>
+</body></html>
