@@ -34,8 +34,8 @@
   --green-stroke: rgba(45, 255, 106, 0.42);
   --green-ink-bg: rgba(11, 143, 56, 0.1);
 
-  --font-display: "Chakra Petch", "Syne", system-ui, sans-serif;
-  --font-poster: "Syne", "Chakra Petch", system-ui, sans-serif;
+  --font-display: "Chakra Petch", system-ui, sans-serif;
+  --font-poster: "Chakra Petch", system-ui, sans-serif;
   --font-body: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
@@ -357,8 +357,8 @@ button {
 }
 
 .hero-title {
-  font: 800 clamp(46px, 6.8vw, 84px)/0.94 var(--font-poster);
-  letter-spacing: -0.035em;
+  font: 700 clamp(46px, 6.4vw, 80px)/0.98 var(--font-poster);
+  letter-spacing: -0.02em;
   margin: 0;
   color: #fff;
 }
@@ -814,8 +814,8 @@ section[id],
 }
 
 .chapter h2 {
-  font: 800 clamp(32px, 4.4vw, 54px)/0.98 var(--font-poster);
-  letter-spacing: -0.03em;
+  font: 700 clamp(32px, 4.2vw, 52px)/1.02 var(--font-poster);
+  letter-spacing: -0.015em;
   margin: 0;
 }
 
@@ -885,8 +885,8 @@ section[id],
 
 .record-number {
   display: block;
-  font: 700 clamp(68px, 9.5vw, 124px)/0.88 var(--font-display);
-  letter-spacing: -0.04em;
+  font: 700 clamp(68px, 9.5vw, 124px)/0.9 var(--font-display);
+  letter-spacing: -0.03em;
   color: var(--concrete-ink);
   font-variant-numeric: tabular-nums;
 }
