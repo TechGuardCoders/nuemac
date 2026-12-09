@@ -3,456 +3,568 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Nuemac: private inference at the edge</title>
-<meta name="description" content="Nuemac: private inference at the edge. Local LLM engine for Apple Silicon with custom Metal kernels: Inkling 2 Mini on 16–24 GB Macs, and Nuemac Turbo on a 64 GB Mac Studio M4 Max (131 tok/s solo, 270 tok/s DFlash2, 32 concurrent agents at 456 tok/s, 1M context).">
-<meta property="og:title" content="Nuemac: private inference at the edge">
-<meta property="og:description" content="From 16 GB Mac mini (Inkling 2 Mini, 96K ctx, 4 users) to Nuemac Turbo on a 64 GB Mac Studio M4 Max (131 tok/s solo, 270 tok/s DFlash2 code, 32 concurrent agents at 456 tok/s, 1M ctx, 2.55M–2.76M GPU KV pool).">
+<meta name="theme-color" content="#050606">
+<title>Nuemac — Return of the Mac</title>
+<meta name="description" content="Nuemac is private inference for the Mac you already own. Inkling 2 Mini on 16 GB and 24 GB Apple Silicon, and Nuemac Turbo on a 64 GB Mac Studio: 131 tok/s solo, 270 tok/s with DFlash2, 32 agents at 456 tok/s, 1M context. Loopback only.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Nuemac — Return of the Mac">
+<meta property="og:description" content="Private Apple Silicon inference. 27.1 tok/s on a 16 GB Mac mini. 131 tok/s solo and 456 tok/s at 32 agents on a 64 GB Mac Studio. Nothing leaves the machine.">
+<meta property="og:url" content="https://nuemac.dev/">
 <meta property="og:image" content="https://techguardcoders.github.io/nuemac/assets/infographic-turbo.png">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Nuemac — Return of the Mac">
+<meta name="twitter:description" content="Private inference on the Mac you already own. Measured on named hardware. Loopback only.">
+<meta name="twitter:image" content="https://techguardcoders.github.io/nuemac/assets/infographic-turbo.png">
+<link rel="canonical" href="https://nuemac.dev/">
 <link rel="icon" href="assets/tg-monogram.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
-<style>
-:root{
-  --bg:#000;--panel:#0b0b0b;--line:#1f1f1f;--line2:#2c2c2c;--text:#e9e9e9;--muted:#9a9a9a;--dim:#6b6b6b;
-  --silver-top:#d6d6d6;--silver-bot:#5a5a5a;--ink:#ffffff;--bar-a:#f2f2f2;--bar-c:#8a8a8a;--bar-b:#454545;
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Nuemac",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": "macOS",
+  "url": "https://nuemac.dev/",
+  "license": "https://www.apache.org/licenses/LICENSE-2.0",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+  "description": "Local OpenAI-compatible LLM server for Apple Silicon. Custom Metal kernels, measured on named Macs."
 }
-*{box-sizing:border-box}
-html,body{margin:0;background:var(--bg);color:var(--text)}
-body{font:16px/1.6 Inter,system-ui,-apple-system,Segoe UI,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden}
-a{color:var(--ink);text-underline-offset:3px;text-decoration-color:#555}
-a:hover{text-decoration-color:#fff}
-.wrap{max-width:1080px;margin:0 auto;padding:0 16px}
-.dots{position:absolute;inset:0;pointer-events:none;
-  background-image:radial-gradient(circle,#ffffff14 1px,transparent 1.6px);background-size:14px 14px;
-  -webkit-mask-image:radial-gradient(ellipse 70% 60% at 75% 30%,#000 10%,transparent 70%);
-          mask-image:radial-gradient(ellipse 70% 60% at 75% 30%,#000 10%,transparent 70%)}
-header{position:relative;border-bottom:1px solid var(--line);overflow:hidden}
-nav{display:flex;align-items:center;justify-content:space-between;padding:20px 0;gap:12px}
-nav img{height:22px;width:auto;display:block}
-nav .links{display:flex;gap:18px;font-size:14px;color:var(--muted)}
-nav .links a{color:var(--muted);text-decoration:none}
-nav .links a:hover{color:#fff}
-.hero{position:relative;padding:56px 0 64px;display:grid;grid-template-columns:1.15fr .85fr;gap:40px;align-items:center}
-.eyebrow{font:600 12px/1 "JetBrains Mono",monospace;letter-spacing:.16em;text-transform:uppercase;color:var(--muted);margin-bottom:18px}
-h1,h2,h3{font-family:"Chakra Petch",Inter,sans-serif;letter-spacing:.01em;margin:0}
-h1{font-size:clamp(36px,6vw,64px);line-height:1.02;font-weight:700;
-  background:linear-gradient(180deg,var(--silver-top),var(--silver-bot));-webkit-background-clip:text;background-clip:text;color:transparent}
-.lede{font-size:18px;color:#c8c8c8;max-width:560px;margin:20px 0 28px}
-.install{background:var(--panel);border:1px solid var(--line2);border-radius:10px;padding:14px 14px 14px 16px;display:flex;gap:12px;align-items:center;max-width:620px}
-.install code{font:13px/1.5 "JetBrains Mono",monospace;color:#f2f2f2;overflow-x:auto;white-space:nowrap;flex:1;scrollbar-width:none}
-.install code::-webkit-scrollbar{display:none}
-.install .p{color:var(--dim);user-select:none}
-button.copy{font:600 12px Inter,sans-serif;background:#fff;color:#000;border:0;border-radius:6px;padding:8px 12px;cursor:pointer;flex:none}
-button.copy:active{transform:translateY(1px)}
-.sub{font-size:13px;color:var(--dim);margin-top:10px}
-.stat-card{border:1px solid var(--line2);border-radius:14px;background:linear-gradient(180deg,#0e0e0e,#050505);padding:26px}
-.big{font:700 88px/0.9 "Chakra Petch",sans-serif;color:#fff}
-.big small{font-size:24px;color:var(--muted);font-weight:600;margin-left:6px}
-.stat-card .k{color:var(--muted);font-size:14px;margin-top:8px}
-.kv{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:24px;border-top:1px solid var(--line);padding-top:20px}
-.kv b{display:block;font:700 26px/1.1 "Chakra Petch",sans-serif;color:#fff}
-.kv span{font-size:13px;color:var(--muted)}
-section{padding:72px 0;border-bottom:1px solid var(--line)}
-section h2{font-size:clamp(26px,3.6vw,36px);color:#fff}
-section .intro{color:var(--muted);max-width:680px;margin:10px 0 34px}
-.vs{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-bottom:28px}
-.model{border:1px solid var(--line2);border-radius:12px;padding:18px 20px;background:var(--panel)}
-.model .tag{font:600 11px "JetBrains Mono",monospace;letter-spacing:.12em;text-transform:uppercase;color:var(--dim)}
-.model h3{font-size:22px;margin:6px 0 4px;color:#fff}
-.model p{margin:0;color:var(--muted);font-size:14px}
-.swatch{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:8px;vertical-align:1px}
-.metric{display:grid;grid-template-columns:220px 1fr;gap:18px;align-items:center;padding:14px 0;border-top:1px solid var(--line)}
-.metric .name{font-weight:600;color:#ddd}
-.metric .name span{display:block;font-weight:400;font-size:13px;color:var(--dim)}
-.bars{display:grid;gap:6px}
-.bar{display:flex;align-items:center;gap:10px;font:600 13px "JetBrains Mono",monospace;color:#ddd}
-.bar i{display:block;height:14px;border-radius:3px;min-width:3px}
-.bar.a i{background:var(--bar-a)} .bar.c i{background:var(--bar-c)} .bar.b i{background:var(--bar-b)}
-.note{font-size:13px;color:var(--dim);margin-top:18px}
-.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
-.card{border:1px solid var(--line2);border-radius:12px;padding:20px;background:var(--panel)}
-.card .n{font:700 13px "JetBrains Mono",monospace;color:var(--dim)}
-.card h3{font-size:19px;color:#fff;margin:8px 0 6px}
-.card p{margin:0;color:var(--muted);font-size:14.5px}
-.card code,.findings code{font:12.5px "JetBrains Mono",monospace;background:#161616;border:1px solid var(--line2);padding:1px 5px;border-radius:4px;color:#eee}
-.findings{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-.why-hero{display:grid;grid-template-columns:auto 1fr;gap:28px;align-items:center;border:1px solid var(--line2);border-radius:14px;padding:24px 26px;background:linear-gradient(180deg,#0e0e0e,#050505);margin-bottom:26px}
-.why-hero .mem{font:700 56px/1 "Chakra Petch",sans-serif;color:#fff;white-space:nowrap}
-.why-hero .mem s{color:#666;text-decoration-thickness:3px;margin-right:12px}
-.why-hero p{margin:0;color:#c8c8c8}
-.cmp-wrap{overflow-x:auto;border:1px solid var(--line2);border-radius:12px;margin-bottom:26px}
-.cmp{width:100%;border-collapse:collapse;font-size:14.5px;min-width:560px}
-.cmp th,.cmp td{padding:12px 14px;text-align:left;border-bottom:1px solid var(--line)}
-.cmp th{font:600 12px "JetBrains Mono",monospace;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);background:#0a0a0a}
-.cmp td:first-child{color:#ddd}
-.cmp td{color:#9a9a9a}
-.cmp .us{color:#fff;font-weight:600;background:#121212}
-.cmp tr:last-child td{border-bottom:0}
-
-pre{background:var(--panel);border:1px solid var(--line2);border-radius:10px;padding:16px;overflow-x:auto;font:13px/1.65 "JetBrains Mono",monospace;color:#e6e6e6;margin:0}
-pre .c{color:var(--dim)}
-.credits{display:flex;flex-wrap:wrap;gap:10px}
-.credits a{border:1px solid var(--line2);border-radius:999px;padding:7px 14px;font-size:14px;text-decoration:none;color:#ddd;background:var(--panel)}
-.credits a:hover{border-color:#777;color:#fff}
-footer{padding:34px 0 48px;color:var(--dim);font-size:13px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;align-items:center}
-footer img{height:16px;opacity:.8}
-.hero>*,.vs>*,.grid3>*,.findings>*,.metric>*{min-width:0}
-@media (max-width:860px){
-  .why-hero{grid-template-columns:1fr;gap:12px}
-  .why-hero .mem{font-size:44px}
-  .hero{grid-template-columns:minmax(0,1fr);padding:36px 0 48px}
-  .vs,.findings{grid-template-columns:1fr}
-  .grid3{grid-template-columns:1fr}
-  .metric{grid-template-columns:1fr;gap:8px}
-  nav .links{gap:12px}
-  .big{font-size:72px}
-}
-@media (max-width:1000px){ nav .links a.hide-md{display:none} }
-@media (max-width:420px){ nav .links a.hide-sm{display:none} }
-</style>
+</script>
 </head>
 <body>
-<header>
-  <div class="dots"></div>
-  <div class="wrap">
-    <nav>
-      <a href="https://github.com/TechGuardCoders" aria-label="Tech Guard"><img src="assets/techguard-wordmark.png" alt="Tech Guard"></a>
-      <div class="links">
-        <a href="#m4">16 GB M4 Macs</a>
-        <a href="#studio64">Nuemac Turbo (Studio)</a>
-        <a href="#why" class="hide-sm">Why it's different</a>
-        <a href="#numbers" class="hide-sm">Numbers</a>
-        <a href="#concurrency" class="hide-sm">Several users</a>
-        <a href="#agents" class="hide-md">Agents &amp; images</a>
-        <a href="#vs" class="hide-md">vs mlx-serve</a>
-        <a href="#how" class="hide-sm">How it works</a>
-        <a href="https://github.com/TechGuardCoders/nuemac">GitHub</a>
-      </div>
-    </nav>
-    <div class="hero">
-      <div>
-        <div class="eyebrow">Nuemac · private inference at the edge</div>
-        <h1>Bring your Mac to life.</h1>
-        <p class="lede">Nuemac turns the Mac you already own into a private AI machine — from a <b>16 GB Mac mini</b> (Inkling 2 Mini, 96K context + images, 4 users) to <b>Nuemac Turbo</b> on a <b>64 GB Mac Studio M4 Max</b> (Qwen4-35B-A3B: <b>131 tok/s solo</b>, up to <b>270 tok/s</b> w/ DFlash2, <b>1M native context</b>, and <b>32 concurrent agents at 456 tok/s</b>). OpenAI-compatible API. Nothing leaves the machine.</p>
-        <div class="install">
-          <code id="cmd"><span class="p">$ </span>curl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/main/install.sh | bash</code>
-          <button class="copy" id="copy" type="button">Copy</button>
-        </div>
-        <div class="sub">Installs oMLX (Homebrew) and Nuemac, downloads ~12 GB and checks every file's SHA-256, asks before raising the GPU memory limit. Installing with an AI agent? Point it at <a href="https://github.com/TechGuardCoders/nuemac/blob/main/AGENTS.md">AGENTS.md</a>.</div>
-      </div>
-      <div class="stat-card">
-        <div class="big">27.1<small>tok/s</small></div>
-        <div class="k">Inkling 2 Mini decode, one user · base Mac mini M4 16 GB</div>
-        <div class="kv">
-          <div><b>96K</b><span>context, K8V4 global KV (-23.5%)</span></div>
-          <div><b>4 at once</b><span>39.0 tok/s total (+10–15%)</span></div>
-          <div><b>94%</b><span>next-token match to the full model</span></div>
-          <div><b>$0</b><span>per token, runs on your Mac</span></div>
-        </div>
-        <div class="sub" style="margin-top:18px"><b>Nuemac Turbo · 24 GB Mac mini M4 Pro:</b> <b>42.5 tok/s</b> solo, <b>8 concurrent agents</b> at <b>71.5 tok/s</b> total, <b>256K</b> context, <b>0.44 s</b> multi-turn TTFT (22.2&times;), <b>2.23 s</b> 4-agent burst TTFT (26.8&times;), NVMe prefix cache. <a href="#concurrency">Numbers</a></div>
-        <div class="sub" style="margin-top:8px"><b>Nuemac Turbo · 64 GB Mac Studio M4 Max:</b> <b>131.0 tok/s</b> single-user (<b>270.2 tok/s</b> w/ DFlash2), <b>32 concurrent agents</b> at <b>456.1 tok/s</b> total, <b>1M native context</b>, <b>2.55M–2.76M</b> GPU KV pool, <b>0.095 s</b> multi-turn TTFT. <a href="#studio64">Nuemac Turbo</a></div>
-        <div class="sub" style="margin-top:8px"><b>Reads images</b> on Inkling (0.7.0), rewrites files at <b>69 tok/s</b> on M4 Pro, and offers opt-in <b>DFlash2</b> (<b>270 tok/s</b> solo code on Studio). <a href="#agents">Agents &amp; images</a></div>
-      </div>
+<div class="grain-layer" aria-hidden="true"></div>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="header-inner">
+    <div class="brand-lockup">
+      <a class="brand-primary" href="#top" aria-label="Nuemac home">
+        <img class="brand-monogram" src="assets/tg-monogram.png" alt="">
+        Nuemac<span class="brand-dot">.</span>
+      </a>
+      <span class="brand-divider" aria-hidden="true"></span>
+      <a class="brand-tg" href="https://github.com/TechGuardCoders" aria-label="Tech Guard on GitHub">
+        <img src="assets/techguard-wordmark.png" alt="Tech Guard">
+      </a>
     </div>
+    <nav class="primary-nav" aria-label="Main">
+      <a href="#measured">Measured</a>
+      <a href="#console">Console</a>
+      <a href="#engine">Engine</a>
+      <a href="#benchmarks">Benchmarks</a>
+      <a href="#use">Use it</a>
+      <a class="nav-accent" href="https://github.com/TechGuardCoders/nuemac">GitHub</a>
+    </nav>
+    <div class="header-actions">
+      <a class="icon-btn" href="https://github.com/TechGuardCoders/nuemac" aria-label="Nuemac on GitHub">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <a class="header-cta" href="#install">Install</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="mobile-nav" aria-label="Open menu">
+        <span></span><span></span>
+      </button>
+    </div>
+  </div>
+  <div class="mobile-drawer" id="mobile-nav">
+    <a href="#measured">Measured</a>
+    <a href="#console">Console</a>
+    <a href="#engine">Engine</a>
+    <a href="#benchmarks">Benchmarks</a>
+    <a href="#use">Use it</a>
+    <a href="https://github.com/TechGuardCoders/nuemac">GitHub</a>
   </div>
 </header>
 
-<section id="m4">
-  <div class="wrap">
-    <div class="eyebrow">Made for the 16 GB M4</div>
-    <h2>The best way to run Inkling 2 Mini on a 16 GB M4 Mac, for up to 4 users at once</h2>
-    <p class="intro">Every M4 Mac that ships with 16 GB of unified memory can run Thinking Machines' Inkling 2 Mini as a private, local AI with a 96K-token context and images, through one command. Nuemac's default build for these Macs is <a href="https://huggingface.co/Techguardai/Inkling-2-Mini-TG-MLX">our own quantization</a>: it is the most accurate MLX build we measured that fits in 16 GB, and on Nuemac it is the fastest way we found to run the model. (Some llama.cpp GGUF builds score closer to the full model, but run at 17 tok/s and take 42 minutes to read a long prompt.)</p>
-    <div class="cmp-wrap">
-      <table class="cmp">
-        <thead><tr><th>Base 16 GB M4 Mac mini</th><th>Next best build that fits</th><th>Next best engine</th><th class="us">Nuemac + Tech Guard quant</th></tr></thead>
-        <tbody>
-          <tr><td>Match to the full model (next token)</td><td>91.1% (oQ2.5e, 10.9 GB)</td><td>&mdash;</td><td class="us">94.2%</td></tr>
-          <tr><td>Decode, one user</td><td>26.1 tok/s (oQ2.5e on Nuemac)</td><td>17.3 tok/s (llama.cpp)</td><td class="us">27.1 tok/s</td></tr>
-          <tr><td>A 94K-token prompt, first word after</td><td>&mdash;</td><td>42.6 min (llama.cpp)</td><td class="us">11.9 min</td></tr>
-          <tr><td>4 users at once</td><td>36.3 tok/s total</td><td>one at a time (mlx-serve)</td><td class="us">37.0 tok/s total</td></tr>
-          <tr><td>Images</td><td>yes (Nuemac 0.7+)</td><td>&mdash;</td><td class="us">yes, no memory cost to text</td></tr>
-        </tbody>
-      </table>
+<main id="main">
+  <section class="launch-hero" id="top">
+    <div class="hero-halftone" aria-hidden="true"></div>
+    <svg class="hero-tag-watermark" viewBox="0 0 640 180" aria-hidden="true">
+      <text x="20" y="120" fill="none" stroke="#f4f6f4" stroke-width="2" font-family="Syne, sans-serif" font-size="92" font-weight="800">MAC</text>
+    </svg>
+    <div class="wrap hero-grid">
+      <div>
+        <div class="status-eyebrow"><span class="live-dot" aria-hidden="true"></span> Private inference · Apple Silicon</div>
+        <div class="hero-title-wrap">
+          <h1 class="hero-title">
+            <span class="chrome">Return of</span>
+            <span class="mac-line">the Mac<span class="green-period">.</span></span>
+          </h1>
+          <svg class="stencil-underline" viewBox="0 0 360 16" aria-hidden="true">
+            <path d="M4 9c28-6 54 5 86-1s62-6 96 1 70-4 108 0 48 2 62-2" fill="none" stroke="#2dff6a" stroke-width="3" stroke-linecap="round"/>
+            <path d="M292 8v6" stroke="#2dff6a" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <p class="hero-lede">Nuemac turns the Mac you already own into a private model server. Custom Metal kernels, a cache built for the model, an OpenAI-compatible API on <strong>127.0.0.1</strong>. From a 16 GB Mac mini to a 64 GB Mac Studio. Nothing leaves the machine.</p>
+        <div class="hero-cta-row">
+          <a class="btn-primary" href="#install">
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.05 12.54c.03 3.13 2.75 4.17 2.78 4.18-.02.07-.44 1.49-1.44 2.95-.87 1.26-1.78 2.52-3.21 2.55-1.4.03-1.85-.83-3.45-.83-1.59 0-2.09.8-3.4.86-1.38.05-2.43-1.37-3.31-2.63-1.8-2.59-3.18-7.32-1.34-10.52a5.13 5.13 0 0 1 4.34-2.64c1.36-.03 2.64.92 3.47.92.83 0 2.4-1.14 4.04-.97.68.03 2.59.27 3.82 2.06-.1.06-2.28 1.33-2.25 4.07ZM14.39 4.69c.73-.88 1.23-2.1 1.1-3.31-1.06.04-2.34.7-3.1 1.58-.68.79-1.28 2.05-1.12 3.26 1.18.09 2.38-.6 3.12-1.53Z"/></svg>
+            Install on your Mac
+          </a>
+          <a class="btn-ghost" href="#measured">See the measurements</a>
+        </div>
+        <div class="hero-meta-pills">
+          <span>Apache-2.0</span>
+          <span>OpenAI-compatible</span>
+          <span>Loopback only</span>
+          <span>macOS 14+</span>
+        </div>
+      </div>
+
+      <div class="hero-stage" aria-label="Animated view of tokens moving through a Metal kernel">
+        <div class="hero-stage-top">
+          <div class="stage-tier-pills" role="group" aria-label="Preview a Mac tier">
+            <button class="stage-tier-btn" type="button" data-tier="m4" aria-pressed="false">16 GB</button>
+            <button class="stage-tier-btn" type="button" data-tier="pro" aria-pressed="false">24 GB</button>
+            <button class="stage-tier-btn" type="button" data-tier="studio" aria-pressed="true">64 GB Studio</button>
+          </div>
+          <button class="motion-toggle" id="motion-toggle" type="button" aria-pressed="false">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2h3v12H3zM10 2h3v12h-3z"/></svg>
+            <span>Pause</span>
+          </button>
+        </div>
+        <div class="hero-canvas-wrap">
+          <canvas id="hero-canvas" aria-hidden="true"></canvas>
+          <span class="reg-mark reg-tl">Fig. 01</span>
+          <span class="reg-mark reg-tr">Live lattice</span>
+          <span class="reg-mark reg-bl">Metal · MLX</span>
+          <span class="reg-mark reg-br" id="hero-reg">M4 Max · 64 GB</span>
+        </div>
+        <div class="hero-stage-hud">
+          <div class="hud-cell"><b id="hud-speed">131</b><span id="hud-speed-label">tok/s solo decode</span></div>
+          <div class="hud-cell"><b class="is-green" id="hud-agents">32</b><span id="hud-agents-label">agents · 456 tok/s</span></div>
+          <div class="hud-cell"><b id="hud-ctx">1M</b><span id="hud-ctx-label">native context</span></div>
+        </div>
+      </div>
     </div>
-    <h3 style="margin:34px 0 14px;font-size:20px;color:#fff">Macs it runs on</h3>
-    <div class="grid3">
-      <div class="card"><div class="n">MEASURED</div><h3>Mac mini (M4, 2024)</h3><p>10-core CPU, 10-core GPU, 16 GB. Every number on this page was measured here. Quiet, always on: the natural private AI server for a home or office.</p></div>
-      <div class="card"><div class="n">M4 · 16 GB</div><h3>MacBook Air 13" and 15" (M4, 2025)</h3><p>16 GB is the base memory. Fanless: long generations can slow a little as it warms. Plug in for long sessions.</p></div>
-      <div class="card"><div class="n">M4 · 16 GB</div><h3>MacBook Pro 14" (M4, 2024)</h3><p>10-core CPU, 10-core GPU, 16 GB base, with a fan for sustained work. Expect Mac mini speeds.</p></div>
-      <div class="card"><div class="n">M4 · 16 GB</div><h3>iMac 24" (M4, 2024)</h3><p>16 GB base on every configuration, 8- or 10-core GPU.</p></div>
-      <div class="card"><div class="n">24 GB OR MORE</div><h3>M4 Pro and M4 Max Macs</h3><p>Mac mini M4 Pro, MacBook Pro M4 Pro/Max, and any M4 Mac ordered with 24 GB or more get the 256K-context build: 42.5 tok/s on a 24 GB M4 Pro.</p></div>
-      <div class="card"><div class="n">NUEMAC TURBO · 64 GB STUDIO</div><h3>M4 Max (40-core GPU)</h3><p>Runs <b>Qwen4-35B-A3B</b> at <b>131.0 tok/s</b> solo (<b>270.2 tok/s</b> w/ DFlash2), <b>1M native context</b>, up to <b>32 concurrent agents</b> (<b>456.1 tok/s</b> total), <b>2.55M–2.76M</b> GPU KV pool, and <b>0.095 s</b> TTFT. <a href="#studio64">Numbers</a></p></div>
-      <div class="card"><div class="n">16 GB, OTHER CHIPS</div><h3>M1, M2, M3 and newer with 16 GB</h3><p>Should install and run the same build; we have not measured them. Run <code>nuemac bench</code> for your own numbers.</p></div>
+
+    <div class="wrap launch-dock" id="install">
+      <div class="cli-dock">
+        <div class="cli-dock-head">
+          <div class="cli-mode-tabs" role="tablist" aria-label="Install command">
+            <button class="cli-tab" type="button" role="tab" id="cli-human" data-cli="human" aria-selected="true">You</button>
+            <button class="cli-tab" type="button" role="tab" id="cli-agent" data-cli="agent" aria-selected="false">An agent</button>
+          </div>
+          <a class="cli-agents-link" href="https://github.com/TechGuardCoders/nuemac/blob/main/AGENTS.md">AGENTS.md ↗</a>
+        </div>
+        <div class="cli-command-bar">
+          <span class="cli-prompt" aria-hidden="true">$</span>
+          <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/main/install.sh | bash</code>
+          <button class="copy-btn" type="button" data-copy="install-cmd">Copy</button>
+        </div>
+      </div>
+      <a class="dock-callout" href="#console">
+        <div>
+          <div class="kicker">Nuemac Turbo</div>
+          <strong>64 GB Mac Studio <span aria-hidden="true">→</span></strong>
+          <p>131 tok/s solo. 270 with DFlash2. 32 agents at 456 tok/s. 1M context.</p>
+        </div>
+      </a>
     </div>
-    <p class="note">Every M4 reads memory at the same 120 GB/s, and decode speed follows memory, so 8-core-GPU models should decode close to the Mac mini; prompt reading scales with GPU cores and will be slower on them. All of these need the GPU memory limit raised to 14.5 GB (the installer does it with your OK) and want big apps closed while the model runs. iPads with M4 run iPadOS, which Nuemac does not support.</p>
+  </section>
+
+  <section class="tier-ribbon" aria-label="Hardware tiers">
+    <div class="wrap tier-ribbon-inner">
+      <div class="ribbon-item">
+        <div><small>16 GB M4</small><strong>Mac mini · Air · Pro</strong></div>
+        <span class="ribbon-badge">27.1 tok/s</span>
+      </div>
+      <div class="ribbon-item">
+        <div><small>24 GB M4 Pro</small><strong>8 agents · 256K</strong></div>
+        <span class="ribbon-badge">71.5 tok/s</span>
+      </div>
+      <div class="ribbon-item">
+        <div><small>64 GB M4 Max</small><strong>Studio · 1M context</strong></div>
+        <span class="ribbon-badge green">456 tok/s</span>
+      </div>
+      <div class="ribbon-item">
+        <div><small>Every tier</small><strong>Loopback · $0 / token</strong></div>
+        <span class="ribbon-badge">12/12 QA</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="chapter chapter-concrete" id="measured">
+    <div class="wrap">
+      <div class="chapter-head">
+        <div>
+          <div class="chapter-tag">Inference, measured</div>
+          <h2>Named Macs.<br>Named models.</h2>
+        </div>
+        <p class="chapter-lead">Every figure is a run on the machine under it. Pick a receipt. The raw JSON sits in the repo next to the write-up.</p>
+      </div>
+
+      <div class="record-stage">
+        <div class="record-top">
+          <span>Recorded performance</span>
+          <a class="record-source" id="record-source" href="https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-08-qwen4-studio-turbo/README.md">Studio Turbo report ↗</a>
+        </div>
+        <div class="record-body" id="record-panel" role="tabpanel" aria-labelledby="record-solo">
+          <div class="record-value-box">
+            <span class="record-number" id="record-value">131.0</span>
+            <span class="record-unit" id="record-unit">tokens per second</span>
+          </div>
+          <div class="record-details">
+            <h3 id="record-title">Qwen4-35B-A3B, one user</h3>
+            <p class="record-hardware" id="record-machine">Mac Studio M4 Max · 64 GB · 40-core GPU</p>
+            <p class="record-desc" id="record-desc">Default MTP decode on the oQ4e checkpoint, K8V4 cache, oMLX 0.8.5. Opt-in DFlash2 on code reaches 270.2 tok/s at one stream.</p>
+            <div class="record-pills" id="record-pills">
+              <span class="record-pill">1,048,576 ctx</span>
+              <span class="record-pill">KL 0.00168</span>
+              <span class="record-pill">12/12 QA</span>
+            </div>
+          </div>
+        </div>
+        <div class="record-tabs" role="tablist" aria-label="Recorded runs">
+          <button class="record-tab" id="record-solo" type="button" role="tab" data-record="solo" aria-selected="true" aria-controls="record-panel"><span class="rt-label">Solo decode</span><strong>131<small>tok/s</small></strong><em>Qwen4 · Mac Studio 64 GB</em></button>
+          <button class="record-tab" id="record-code" type="button" role="tab" data-record="code" aria-selected="false" tabindex="-1" aria-controls="record-panel"><span class="rt-label">DFlash2 code</span><strong>270<small>tok/s</small></strong><em>One stream · opt-in draft</em></button>
+          <button class="record-tab" id="record-fleet" type="button" role="tab" data-record="fleet" aria-selected="false" tabindex="-1" aria-controls="record-panel"><span class="rt-label">32 agents</span><strong>456<small>tok/s</small></strong><em>Aggregate · one Studio</em></button>
+          <button class="record-tab" id="record-ttft" type="button" role="tab" data-record="ttft" aria-selected="false" tabindex="-1" aria-controls="record-panel"><span class="rt-label">Next turn</span><strong>0.095<small>s</small></strong><em>6 agents · prefix cache</em></button>
+          <button class="record-tab" id="record-mini" type="button" role="tab" data-record="mini" aria-selected="false" tabindex="-1" aria-controls="record-panel"><span class="rt-label">16 GB mini</span><strong>27.1<small>tok/s</small></strong><em>Inkling 2 Mini · TG quant</em></button>
+        </div>
+      </div>
+      <div class="record-foot">
+        <p>Same method inside a comparison. Different machines are not a leaderboard against each other.</p>
+        <a href="https://github.com/TechGuardCoders/nuemac/tree/main/results">All receipts ↗</a>
+      </div>
+    </div>
+  </section>
+
+  <section class="chapter chapter-void" id="console">
+    <div class="wrap">
+      <div class="chapter-head">
+        <div>
+          <div class="chapter-tag">Studio console</div>
+          <h2>One Mac.<br>A floor of agents.</h2>
+        </div>
+        <p class="chapter-lead">Pick the Mac and the lane count. The pads, the memory bar, and the command follow the published Turbo sweeps. This is a readout of those runs, not a live server.</p>
+      </div>
+
+      <div class="console-shell">
+        <div class="console-topbar">
+          <div class="mac-selector" role="tablist" aria-label="Mac">
+            <button class="mac-pill" type="button" role="tab" data-mac="m4" aria-selected="false">16 GB <span class="mp-chip">M4</span></button>
+            <button class="mac-pill" type="button" role="tab" data-mac="pro" aria-selected="false">24 GB <span class="mp-chip">M4 Pro</span></button>
+            <button class="mac-pill" type="button" role="tab" data-mac="studio" aria-selected="true">64 GB <span class="mp-chip">Studio</span></button>
+          </div>
+          <div class="console-flags">
+            <button class="toggle-chip" id="dflash-toggle" type="button" aria-pressed="false" disabled>
+              <span class="led" aria-hidden="true"></span> DFlash2
+            </button>
+            <span class="ribbon-badge" id="console-model">qwen4-35b-a3b</span>
+          </div>
+        </div>
+        <div class="console-body">
+          <div class="console-left">
+            <div class="console-section-label"><span>Active lanes</span><b id="lane-readout">32 / 32</b></div>
+            <div class="lane-steps" id="lane-steps" role="group" aria-label="Concurrent agents"></div>
+            <div class="pad-matrix" id="pad-matrix" aria-hidden="true"></div>
+            <div class="mem-meter">
+              <div class="console-section-label"><span>Published memory split</span><b id="mem-total">64 GB</b></div>
+              <div class="mem-bar" id="mem-bar" role="img" aria-label="Weights, KV cache, and free memory">
+                <i class="mem-seg weights" id="seg-weights"></i>
+                <i class="mem-seg kv" id="seg-kv"></i>
+                <i class="mem-seg state" id="seg-state"></i>
+                <i class="mem-seg free" id="seg-free"></i>
+              </div>
+              <div class="mem-legend">
+                <span><i style="background:#d8deda"></i> Weights <b id="leg-weights">32 GB</b></span>
+                <span><i style="background:#2dff6a"></i> KV pool <b id="leg-kv">23.1 GB</b></span>
+                <span><i style="background:#5a6661"></i> GDN state <b id="leg-state">1.9 GB</b></span>
+                <span><i style="background:#14181a;border:1px solid #3a4440"></i> Free <b id="leg-free">7 GB</b></span>
+              </div>
+            </div>
+          </div>
+          <div class="console-right">
+            <div class="console-kpis">
+              <div class="ckpi highlight">
+                <span class="ckpi-label">Aggregate decode</span>
+                <span class="ckpi-val" id="kpi-agg">456.1</span>
+                <span class="ckpi-sub" id="kpi-agg-sub">tok/s across 32 agents</span>
+              </div>
+              <div class="ckpi">
+                <span class="ckpi-label">Per agent</span>
+                <span class="ckpi-val" id="kpi-per">14.3</span>
+                <span class="ckpi-sub">tok/s average</span>
+              </div>
+              <div class="ckpi">
+                <span class="ckpi-label">Burst TTFT p95</span>
+                <span class="ckpi-val" id="kpi-ttft">5.64s</span>
+                <span class="ckpi-sub" id="kpi-ttft-sub">32 agents starting together</span>
+              </div>
+              <div class="ckpi">
+                <span class="ckpi-label">Context</span>
+                <span class="ckpi-val" id="kpi-ctx">1M</span>
+                <span class="ckpi-sub" id="kpi-ctx-sub">native max position</span>
+              </div>
+            </div>
+            <div class="console-cmd-box">
+              <div class="console-cmd-head"><span id="cmd-caption">64 GB Mac Studio · wired limit 60 GB</span><button class="copy-btn" type="button" data-copy="console-cmd">Copy</button></div>
+              <pre class="console-cmd-code" id="console-cmd"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="console-compat">
+        <article class="compat-card"><div class="tag">16 GB</div><h3>Text and images</h3><p>Inkling 2 Mini, Tech Guard quant. 96K context. Vision tower loads per image, then drops, so long text keeps its speed.</p></article>
+        <article class="compat-card"><div class="tag">24 GB</div><h3>Eight lanes, 256K</h3><p>M4 Pro. 0.44 s to the next turn. A shared-prefix burst of four agents starts in 2.23 s instead of 59.9 s.</p></article>
+        <article class="compat-card"><div class="tag">64 GB</div><h3>Thirty-two lanes, 1M</h3><p>Qwen4-35B-A3B. A 520,452-token needle passes at 47.88 GiB peak, with 10.7 GiB still free.</p></article>
+      </div>
+    </div>
+  </section>
+
+  <section class="chapter chapter-obsidian" id="engine">
+    <div class="wrap">
+      <div class="chapter-head">
+        <div>
+          <div class="chapter-tag">The engine</div>
+          <h2>One stream.<br>Less work per token.</h2>
+        </div>
+        <p class="chapter-lead">General engines carry every model with one set of machinery. Nuemac writes the cache and the kernel for the model on the Mac it targets.</p>
+      </div>
+      <div class="story-grid">
+        <div class="story-rail" role="tablist" aria-label="Engine walkthrough">
+          <button class="story-tab" type="button" role="tab" id="story-kv" data-scene="kv" aria-selected="true" aria-controls="story-panel">
+            <span class="st-num">01</span>
+            <strong>K8V4 cache</strong>
+            <span>Keep the bytes that move the answer.</span>
+          </button>
+          <button class="story-tab" type="button" role="tab" id="story-prefix" data-scene="prefix" aria-selected="false" tabindex="-1" aria-controls="story-panel">
+            <span class="st-num">02</span>
+            <strong>Shared prefix</strong>
+            <span>One system prompt. Thirty-two readers.</span>
+          </button>
+          <button class="story-tab" type="button" role="tab" id="story-draft" data-scene="draft" aria-selected="false" tabindex="-1" aria-controls="story-panel">
+            <span class="st-num">03</span>
+            <strong>DFlash2</strong>
+            <span>Propose, verify, commit. Opt-in.</span>
+          </button>
+          <a class="story-repo-link" href="https://github.com/TechGuardCoders/nuemac/blob/main/docs/recipes/qwen4-35b-a3b.md">Read the recipe <span aria-hidden="true">↗</span></a>
+        </div>
+        <div class="story-panel" id="story-panel" role="tabpanel" aria-labelledby="story-kv">
+          <div class="compute-scene" data-compute-scene></div>
+          <div class="story-explanation">
+            <div>
+              <h3 id="story-title">History only where the model reads it.</h3>
+              <p id="story-copy">Inkling makes 48 attention passes a token. Forty of them look back 1,024 tokens. Nuemac keeps full history for the eight that need it, keys at 8 bits and values at 4. On Qwen4 that layout is 8.75 KiB per token, and the top token still matches BF16.</p>
+            </div>
+            <div class="story-stat-badge" id="story-stat"><b>−40%</b><span>KV bytes vs K8V8<br>on the 64 GB Studio</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="manifesto-hero" style="margin-top:28px">
+        <div class="manifesto-stat"><s>32 GB</s><span class="g">16 GB</span></div>
+        <p>The Inkling 2 Mini card asks for 32 GB. Nuemac runs the Tech Guard quant on a base <strong>16 GB Mac mini</strong> with a <strong>96K</strong> context, images, and four users at once. <strong>94.2%</strong> next-token agreement with the full model. <strong>12/12</strong> known-answer questions.</p>
+      </div>
+      <div class="cards-grid-2">
+        <article class="tech-card"><div class="card-idx">Kernel</div><h3>A kernel for this layout</h3><p>Plain MLX ops read the 8-bit cache at about 23 GB/s. The split-K Metal kernel written for Inkling’s bias and sink reads it at about 84 GB/s. At 96K that is 20 ms a token instead of 73.</p></article>
+        <article class="tech-card"><div class="card-idx">Prefix</div><h3>The next turn is already warm</h3><p>Agents resend the whole conversation. Nuemac keeps it. On the Studio, six agents on a 4.5K context start the next turn in <strong>0.095 s</strong> instead of 6.35 s. Idle prefixes spill to NVMe and come back after a restart.</p></article>
+        <article class="tech-card"><div class="card-idx">Quality</div><h3>Speed after the answers hold</h3><p>Twelve known-answer questions, a planted fact, KL against BF16, and an A/B for every kernel change. A kernel that won alone and lost on short prompts only switches on above 12K tokens. The misses are published next to the wins.</p></article>
+        <article class="tech-card"><div class="card-idx">Privacy</div><h3>Private because it cannot leave</h3><p>The server binds <code>127.0.0.1</code>. Weights download once, at install. No account, no telemetry, no per-token bill. The Mac on the desk is the API.</p></article>
+      </div>
+    </div>
+  </section>
+
+  <section class="chapter chapter-concrete" id="benchmarks">
+    <div class="wrap">
+      <div class="chapter-head">
+        <div>
+          <div class="chapter-tag">Receipts</div>
+          <h2>The same Mac,<br>the other engines.</h2>
+        </div>
+        <p class="chapter-lead">Where another engine is faster, the table says so. Nuemac’s lead is long context on 16 GB, file rewrites, and agents that do not reread the prompt.</p>
+      </div>
+      <div class="bench-tabs" role="tablist" aria-label="Comparison">
+        <button class="bench-tab" type="button" role="tab" data-bench="mini" aria-selected="true">16 GB vs llama.cpp</button>
+        <button class="bench-tab" type="button" role="tab" data-bench="mlx" aria-selected="false">24 GB vs mlx-serve</button>
+        <button class="bench-tab" type="button" role="tab" data-bench="studio" aria-selected="false">Studio concurrency</button>
+      </div>
+
+      <div class="bench-panel" data-bench-panel="mini">
+        <div class="bench-summary">
+          <div>
+            <h3>Inkling 2 Mini on a 16 GB M4 Mac mini</h3>
+            <p>96K context on every build. <span class="mono">nuemac bench --depth 32768</span>. Server timings, 21 Nov 2026. Nuemac column is 0.4.0 on the oQ2.5e weights; the Tech Guard quant that ships today scores 27.1 tok/s and 94.2% agreement.</p>
+          </div>
+          <a class="bench-receipt-link" href="https://github.com/TechGuardCoders/nuemac/tree/main/results">results/ ↗</a>
+        </div>
+        <div class="bar-metrics" id="bars-mini"></div>
+        <div class="cmp-wrap">
+          <table class="cmp">
+            <thead><tr><th>16 GB M4 Mac mini</th><th>Stock MLX port</th><th>llama.cpp</th><th class="us">Nuemac</th></tr></thead>
+            <tbody>
+              <tr><td>Longest context that fits</td><td>~7K tokens</td><td>96K</td><td class="us">96K</td></tr>
+              <tr><td>Decode, short prompt</td><td>24.8 tok/s</td><td>17.3 tok/s</td><td class="us">25.9 tok/s</td></tr>
+              <tr><td>Prompt reading</td><td>~188 tok/s</td><td>68 tok/s</td><td class="us">191 tok/s</td></tr>
+              <tr><td>94K prompt, first word</td><td>doesn’t fit</td><td>42.6 min</td><td class="us">11.8 min</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="bench-note">At a 94K prompt Nuemac answers in 11.8 min and decodes at 13.7 tok/s. llama.cpp takes 42.6 min and decodes at 11.2. All three found a fact planted at 32K.</p>
+      </div>
+
+      <div class="bench-panel" data-bench-panel="mlx" hidden>
+        <div class="bench-summary">
+          <div>
+            <h3>Against mlx-serve on a 24 GB M4 Pro</h3>
+            <p>Same oQ3e weights, drafter off on mlx-serve because that was faster on this Mac. 23 Nov 2026. mlx-serve leads single-stream decode. Nuemac leads the agent session and the file rewrite.</p>
+          </div>
+          <a class="bench-receipt-link" href="https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-11-23-nuemac-0.7.0-images-agents-vs-mlx-serve.json">JSON ↗</a>
+        </div>
+        <div class="bar-metrics" id="bars-mlx"></div>
+        <div class="cmp-wrap">
+          <table class="cmp">
+            <thead><tr><th>M4 Pro 24 GB</th><th>mlx-serve</th><th class="us">Nuemac</th></tr></thead>
+            <tbody>
+              <tr><td>Decode, one request</td><td><b>47.7 tok/s</b> · faster</td><td class="us">42.5 tok/s</td></tr>
+              <tr><td>4 requests, total</td><td><b>70.4 tok/s</b> · faster</td><td class="us">61.5 tok/s</td></tr>
+              <tr><td>Prompt reading, 24K</td><td><b>369 tok/s</b> · faster</td><td class="us">325 tok/s</td></tr>
+              <tr><td>Rewriting a 240-line file</td><td>43.7 tok/s</td><td class="us">69.4 tok/s</td></tr>
+              <tr><td>Six-turn agent session</td><td>195 s</td><td class="us">52 s</td></tr>
+              <tr><td>Agreement with the released model</td><td>94.6%</td><td class="us">94.5%</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="bench-note">The two engines pick the same next token 98.8% of the time. Turbo on this Mac later reaches 71.5 tok/s total at 8 agents, past mlx-serve’s 70.4 at its 4-lane cap. Quality on that build: 12/12, KL 0.00053, 100% top-1 vs BF16.</p>
+      </div>
+
+      <div class="bench-panel" data-bench-panel="studio" hidden>
+        <div class="bench-summary">
+          <div>
+            <h3>One 64 GB Mac Studio, 1 to 32 agents</h3>
+            <p>Qwen4-35B-A3B oQ4e, K8V4, 400-token replies, median of two runs. 8 Dec 2026. Baseline 0.7.4 stopped at 16 lanes and 256K.</p>
+          </div>
+          <a class="bench-receipt-link" href="https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-08-qwen4-studio-turbo/README.md">Report ↗</a>
+        </div>
+        <div class="bar-metrics" id="bars-studio"></div>
+        <div class="cmp-wrap">
+          <table class="cmp">
+            <thead><tr><th>Agents</th><th>Aggregate</th><th>Each</th><th>TTFT p95</th><th class="us">Unique GPU KV</th></tr></thead>
+            <tbody>
+              <tr><td>1</td><td class="us">131.0 <em>/ 270.2 DFlash2</em></td><td>131.0</td><td>0.09 s</td><td class="us">~2.76M</td></tr>
+              <tr><td>4</td><td class="us">251.8</td><td>63.0</td><td>0.59 s</td><td class="us">~2.74M</td></tr>
+              <tr><td>8</td><td class="us">345.0</td><td>43.1</td><td>1.29 s</td><td class="us">~2.71M</td></tr>
+              <tr><td>16</td><td class="us">413.4</td><td>25.8</td><td>2.76 s</td><td class="us">~2.66M</td></tr>
+              <tr><td>32</td><td class="us">456.1</td><td>14.3</td><td>5.64 s</td><td class="us">~2.55M</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="bench-note">Shared prefixes shrink the pool 3.3×: 32 lanes × 6K shared tokens use 518.8 MiB instead of 1,720.3 MiB. Cold NVMe restore of a 4K prefix is 0.90 s. Tool calls 17/18, 9/9 native.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="chapter chapter-void" id="use">
+    <div class="wrap">
+      <div class="chapter-head">
+        <div>
+          <div class="chapter-tag">Use it</div>
+          <h2>An OpenAI API<br>on the loopback.</h2>
+        </div>
+        <p class="chapter-lead">Any client that speaks <span class="mono">/v1/chat/completions</span>. The key can be anything. Streaming, tools, and <span class="mono">reasoning_effort</span> are on. Images go in as <span class="mono">image_url</span> parts on Inkling.</p>
+      </div>
+      <div class="api-deck">
+        <div class="terminal-window">
+          <div class="term-chrome">
+            <div class="term-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+            <div class="api-tabs" role="tablist" aria-label="Request">
+              <button class="api-tab" type="button" role="tab" data-api="chat" aria-selected="true">Chat</button>
+              <button class="api-tab" type="button" role="tab" data-api="stream" aria-selected="false">Stream</button>
+              <button class="api-tab" type="button" role="tab" data-api="tools" aria-selected="false">Tools</button>
+              <button class="api-tab" type="button" role="tab" data-api="image" aria-selected="false">Image</button>
+            </div>
+          </div>
+          <div class="term-body"><pre id="api-pre"></pre></div>
+          <div class="term-foot">
+            <span>127.0.0.1:8080 · model id follows the install</span>
+            <button class="copy-btn" type="button" data-copy="api-pre">Copy</button>
+          </div>
+        </div>
+        <div class="sim-output-panel">
+          <div class="sim-head">
+            <span class="sim-endpoint"><span class="live-dot" aria-hidden="true"></span> playback · not a network call</span>
+            <button class="sim-run-btn" id="sim-run" type="button">Run stream</button>
+          </div>
+          <div class="sim-stream" id="sim-stream" aria-live="polite">Press run. Tokens play back at a readable pace. The counter underneath is the measured rate for the Mac selected above.</div>
+          <div class="sim-telemetry">
+            <div class="sim-metric"><small>Measured</small><b class="green" id="sim-rate">131 tok/s</b></div>
+            <div class="sim-metric"><small>Played</small><b id="sim-played">0 tok</b></div>
+            <div class="sim-metric"><small>Endpoint</small><b>loopback</b></div>
+          </div>
+        </div>
+      </div>
+
+      <figure class="infographic-frame">
+        <img src="assets/infographic-turbo.png" alt="Nuemac Turbo across 16 GB, 24 GB, and 64 GB Apple Silicon: solo speed, concurrent agents, context, and KV pool." width="1600" height="960">
+        <figcaption class="infographic-cap">
+          <span>Turbo card · 16 GB, 24 GB, 64 GB · December 2026</span>
+          <a href="assets/infographic-turbo.png">Open the card ↗</a>
+        </figcaption>
+      </figure>
+
+      <div class="cards-grid-3" style="margin-top:28px">
+        <article class="tech-card"><div class="card-idx">01</div><h3>Checks the Mac</h3><p>Apple Silicon, macOS 14 or newer, 16 GB, enough disk. <code>--dry-run</code> prints the plan and stops.</p></article>
+        <article class="tech-card"><div class="card-idx">02</div><h3>Pinned downloads</h3><p>oMLX from Homebrew, Nuemac from GitHub, weights from Hugging Face at a fixed revision. Every file is checked against its SHA-256.</p></article>
+        <article class="tech-card"><div class="card-idx">03</div><h3>Room for the GPU</h3><p>macOS caps GPU wired memory. The installer asks before raising it: 14.5 GB on 16 GB Macs, 19.3 GB on 24 GB, 60 GB on the Studio.</p></article>
+        <article class="tech-card"><div class="card-idx">04</div><h3>A login service</h3><p>OpenAI-compatible API on port 8080, started at login, restarted if it exits. <code>nuemac status</code>, <code>bench</code>, <code>logs</code>, <code>stop</code>.</p></article>
+        <article class="tech-card"><div class="card-idx">05</div><h3>Twelve questions</h3><p>A quality gate before you trust a speed. A fast model that answers nonsense is the usual failure, and the installer looks for it.</p></article>
+        <article class="tech-card"><div class="card-idx">06</div><h3>Your own bench</h3><p><code>nuemac bench</code> on the Mac in front of you. <code>--depth 32768</code> plants a needle. Numbers here will not match a different chip.</p></article>
+      </div>
+    </div>
+  </section>
+
+  <section class="chapter chapter-obsidian" id="credits">
+    <div class="wrap">
+      <div class="chapter-head">
+        <div>
+          <div class="chapter-tag">Built on</div>
+          <h2>A thin layer<br>over other people’s work.</h2>
+        </div>
+        <p class="chapter-lead">Nuemac’s engine, kernels, and docs are Apache-2.0. Models and dependencies keep their own licenses. Full notices are in the repo.</p>
+      </div>
+      <div class="credits-pills">
+        <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini">Thinking Machines · Inkling 2 Mini</a>
+        <a href="https://github.com/jundot/omlx">jundot · oMLX</a>
+        <a href="https://github.com/ml-explore/mlx">Apple · MLX</a>
+        <a href="https://huggingface.co/Techguardai/Inkling-2-Mini-TG-MLX">Tech Guard quant</a>
+        <a href="https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp">mlx-community · Qwen4</a>
+        <a href="https://github.com/ddalcu/mlx-serve">David Dalcu · mlx-serve</a>
+        <a href="https://github.com/ashhart/TensorFold">TensorFold</a>
+        <a href="https://github.com/ggml-org/llama.cpp">ggml · llama.cpp</a>
+        <a href="https://huggingface.co/Qwen">Qwen</a>
+        <a href="https://github.com/TechGuardCoders/nuemac/blob/main/NOTICE">NOTICE</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-grid">
+    <div class="footer-left">
+      <a class="brand-primary" href="#top">Nuemac<span class="brand-dot">.</span></a>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="#measured">Measured</a>
+        <a href="#console">Console</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="https://github.com/TechGuardCoders/nuemac">GitHub</a>
+        <a href="https://github.com/TechGuardCoders/nuemac/blob/main/docs/supported-models.md">Models</a>
+        <a href="https://github.com/TechGuardCoders/nuemac/blob/main/docs/recipes/qwen4-35b-a3b.md">Turbo recipe</a>
+      </nav>
+      <p class="footer-meta">Apache-2.0 · measured Nov 2026 (Inkling) and 8 Dec 2026 (Turbo) · run nuemac bench on your Mac</p>
+    </div>
+    <div class="footer-right">
+      <a href="https://github.com/TechGuardCoders"><img src="assets/techguard-wordmark.png" alt="Tech Guard"></a>
+    </div>
   </div>
-</section>
+</footer>
 
-<section id="studio64">
-  <div class="wrap">
-    <div class="eyebrow">Nuemac Turbo · Single 64 GB Mac Studio M4 Max · Fast solo, built to win on concurrency</div>
-    <h2>Nuemac Turbo: 131 tok/s solo. 456 tok/s at 32 agents. 1M context.</h2>
-    <p class="intro">Have a <b>64 GB Mac Studio M4 Max (40-core GPU)</b>? <b>Nuemac Turbo</b> gives you <b>131.0 tok/s</b> single-user decode out of the box (up to <b>270.2 tok/s</b> on code with opt-in <code>--draft dflash2</code>) — and is built to dominate what actually bottlenecks teams and multi-agent workflows: <b>high concurrency</b>. Where most MLX and speculative servers top out at 1&ndash;8 lanes, one 64 GB Mac Studio running Nuemac Turbo serves <b>up to 32 simultaneous agents</b> with a <b>23.13 GiB live shared GPU KV pool</b>, <b>1,048,576-token native context</b>, and a <b>32+ GiB NVMe prefix cache</b> that survives restarts.</p>
-    <div class="why-hero">
-      <div class="mem">131<small style="font-size:20px;color:var(--muted);margin:0 10px 0 4px">solo</small>&middot;<small style="font-size:20px;color:var(--muted);margin-left:10px"></small>456<small style="font-size:20px;color:var(--muted);margin-left:4px">tok/s @ 32</small></div>
-      <p><b>One 64 GB Mac Studio M4 Max</b> (<code>Qwen4-35B-A3B-oQ4e-mtp</code>, <code>K8V4</code> at <code>8.75 KiB/tok</code>): <b>131.0 tok/s</b> single-user (<b>270.2 tok/s</b> w/ opt-in DFlash2), <b>456.1 tok/s</b> across <b>32 simultaneous agents</b>, <b>0.095 s</b> multi-turn TTFT (66.8&times; faster), <b>520,452-token</b> needle recall verified at <b>47.88 GiB</b> peak RAM (10.7 GiB headroom left), and <b>KL 0.00168</b> (100% top-1 vs BF16, 12/12 QA).</p>
-    </div>
-    <div class="cmp-wrap">
-      <table class="cmp">
-        <thead><tr><th>Concurrent agents (1&times; 64 GB M4 Max)</th><th>Aggregate decode</th><th>Avg / agent</th><th>Burst TTFT p95</th><th class="us">Live GPU KV pool (unique)</th><th>Avg unique ctx / agent</th></tr></thead>
-        <tbody>
-          <tr><td>1 agent</td><td class="us">131.0 tok/s <span style="font-weight:400;color:var(--muted)">(270.2 w/ DFlash2)</span></td><td>131.0 tok/s</td><td>0.09 s</td><td class="us">~2.76M tokens</td><td>up to 1,048,576</td></tr>
-          <tr><td>4 agents</td><td class="us">251.8 tok/s <span style="font-weight:400;color:var(--muted)">(265.4 w/ DFlash2)</span></td><td>63.0 tok/s</td><td>0.59 s</td><td class="us">~2.74M tokens</td><td>~685K / agent</td></tr>
-          <tr><td>8 agents</td><td class="us">345.0 tok/s</td><td>43.1 tok/s</td><td>1.29 s</td><td class="us">~2.71M tokens</td><td>~339K / agent</td></tr>
-          <tr><td>16 agents</td><td class="us">413.4 tok/s</td><td>25.8 tok/s</td><td>2.76 s</td><td class="us">~2.66M tokens</td><td>~166K / agent</td></tr>
-          <tr><td>24 agents</td><td class="us">433.8 tok/s</td><td>18.1 tok/s</td><td>4.19 s</td><td class="us">~2.60M tokens</td><td>~108K / agent</td></tr>
-          <tr><td><b>32 agents</b></td><td class="us">456.1 tok/s</td><td>14.3 tok/s</td><td>5.64 s</td><td class="us">~2.55M tokens</td><td>~80K / agent (95K&ndash;140K+ shared)</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <div class="findings">
-      <div class="card"><h3>66.8&times; faster next-turn TTFT</h3><p>With 6 concurrent 4.5K-token agents, Turn 2 starts in <b>0.095 s</b> p50 (0.104 s max, 99.6% cache hit) vs 6.35 s re-prefilling. When 8 agents burst together on a shared 3.2K prompt, TTFT p95 drops from <b>42.05 s to 6.49 s</b> (5.12&times; burst throughput).</p></div>
-      <div class="card"><h3>Zero-copy shared KV + 32 GiB NVMe</h3><p>Shared system prompts, tool schemas, and repo prefixes are stored <b>once</b> in GPU RAM (32 lanes &times; 6K shared tokens use <b>518.8 MiB vs 1,720.3 MiB</b>, 3.3&times; smaller). Idle conversations spill to <code>.safetensors</code> on NVMe and restore after cold restarts in <b>0.90 s</b>.</p></div>
-      <div class="card"><h3>Native 1M context, 520K needle verified</h3><p>Direct quantized sparse QSA prefill eliminates full-cache BF16 dequantization spikes. A <b>520,452-token</b> needle recall passes at <b>992.4 tok/s</b> using <b>47.88 GiB / 58.6 GiB</b> peak GPU memory (10.7 GiB headroom remaining).</p></div>
-      <div class="card"><h3>Zero quality loss + opt-in DFlash2</h3><p><code>K8V4</code> + compacted indexer scores <b>KL 0.00168</b> (100.0% top-1 vs BF16 at 6K), <b>12/12 QA</b>, and <b>17/18</b> tool calls (9/9 native). Want peak single-user code speed too? Add <code>--draft dflash2</code> for <b>270.2 tok/s</b> (1.77&times;) at 1 stream.</p></div>
-    </div>
-    <pre style="margin-top:24px"><span class="c"># Single 64 GB Mac Studio M4 Max (iogpu.wired_limit_mb=60000, oMLX 0.8.5)</span>
-cd engine
-~/.nuemac/venv/bin/python -I server.py \
-  --model ~/.nuemac/models/Qwen4-35B-A3B-oQ4e-mtp --alias qwen4-35b-a3b \
-  --port 8080 --ctx 1048576 --slots 32 --kv-bits 4 \
-  --prefix-cache-dir ~/.nuemac/prefix-cache --prefix-cache-gb 32 --expect-omlx 0.8.5</pre>
-    <p class="note">Every number above was measured on a single 64 GB Mac Studio M4 Max (40-core GPU, macOS 27.2.1, oMLX 0.8.5). Raw JSON &amp; full report: <a href="https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-08-qwen4-studio-turbo/README.md">Studio Turbo report</a> &middot; <a href="https://github.com/TechGuardCoders/nuemac/blob/main/docs/recipes/qwen4-35b-a3b.md">Qwen4 recipe</a> &middot; <a href="https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-08-qwen4-dflash2/README.md">DFlash2 report</a>.</p>
-  </div>
-</section>
-
-<section id="why">
-  <div class="wrap">
-    <h2>Not another general-purpose engine</h2>
-    <p class="intro">llama.cpp, mlx-lm and oMLX run thousands of models with one shared set of machinery. That breadth is their strength, and it leaves memory and speed unused for any one model on a small machine. Nuemac gives each supported model its own cache layout, kernels and weight trims, designed from its architecture and measured on the Mac it targets. For Inkling 2 Mini, Thinking Machines' 26.4B-parameter looped mixture of experts, that took a day from release.</p>
-    <div class="why-hero">
-      <div class="mem"><s>32 GB</s>16 GB</div>
-      <p>The model card asks for Apple silicon with 32 GB or more. Nuemac runs it on a base 16 GB Mac mini with a 96K-token context, and 10-13% of memory still free under load.</p>
-    </div>
-    <div class="cmp-wrap">
-      <table class="cmp">
-        <thead><tr><th>16 GB M4 Mac mini</th><th>Stock MLX port</th><th>llama.cpp</th><th class="us">Nuemac</th></tr></thead>
-        <tbody>
-          <tr><td>Longest context that fits</td><td>~7K tokens</td><td>96K</td><td class="us">96K</td></tr>
-          <tr><td>Decode, short prompt</td><td>24.8 tok/s</td><td>17.3 tok/s</td><td class="us">25.9 tok/s</td></tr>
-          <tr><td>Prompt reading</td><td>~188 tok/s</td><td>68 tok/s</td><td class="us">191 tok/s</td></tr>
-          <tr><td>94K-token prompt, first word after</td><td>doesn't fit</td><td>42.6 min</td><td class="us">11.8 min</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <div class="findings">
-      <div class="card"><h3>Built around the model's shape</h3><p>Inkling makes 48 attention passes per token, and 40 only ever look back 1,024 tokens. Nuemac keeps full history for the 8 that read it, at 8 bits, and reads it with a Metal kernel written for this exact layout: 20 ms per token at 96K, against 73 ms with plain MLX ops.</p></div>
-      <div class="card"><h3>Measured down to the byte</h3><p>A whole-token profile showed the expert kernels already near the chip's bandwidth. So the last gain came from reading less: bf16 loop controllers instead of fp32 copies, and a 6-bit output head checked at KL 0.0003. +5% decode, same answers.</p></div>
-      <div class="card"><h3>Every number can be checked</h3><p>A quality gate before any speed claim. Token-for-token checks against the reference, and an alternating A/B for every engine change: one kernel that won in isolation lost on short prompts, so it now only switches on above 12K tokens. Raw results and the failed experiments are published.</p></div>
-      <div class="card"><h3>Private by construction</h3><p>The server listens on 127.0.0.1 only and holds no outside connections while serving. Weights are downloaded once at install. No account, no telemetry, no per-token bill. The Mac on your desk becomes the AI.</p></div>
-    </div>
-  </div>
-</section>
-
-<section id="numbers">
-  <div class="wrap">
-    <h2>Inkling 2 Mini: Nuemac against other engines</h2>
-    <p class="intro">Same Mac, 96K context on every build, same benchmark (<code style="font:13px JetBrains Mono,monospace">nuemac bench --depth 32768</code>), run one model at a time with nothing else loaded.
-      Speeds are the server's own timings.</p>
-    <div class="vs">
-      <div class="model"><div class="tag"><span class="swatch" style="background:var(--bar-a)"></span>Nuemac</div>
-        <h3>Inkling 2 Mini · Nuemac</h3><p>8 of 128 experts per token, 3× looped middle layers. mlx-community oQ2.5e, 10.9 GB. Window + 8-bit caches, split-K decode kernel, 6-bit head.</p></div>
-      <div class="model"><div class="tag"><span class="swatch" style="background:var(--bar-c)"></span>Comparison</div>
-        <h3>Inkling 2 Mini · llama.cpp</h3><p>Same model, AtomicChat AD-IQ3_XXS GGUF, 12.6 GB, on upstream llama.cpp b12600 with a q8_0 cache.</p></div>
-      <div class="model"><div class="tag"><span class="swatch" style="background:var(--bar-b)"></span>Comparison</div>
-        <h3>Ternary Bonsai 2 27B</h3><p>A dense 27B model (from Qwen3.8-27B) with ternary weights. PQ2_0, 7.2 GB, on PrismML's llama.cpp fork.</p></div>
-    </div>
-    <div id="metrics"></div>
-    <p class="note">At a nearly full window (a 94K-token prompt) Nuemac answers after 11.8 min and decodes at 13.7 tok/s; llama.cpp takes 42.6 min and decodes at 11.2. All three found a fact planted in a 32K prompt. Raw numbers: <a href="https://github.com/TechGuardCoders/nuemac/tree/main/results">results/</a>. The comparison builds install from <a href="https://github.com/TechGuardCoders/inkling2-mini-mac-recipe">inkling2-mini-mac-recipe</a>.</p>
-  </div>
-</section>
-
-<section id="concurrency">
-  <div class="wrap">
-    <h2>Several users at once (Nuemac Turbo)</h2>
-    <p class="intro">With Nuemac Turbo's batched fused loop-mixer (<code>mix_messages_batch</code>, 2.63&times; faster), <code>K8V4</code> global KV (KL 0.00053, 100% top-1 vs BF16, &minus;23.5% KV bytes), and two-tier RAM + NVMe prefix caching, up to <b>4 agents</b> run together on 16 GB and up to <b>8 agents</b> on 24 GB M4 Pro:</p>
-    <div class="cmp-wrap">
-      <table class="cmp">
-        <thead><tr><th>Short prompts, 200-token replies</th><th>16 GB M4 Mac mini (Turbo)</th><th class="us">24 GB M4 Pro Mac mini (Turbo)</th></tr></thead>
-        <tbody>
-          <tr><td>1 request</td><td>26.4 tok/s</td><td class="us">41.9&ndash;42.5 tok/s</td></tr>
-          <tr><td>2 at once, total</td><td>34.1 tok/s (+15%)</td><td class="us">55.1 tok/s (+17%)</td></tr>
-          <tr><td>4 at once, total</td><td>39.0 tok/s (+10%)</td><td class="us">63.2 tok/s (+12%)</td></tr>
-          <tr><td><b>8 at once, total</b></td><td>&mdash;</td><td class="us">71.5 tok/s (+27% over 0.7.4 max; beats mlx-serve 70.4)</td></tr>
-          <tr><td>4-agent shared 4.1K prompt burst (TTFT p95)</td><td>&mdash;</td><td class="us">2.23 s (26.8&times; vs 59.9 s, 99.5% hit)</td></tr>
-          <tr><td>4-agent multi-turn (3.2K ctx, Turn 2 TTFT)</td><td>&mdash;</td><td class="us">0.44 s (22.2&times; vs 9.80 s, 99.2% hit)</td></tr>
-          <tr><td>Cold-restart NVMe prefix restore (4K + reply)</td><td>&mdash;</td><td class="us">0.68 s TTFT (19.4&times; vs 13.2 s)</td></tr>
-          <tr><td>Quality (QA / KL vs BF16 / 32K needle)</td><td>12/12, KL 0.00053</td><td class="us">12/12, KL 0.00053 (100% top-1), 32K needle PASS</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="note">One request alone also drafts from its context (0.6.0): when a reply repeats something already in the conversation, such as a file being rewritten or edited, the next tokens are read off the earlier copy and checked up to 16 at a time. A 240-line file rewrite on the M4 Pro goes from 40.8 to 66-72 tok/s; prose is unchanged. Details: <a href="https://github.com/TechGuardCoders/nuemac/blob/main/docs/recipes/inkling-2-mini.md#copy-drafting-060">recipe</a>.</p>
-    <p class="note">Why 4 requests give ~1.4&times; and not 4&times;: each one picks its own 8 of 128 experts per layer pass, so 4 together read ~3.7&times; the expert weights of one. Attention is only ~14% of a step; batching it into one kernel launch (adapted from <a href="https://github.com/ddalcu/mlx-serve">mlx-serve</a>, MIT) cut the step 4.5%. Rows in a batch round slightly differently than alone, so greedy text can drift from a solo run, as in other batching servers. Raw numbers: <a href="https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-11-22-nuemac-0.5.0-concurrency.json">results/</a>.</p>
-  </div>
-</section>
-
-<section id="agents">
-  <div class="wrap">
-    <h2>Built for agents, and it reads images</h2>
-    <p class="intro">An agent resends its whole conversation every turn. Nuemac keeps each conversation's cache, and its windowed 8-bit layout is ~17 KB per token against ~192 KB in a stock layout, so there is room to keep it: a new turn reads only the new tokens. Same 24 GB M4 Pro, same weights, a 10.9K-token system prompt and six turns:</p>
-    <div class="cmp-wrap">
-      <table class="cmp">
-        <thead><tr><th>Agent session, M4 Pro 24 GB</th><th>mlx-serve</th><th class="us">Nuemac</th></tr></thead>
-        <tbody>
-          <tr><td>First turn, time to first token</td><td>29.4 s</td><td class="us">32.3 s</td></tr>
-          <tr><td>Each later turn, time to first token</td><td>30.2 s (prompt read again)</td><td class="us">0.5 s (10.9K tokens reused)</td></tr>
-          <tr><td>Six turns in all</td><td>195 s</td><td class="us">52 s</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="note">mlx-serve sizes its prompt cache from what its context reservation leaves; on 24 GB that came to 0-236 MB at a 64K-256K context, too small for these prompts even with <code style="font:13px JetBrains Mono,monospace">--prefix-cache-mem 6GB</code>.</p>
-    <div class="findings">
-      <div class="card"><h3>Images in, same API</h3><p>Send OpenAI-style <code>image_url</code> parts (base64 or http links). Each 40 px block of an image is one prompt token: a 1280&times;720 screenshot is 576. Checked 6/6 on both Macs: an invoice's number and total, colors and positions, counting, the open tickets in a screenshot, a follow-up that reuses the cached image, and a different image that must not.</p></div>
-      <div class="card"><h3>No memory tax on 16 GB</h3><p>The vision tower (8-bit, 325 MiB, cosine 0.997-0.999 against the released weights) loads when an image arrives, in 0.1-0.3 s, and is freed afterwards. Kept loaded, it cut decode at a 94K-token prompt from 15.1 to 12.2 tok/s; loaded per image, text keeps its full speed.</p></div>
-    </div>
-  </div>
-</section>
-
-<section id="vs">
-  <div class="wrap">
-    <h2>Against the fastest MLX engine</h2>
-    <p class="intro"><a href="https://github.com/ddalcu/mlx-serve">mlx-serve</a> is a native MLX server with its own Inkling 2 kernels. Same 24 GB M4 Pro, same oQ3e weights (converted losslessly to its layout), its drafter off (faster on this Mac). Where it wins, we say so.</p>
-    <div class="cmp-wrap">
-      <table class="cmp">
-        <thead><tr><th>M4 Pro 24 GB, same weights</th><th>mlx-serve</th><th class="us">Nuemac</th></tr></thead>
-        <tbody>
-          <tr><td>Decode, one request</td><td><b style="color:#fff">47.7 tok/s</b> &middot; faster</td><td class="us">42.5 tok/s</td></tr>
-          <tr><td>4 requests at once, total</td><td><b style="color:#fff">70.4 tok/s</b> &middot; faster</td><td class="us">61.5 tok/s</td></tr>
-          <tr><td>Prompt reading, 24K tokens</td><td><b style="color:#fff">369 tok/s</b> &middot; faster</td><td class="us">325 tok/s</td></tr>
-          <tr><td>Rewriting a 240-line file</td><td>43.7 tok/s</td><td class="us">69.4 tok/s</td></tr>
-          <tr><td>Six-turn agent session</td><td>195 s</td><td class="us">52 s</td></tr>
-          <tr><td>Agreement with the released model</td><td>94.6%</td><td class="us">94.5%</td></tr>
-          <tr><td>Quality check, tool calls, needle at 24K</td><td>12/12, 6/6, found</td><td class="us">12/12, 6/6, found</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="note">The two engines pick the same next token 98.8% of the time, so the engine costs no accuracy. mlx-serve's decode lead comes from native dispatch and fused kernels, and is on our list. On a 16 GB M4 it could not take a 94K-token prompt and ran four requests one after another. Raw numbers: <a href="https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-11-23-nuemac-0.7.0-images-agents-vs-mlx-serve.json">results/</a>.</p>
-    <h2 style="margin-top:40px">How close to the full model</h2>
-    <p class="intro">Top-1 agreement and KL against the released model's own top-20 log-probabilities, 20 prompts, 10,490 reply tokens, same method for every row.</p>
-    <div class="cmp-wrap">
-      <table class="cmp">
-        <thead><tr><th>Build</th><th>Size</th><th>Top-1 agreement</th><th>KL</th></tr></thead>
-        <tbody>
-          <tr><td>mlx-community oQ2.5e (16 GB download until 0.7.1)</td><td>10.9 GB</td><td>91.1%</td><td>0.099</td></tr>
-          <tr><td class="us"><a href="https://huggingface.co/Techguardai/Inkling-2-Mini-TG-MLX">Tech Guard quant</a> (16 GB download since 0.7.1)</td><td class="us">11.2 GB</td><td class="us">94.2%</td><td class="us">0.041</td></tr>
-          <tr><td>mlx-community oQ3e (24 GB download)</td><td>12.3 GB</td><td>94.4%</td><td>0.040</td></tr>
-          <tr><td>mlx-community oQ4e</td><td>16 GB</td><td>95.6%</td><td>0.024</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="note">The custom build reaches oQ3e's accuracy at a size that runs a 96K context on a 16 GB M4: 27.1 tok/s decode, 37.0 total at 4 requests, 44.7 rewriting, a 94K-token prompt in 712 s with the needle found, images included. Published as <a href="https://huggingface.co/Techguardai/Inkling-2-Mini-TG-MLX">Techguardai/Inkling-2-Mini-TG-MLX</a> (Apache-2.0); the installer picks it on 16 GB Macs.</p>
-  </div>
-</section>
-
-<section id="how">
-  <div class="wrap">
-    <h2>What the installer does</h2>
-    <p class="intro">Each step is in a short shell script you can read before you run it.</p>
-    <div class="grid3">
-      <div class="card"><div class="n">01</div><h3>Checks your Mac</h3><p>Apple Silicon, macOS 14+, 16 GB, enough disk. <code>--dry-run</code> stops here and prints the plan.</p></div>
-      <div class="card"><div class="n">02</div><h3>Fetches pinned builds</h3><p>oMLX from Homebrew, Nuemac from GitHub, and the model from Hugging Face at a fixed revision. Every file is checked against its SHA-256, and downloads resume if they drop.</p></div>
-      <div class="card"><div class="n">03</div><h3>Makes room on the GPU</h3><p>macOS lets the GPU use ~10.7 GB of 16 by default. With your OK it raises that to 14.5 GB, and can keep it after reboot.</p></div>
-      <div class="card"><div class="n">04</div><h3>Starts a local server</h3><p>An OpenAI-compatible API on <code>127.0.0.1:8080</code>, started at login and restarted if it crashes. Loopback only.</p></div>
-      <div class="card"><div class="n">05</div><h3>Checks the answers</h3><p>Twelve known-answer questions before you trust any speed number. A fast model that outputs garbage is the most common failure.</p></div>
-      <div class="card"><div class="n">06</div><h3>Gives you <code>nuemac</code></h3><p><code>status</code>, <code>models</code>, <code>bench</code>, <code>use</code>, <code>logs</code>. New models arrive as families with their own recipes.</p></div>
-    </div>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <h2>Four things we learned on Inkling</h2>
-    <p class="intro">The full log, with every experiment and its control, is in <a href="https://github.com/TechGuardCoders/nuemac/blob/main/docs/recipes/inkling-2-mini.md">the Inkling recipe</a>.</p>
-    <div class="findings">
-      <div class="card"><h3>48 caches where 8 will do</h3><p>Inkling makes 48 layer passes per token, and 40 of them only look back 1,024 tokens. oMLX kept a full-length cache on all 48 (~192 KB per token), so it fit only ~7K tokens. Window caches on those 40 passes give the same output.</p></div>
-      <div class="card"><h3>An 8-bit cache needs its own kernel</h3><p>The 8 global passes store 8-bit keys and values (1.6 GB at 96K). Plain MLX ops read them at ~23 GB/s. A split-K Metal kernel reads them at ~84 GB/s: 20 ms per token at 96K instead of 73.</p></div>
-      <div class="card"><h3>Near the floor, cut bytes</h3><p>A token reads 3.35 GB of weights, and MLX's expert matvecs already run at 79-87 GB/s. So the last gain came from bytes: bf16 instead of fp32 loop controllers, and a 6-bit output head (KL 0.0003). +5% decode.</p></div>
-      <div class="card"><h3>The drafter works, and doesn't help</h3><p>Inkling's own DSpark draft head is accepted 56-76% of the time on MLX. Checking two tokens still costs ~1.8× one step, because they route to nearly twice the experts. On a base M4 it's a wash.</p></div>
-    </div>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <h2>Use it</h2>
-    <p class="intro">Any OpenAI-compatible client works. Point it at the local endpoint.</p>
-<pre><span class="c"># chat with it</span>
-curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
-  "model": "inkling-2-mini",
-  "messages": [{"role": "user", "content": "Explain mixture-of-experts in two sentences."}]
-}'
-
-<span class="c"># measure your own Mac, then try the other model</span>
-nuemac bench
-nuemac bench --depth 32768        <span class="c"># adds a needle at 32K</span>
-nuemac models                     <span class="c"># supported models</span></pre>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <h2>Built on</h2>
-    <p class="intro">This recipe is a thin layer over other people's work. Thank you.</p>
-    <div class="credits">
-      <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini">Thinking Machines · Inkling 2 Mini</a>
-      <a href="https://github.com/jundot/omlx">jundot · oMLX</a>
-      <a href="https://github.com/ml-explore/mlx">Apple · MLX</a>
-      <a href="https://huggingface.co/mlx-community/Inkling-2-Mini-oQ2.5e-mtp">mlx-community · MLX weights</a>
-      <a href="https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF">AtomicChat · GGUF</a>
-      <a href="https://github.com/ggml-org/llama.cpp">ggml-org · llama.cpp</a>
-      <a href="https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf">PrismML · Ternary Bonsai 2</a>
-      <a href="https://github.com/PrismML-Eng/llama.cpp">PrismML · llama.cpp fork</a>
-      <a href="https://huggingface.co/Qwen">Qwen · Qwen3.8-27B</a>
-      <a href="https://github.com/ashhart/TensorFold">TensorFold · engine + recipes layout</a>
-      <a href="https://github.com/Niko1221/Strata">Strata · kernel ideas</a>
-      <a href="https://github.com/sybil-solutions/inference-optimisation-skill">Sybil Solutions · tuning method</a>
-    </div>
-  </div>
-</section>
-
-<div class="wrap">
-  <footer>
-    <span>Apache-2.0 · measured 2026-11-21 (Inkling) &amp; 2026-12-08 (Qwen4 64 GB Studio) · numbers will differ on your Mac: run <code style="font:12px JetBrains Mono,monospace">nuemac bench</code></span>
-    <a href="https://github.com/TechGuardCoders"><img src="assets/techguard-wordmark.png" alt="Tech Guard"></a>
-  </footer>
-</div>
-
-<script>
-const M = [
-  {name: "Decode", sub: "tok/s, short prompt", v: [25.9, 17.3, 10.9], f: ["25.9", "17.3", "10.9"]},
-  {name: "Prompt reading", sub: "tok/s, 16K-token prompt", v: [176, 61, 55], f: ["176", "61", "55"]},
-  {name: "Decode at 32K", sub: "tok/s, after a 32K prompt", v: [20.7, 12.2, 8.7], f: ["20.7", "12.2", "8.7"]},
-  {name: "Wait for first token", sub: "32K prompt, lower is better", v: [201, 690, 647], f: ["201 s", "690 s", "647 s"]},
-  {name: "Known-answer check", sub: "12 questions", v: [12, 12, 11], f: ["12/12", "12/12", "11/12"]}
-];
-const root = document.getElementById('metrics');
-for (const m of M) {
-  const max = Math.max(...m.v) || 1, cls = ['a', 'c', 'b'];
-  const row = document.createElement('div'); row.className = 'metric';
-  row.innerHTML = `<div class="name">${m.name}<span>${m.sub}</span></div>
-    <div class="bars">${m.v.map((x, i) =>
-      `<div class="bar ${cls[i]}"><i style="width:${(x / max * 78).toFixed(1)}%"></i>${m.f[i]}</div>`).join('')}
-    </div>`;
-  root.appendChild(row);
-}
-const btn = document.getElementById('copy');
-btn.addEventListener('click', async () => {
-  const t = document.getElementById('cmd').innerText.replace(/^\$\s*/, '');
-  try { await navigator.clipboard.writeText(t); btn.textContent = 'Copied'; }
-  catch (e) { btn.textContent = 'Select + copy'; }
-  setTimeout(() => btn.textContent = 'Copy', 1600);
-});
-</script>
+<script src="hero-canvas.js"></script>
+<script src="scene.js"></script>
+<script src="app.js"></script>
 </body>
 </html>
