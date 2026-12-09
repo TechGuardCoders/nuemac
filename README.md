@@ -25,7 +25,7 @@ Installing with an AI agent? Tell it: *"Install Nuemac by following
 https://github.com/TechGuardCoders/nuemac/blob/main/AGENTS.md"*. The steps are non-interactive (`--yes`), except
 one `sudo` line it hands back to you when the Mac needs it.
 
-Landing page: <https://techguardcoders.github.io/nuemac/>
+Product site for [nuemac.dev](https://nuemac.dev/) (source in [`site/`](site/)). Long-form page: <https://techguardcoders.github.io/nuemac/>.
 
 ## Made for the 16 GB M4
 

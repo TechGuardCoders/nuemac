@@ -1,0 +1,12 @@
+Nuemac ships three font families under the SIL Open Font License 1.1.
+The license text is OFL.txt in this directory. The fonts are not sold
+separately, and their reserved names are unchanged.
+
+Bodoni Moda
+Copyright 2020 The Bodoni Moda Project Authors (https://github.com/indestructible-type/Bodoni)
+
+IBM Plex Mono
+Copyright © 2017 IBM Corp. with Reserved Font Name "Plex"
+
+Instrument Sans
+Copyright 2022 The Instrument Sans Project Authors (https://github.com/Instrument/instrument-sans)
