@@ -27,6 +27,8 @@ one `sudo` line it hands back to you when the Mac needs it.
 
 Landing page: <https://techguardcoders.github.io/nuemac/>
 
+Publishing that page on Hostinger at `nuemac.dev`: [HOSTINGER.md](HOSTINGER.md).
+
 ## Made for the 16 GB M4
 
 The best way to run Inkling 2 Mini on a 16 GB M4 Mac: the default build is [our own quantization](https://huggingface.co/Techguardai/Inkling-2-Mini-TG-MLX), the
