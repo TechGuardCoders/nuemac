@@ -19,8 +19,9 @@ curl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/main/install
 ```
 
 This takes 5-30 minutes (an ~12 GB download, resumed if interrupted; every file is checked against its SHA-256).
-It picks the model for the Mac's memory: `inkling-2-mini-tg` (96K context) on 16 GB, `inkling-2-mini-oq3e`
-(256K) on 24 GB or more. Other options: `--port N` (default 8080), `--model NAME`, `--no-start`, `--dry-run`.
+It picks the model for the Mac's memory: `inkling-2-mini-tg` (96K context) under 24 GB, `inkling-2-mini-oq3e`
+(256K) from 24 GB through 48 GB. On 64 GB or more, skip that default and use the Qwen4 recipe below. The installer
+stops if you pass it that model. Other options: `--port N` (default 8080), `--model NAME`, `--no-start`, `--dry-run`.
 
 ## 3. GPU memory limit (may need a person)
 
@@ -61,7 +62,7 @@ Tell the user:
 Re-run the step 2 command; it keeps `~/.nuemac/settings`. To switch a 16 GB Mac from the older `inkling-2-mini`
 build to `inkling-2-mini-tg`: `~/.nuemac/bin/nuemac use inkling-2-mini-tg` (downloads it, then restarts).
 
-## Nuemac Turbo — 64 GB Mac Studio (`qwen4-35b-a3b-oq4e`)
+## Nuemac Turbo — 64 GB and up (`qwen4-35b-a3b-oq4e`)
 
 On a **64 GB Mac Studio M4 Max** (or 64 GB+ Apple Silicon Mac), **Nuemac Turbo** runs **Qwen4-35B-A3B**
 (`models/qwen4-35b-a3b-oq4e.conf`) at **131.0 tok/s single-user** (**270.2 tok/s** with opt-in `--draft dflash2`),

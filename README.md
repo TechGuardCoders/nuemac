@@ -35,20 +35,17 @@ at 27.1 tok/s with a 96K-token context and images on a base Mac mini, the fastes
 (Some llama.cpp GGUF builds score closer to the full model, but run at 17 tok/s and take 42 minutes to read a long
 prompt.)
 
-The package follows memory. A 16 GB M4 Mac mini and a 16 GB M4 MacBook Air install the same build. The full device list, with a command and an agent prompt for each Mac, is on the [landing page](docs/index.html#devices).
+The package follows RAM, on any chip. A 16 GB M4 Mac mini and a 16 GB M4 MacBook Air install the same build. A 64 GB M4 Pro mini and a 64 GB M4 Max Studio both get Qwen4. The full device list, with a command and an agent prompt for each Mac, is on the [landing page](docs/index.html#devices).
 
-| Mac | Memory | Build |
-| --- | --- | --- |
-| Mac mini, MacBook Air 13" and 15", MacBook Pro 14", iMac 24" (M4) | 16 GB | **`inkling-2-mini-tg`**. Measured on the Mac mini (10-core GPU): every 16 GB number below. The Air is fanless, so a long run can slow as it warms. An 8-core GPU reads prompts slower; decode stays close. |
-| Those same M4 Macs | 24 or 32 GB | **`inkling-2-mini-oq3e`** (256K). The installer picks this at 24 GB or more. |
-| Mac mini (M4 Pro); MacBook Pro 14" and 16" (M4 Pro) | 24 or 48 GB; mini also 64 GB | **`inkling-2-mini-oq3e`**. Measured on the 24 GB Mac mini, 16-core GPU. A 64 GB M4 Pro mini stays on this package. Turbo below is the M4 Max build. |
-| MacBook Pro 14" and 16", Mac Studio (M4 Max) | 36 or 48 GB | **`inkling-2-mini-oq3e`**. Under the 64 GB floor for Qwen4. |
-| Mac Studio and MacBook Pro 14" and 16" (M4 Max, 40-core GPU) | 64 or 128 GB | **`qwen4-35b-a3b-oq4e`**, manual setup. Measured on the 64 GB Mac Studio: **131.0 tok/s** solo (**270.2** with DFlash2), **456.1 tok/s** at 32 agents, **1M** context. The installer still stops on this model. |
-| M1, M2, M3, M5, and M6 Macs | 16 GB, or 24 GB and up | Same rule: under 24 GB gets `inkling-2-mini-tg`, 24 GB and up gets `inkling-2-mini-oq3e`. Not measured. `nuemac bench` on that Mac. |
+| Memory | Build |
+| --- | --- |
+| Under 24 GB, including 16 GB and 18 GB | **`inkling-2-mini-tg`**. Measured on the Mac mini M4, 10-core GPU: every 16 GB number below. The Air is fanless, so a long run can slow as it warms. An 8-core GPU reads prompts slower. |
+| 24 GB through 48 GB (24, 32, 36, 48) | **`inkling-2-mini-oq3e`** (256K). Measured on the 24 GB Mac mini M4 Pro, 16-core GPU. |
+| 64 GB and above | **`qwen4-35b-a3b-oq4e`**, manual setup, any chip. Measured on the 64 GB M4 Max Mac Studio: **131.0 tok/s** solo (**270.2** with DFlash2), **456.1 tok/s** at 32 agents, **1M** context. The installer stops on this model. |
 
 Base M4 reads memory at 120 GB/s and decode follows memory bandwidth, so 8-core-GPU models should decode close to
 the Mac mini; prompt reading scales with GPU cores. The 16 GB build needs the GPU memory limit raised to 14.5 GB.
-The 24 GB build asks for 19.3 GB. Qwen4 on a 64 GB M4 Max uses 60 GB, and that `sudo` line still needs a person.
+The 24 GB build asks for 19.3 GB. Qwen4, the 64 GB package, uses 60 GB, and that `sudo` line still needs a person.
 Close big apps while the model runs. iPads with M4 run iPadOS, which Nuemac does not support.
 
 ## Why Nuemac is different

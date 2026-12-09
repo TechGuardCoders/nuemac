@@ -6,8 +6,7 @@ to one, downloading it the first time.
 
 "Machine checked" is where the recipe was measured, not a promise for every Mac. Context, the KV cache and
 macOS itself need memory beyond the weights. Each model's recipe lists its measured headroom. Which package
-a Mac gets is on the [device picker](index.html#devices): under 24 GB uses `inkling-2-mini-tg`, 24 GB and up
-uses `inkling-2-mini-oq3e`, and a 64 GB or 128 GB M4 Max uses the Qwen4 recipe by hand.
+a Mac gets is on the [device picker](index.html#devices), and it follows RAM on any chip: under 24 GB uses `inkling-2-mini-tg`, 24 GB through 48 GB uses `inkling-2-mini-oq3e`, and 64 GB and above uses the Qwen4 recipe by hand.
 
 | Model / format | Weights (pinned) | Machine checked and memory | Recipe / limits |
 | --- | --- | --- | --- |

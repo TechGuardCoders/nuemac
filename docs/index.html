@@ -121,7 +121,7 @@
           <div class="stage-tier-pills" role="group" aria-label="Preview a Mac tier">
             <button class="stage-tier-btn" type="button" data-tier="m4" aria-pressed="false">16 GB</button>
             <button class="stage-tier-btn" type="button" data-tier="pro" aria-pressed="false">24 GB</button>
-            <button class="stage-tier-btn" type="button" data-tier="studio" aria-pressed="true">64 GB Studio</button>
+            <button class="stage-tier-btn" type="button" data-tier="studio" aria-pressed="true">64 GB</button>
           </div>
           <button class="motion-toggle" id="motion-toggle" type="button" aria-pressed="false">
             <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2h3v12H3zM10 2h3v12h-3z"/></svg>
@@ -133,7 +133,7 @@
           <span class="reg-mark reg-tl">Fig. 01</span>
           <span class="reg-mark reg-tr">Live lattice</span>
           <span class="reg-mark reg-bl">Metal · MLX</span>
-          <span class="reg-mark reg-br" id="hero-reg">M4 Max · 64 GB</span>
+          <span class="reg-mark reg-br" id="hero-reg">64 GB · Qwen4</span>
         </div>
         <div class="hero-stage-hud">
           <div class="hud-cell"><b id="hud-speed">131</b><span id="hud-speed-label">tok/s solo decode</span></div>
@@ -161,7 +161,7 @@
       <a class="dock-callout" href="#devices">
         <div>
           <div class="kicker">Nuemac Turbo</div>
-          <strong>64 GB Mac Studio <span aria-hidden="true">→</span></strong>
+          <strong>64 GB · Qwen4 <span aria-hidden="true">→</span></strong>
           <p>131 tok/s solo. 270 with DFlash2. 32 agents at 456 tok/s. 1M context.</p>
         </div>
       </a>
@@ -171,15 +171,15 @@
   <section class="tier-ribbon" aria-label="Hardware tiers">
     <div class="wrap tier-ribbon-inner">
       <div class="ribbon-item">
-        <div><small>16 GB M4</small><strong>Mac mini · Air · Pro</strong></div>
+        <div><small>16 GB</small><strong>Inkling · 96K</strong></div>
         <span class="ribbon-badge">27.1 tok/s</span>
       </div>
       <div class="ribbon-item">
-        <div><small>24 GB M4 Pro</small><strong>8 agents · 256K</strong></div>
+        <div><small>24 GB</small><strong>Inkling · 256K</strong></div>
         <span class="ribbon-badge">71.5 tok/s</span>
       </div>
       <div class="ribbon-item">
-        <div><small>64 GB M4 Max</small><strong>Studio · 1M context</strong></div>
+        <div><small>64 GB</small><strong>Qwen4 · 1M context</strong></div>
         <span class="ribbon-badge green">456 tok/s</span>
       </div>
       <div class="ribbon-item">
@@ -196,7 +196,7 @@
           <div class="chapter-tag">Supported devices</div>
           <h2>Pick the Mac.<br>Get its package.</h2>
         </div>
-        <p class="chapter-lead">The build follows memory, not the enclosure. A 16 GB M4 Mac mini and a 16 GB M4 MacBook Air install the same Tech Guard quant. Choose the machine in front of you, then copy the install command or the prompt for an agent.</p>
+        <p class="chapter-lead">The package follows RAM, on any chip. Under 24 GB gets Inkling. 24 GB through 48 GB gets the larger Inkling, with 256K context. 64 GB and above gets Qwen4. A 16 GB M4 mini and a 16 GB M4 Air install the same build. So do a 64 GB M4 Pro mini and a 64 GB M4 Max Studio.</p>
       </div>
       <div class="device-picker">
         <div class="device-controls">
@@ -208,7 +208,7 @@
         </div>
         <article class="device-card" id="device-card" aria-live="polite"></article>
       </div>
-      <p class="device-footnote">Under 16 GB is not supported, including the MacBook Neo with A18 Pro. iPads run iPadOS, which Nuemac does not. M5, M6, and M1–M3 Macs use the package for their memory, including a 64 GB M5 Max. Those chips were not the bench machines. Turbo is the 64 GB and 128 GB M4 Max package. Run <span class="mono">nuemac bench</span> on yours.</p>
+      <p class="device-footnote">Under 16 GB is not supported, including the MacBook Neo with A18 Pro. iPads run iPadOS, which Nuemac does not. 18 GB uses the 16 GB Inkling. 32, 36, and 48 GB use the 24 GB Inkling. 64 GB and above uses Qwen4. Speeds were measured on a 16 GB M4 mini, a 24 GB M4 Pro mini, and a 64 GB M4 Max Studio. Run <span class="mono">nuemac bench</span> on yours.</p>
     </div>
   </section>
 
@@ -271,9 +271,9 @@
       <div class="console-shell">
         <div class="console-topbar">
           <div class="mac-selector" role="tablist" aria-label="Mac">
-            <button class="mac-pill" type="button" role="tab" data-mac="m4" aria-selected="false">16 GB <span class="mp-chip">M4</span></button>
-            <button class="mac-pill" type="button" role="tab" data-mac="pro" aria-selected="false">24 GB <span class="mp-chip">M4 Pro</span></button>
-            <button class="mac-pill" type="button" role="tab" data-mac="studio" aria-selected="true">64 GB <span class="mp-chip">Studio</span></button>
+            <button class="mac-pill" type="button" role="tab" data-mac="m4" aria-selected="false">16 GB <span class="mp-chip">Inkling</span></button>
+            <button class="mac-pill" type="button" role="tab" data-mac="pro" aria-selected="false">24 GB <span class="mp-chip">Inkling 256K</span></button>
+            <button class="mac-pill" type="button" role="tab" data-mac="studio" aria-selected="true">64 GB <span class="mp-chip">Qwen4</span></button>
           </div>
           <div class="console-flags">
             <button class="toggle-chip" id="dflash-toggle" type="button" aria-pressed="false" disabled>
@@ -327,7 +327,7 @@
               </div>
             </div>
             <div class="console-cmd-box">
-              <div class="console-cmd-head"><span id="cmd-caption">64 GB Mac Studio · wired limit 60 GB</span><button class="copy-btn" type="button" data-copy="console-cmd">Copy</button></div>
+              <div class="console-cmd-head"><span id="cmd-caption">64 GB · wired limit 60 GB</span><button class="copy-btn" type="button" data-copy="console-cmd">Copy</button></div>
               <pre class="console-cmd-code" id="console-cmd"></pre>
             </div>
           </div>
@@ -336,7 +336,7 @@
 
       <div class="console-compat">
         <article class="compat-card"><div class="tag">16 GB</div><h3>Text and images</h3><p>Inkling 2 Mini, Tech Guard quant. 96K context. Vision tower loads per image, then drops, so long text keeps its speed.</p></article>
-        <article class="compat-card"><div class="tag">24 GB</div><h3>Eight lanes, 256K</h3><p>M4 Pro. 0.44 s to the next turn. A shared-prefix burst of four agents starts in 2.23 s instead of 59.9 s.</p></article>
+        <article class="compat-card"><div class="tag">24 GB</div><h3>Eight lanes, 256K</h3><p>The larger Inkling. 0.44 s to the next turn. A shared-prefix burst of four agents starts in 2.23 s instead of 59.9 s.</p></article>
         <article class="compat-card"><div class="tag">64 GB</div><h3>Thirty-two lanes, 1M</h3><p>Qwen4-35B-A3B. A 520,452-token needle passes at 47.88 GiB peak, with 10.7 GiB still free.</p></article>
       </div>
     </div>
@@ -535,7 +535,7 @@
       <div class="cards-grid-3" style="margin-top:28px">
         <article class="tech-card"><div class="card-idx">01</div><h3>Checks the Mac</h3><p>Apple Silicon, macOS 14 or newer, 16 GB, enough disk. <code>--dry-run</code> prints the plan and stops.</p></article>
         <article class="tech-card"><div class="card-idx">02</div><h3>Pinned downloads</h3><p>oMLX from Homebrew, Nuemac from GitHub, weights from Hugging Face at a fixed revision. Every file is checked against its SHA-256.</p></article>
-        <article class="tech-card"><div class="card-idx">03</div><h3>Room for the GPU</h3><p>macOS caps GPU wired memory. The installer asks before raising it: 14.5 GB on 16 GB Macs, 19.3 GB on 24 GB, 60 GB on the Studio.</p></article>
+        <article class="tech-card"><div class="card-idx">03</div><h3>Room for the GPU</h3><p>macOS caps GPU wired memory. The installer asks before raising it: 14.5 GB on 16 GB Macs, 19.3 GB on 24 GB, 60 GB at 64 GB.</p></article>
         <article class="tech-card"><div class="card-idx">04</div><h3>A login service</h3><p>OpenAI-compatible API on port 8080, started at login, restarted if it exits. <code>nuemac status</code>, <code>bench</code>, <code>logs</code>, <code>stop</code>.</p></article>
         <article class="tech-card"><div class="card-idx">05</div><h3>Twelve questions</h3><p>A quality gate before you trust a speed. A fast model that answers nonsense is the usual failure, and the installer looks for it.</p></article>
         <article class="tech-card"><div class="card-idx">06</div><h3>Your own bench</h3><p><code>nuemac bench</code> on the Mac in front of you. <code>--depth 32768</code> plants a needle. Numbers here will not match a different chip.</p></article>

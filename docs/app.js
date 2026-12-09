@@ -97,9 +97,9 @@
 
   /* Hero tier */
   const HUDS = {
-    m4: { speed: "27.1", speedLabel: "tok/s solo decode", agents: "4", agentsLabel: "agents · 39.0 tok/s", ctx: "96K", ctxLabel: "context · images", reg: "M4 · 16 GB" },
-    pro: { speed: "42.5", speedLabel: "tok/s solo decode", agents: "8", agentsLabel: "agents · 71.5 tok/s", ctx: "256K", ctxLabel: "context · 0.44 s TTFT", reg: "M4 Pro · 24 GB" },
-    studio: { speed: "131", speedLabel: "tok/s solo decode", agents: "32", agentsLabel: "agents · 456 tok/s", ctx: "1M", ctxLabel: "native context", reg: "M4 Max · 64 GB" },
+    m4: { speed: "27.1", speedLabel: "tok/s solo decode", agents: "4", agentsLabel: "agents · 39.0 tok/s", ctx: "96K", ctxLabel: "context · images", reg: "16 GB · Inkling" },
+    pro: { speed: "42.5", speedLabel: "tok/s solo decode", agents: "8", agentsLabel: "agents · 71.5 tok/s", ctx: "256K", ctxLabel: "context · 0.44 s TTFT", reg: "24 GB · Inkling 256K" },
+    studio: { speed: "131", speedLabel: "tok/s solo decode", agents: "32", agentsLabel: "agents · 456 tok/s", ctx: "1M", ctxLabel: "native context", reg: "64 GB · Qwen4" },
   };
   function setHeroTier(key) {
     const hud = HUDS[key];
@@ -237,14 +237,14 @@
       model: "inkling-2-mini-oq3e",
       ctx: "256K",
       ctxSub: "0.44 s next-turn TTFT",
-      wired: "24 GB M4 Pro · wired limit 19.3 GB",
+      wired: "24 GB · wired limit 19.3 GB",
       runs: {
         1: { agg: 42.5, per: 42.5, ttft: "—", ttftSub: "solo decode" },
         2: { agg: 55.1, per: 27.6, ttft: "—", ttftSub: "+17% vs 0.7.4" },
         4: { agg: 63.2, per: 15.8, ttft: "2.23s", ttftSub: "4-agent burst · 26.8×" },
         8: { agg: 71.5, per: 8.9, ttft: "0.44s", ttftSub: "next turn · 22.2×" },
       },
-      cmd: "nuemac use inkling-2-mini-oq3e\n# 24 GB and up · 256K · up to 8 slots\n# sudo sysctl iogpu.wired_limit_mb=19300",
+      cmd: "nuemac use inkling-2-mini-oq3e\n# 24 GB through 48 GB · 256K · up to 8 slots\n# sudo sysctl iogpu.wired_limit_mb=19300",
     },
     studio: {
       ram: 64,
@@ -258,7 +258,7 @@
       model: "qwen4-35b-a3b",
       ctx: "1M",
       ctxSub: "native max position",
-      wired: "64 GB Mac Studio · wired limit 60 GB",
+      wired: "64 GB · wired limit 60 GB",
       runs: {
         1: { agg: 131.0, per: 131.0, dflash: 270.2, ttft: "0.09s", ttftSub: "one agent" },
         4: { agg: 251.8, per: 63.0, dflash: 265.4, ttft: "0.59s", ttftSub: "4 agents together" },
@@ -612,7 +612,7 @@
       key: "inkling-2-mini-tg",
       name: "Tech Guard quant",
       headline: "Inkling 2 Mini · 96K",
-      facts: "One 16 GB package. Model id inkling-2-mini. Images, streaming, tools, up to 4 requests. Measured at 27.1 tok/s solo on the base Mac mini M4, 10-core GPU. An 8-core GPU reads a long prompt slower. Decode stays close, because base M4 memory is 120 GB/s.",
+      facts: "The package for under 24 GB, on any chip. Model id inkling-2-mini. Images, streaming, tools, up to 4 requests. Measured at 27.1 tok/s solo on the base Mac mini M4, 10-core GPU. An 8-core GPU reads a long prompt slower.",
       wired: "The installer asks for sudo sysctl iogpu.wired_limit_mb=14500.",
       command: "curl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/main/install.sh \\\n  | bash -s -- --model inkling-2-mini-tg",
       agentFlag: "--yes --model inkling-2-mini-tg",
@@ -621,7 +621,7 @@
       key: "inkling-2-mini-oq3e",
       name: "256K build",
       headline: "Inkling 2 Mini · 256K",
-      facts: "The installer default at 24 GB and above. Up to 8 requests. Measured on the Mac mini M4 Pro, 24 GB, 16-core GPU: 42.5 tok/s solo, 71.5 tok/s at 8 agents, 0.44 s next-turn start.",
+      facts: "The package from 24 GB through 48 GB, on any chip. Up to 8 requests. Measured on the Mac mini M4 Pro, 24 GB, 16-core GPU: 42.5 tok/s solo, 71.5 tok/s at 8 agents, 0.44 s next-turn start.",
       wired: "The installer asks for sudo sysctl iogpu.wired_limit_mb=19300.",
       command: "curl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/main/install.sh \\\n  | bash -s -- --model inkling-2-mini-oq3e",
       agentFlag: "--yes --model inkling-2-mini-oq3e",
@@ -630,7 +630,7 @@
       key: "qwen4-35b-a3b-oq4e",
       name: "Nuemac Turbo",
       headline: "Qwen4-35B-A3B · 1M",
-      facts: "Manual setup. The standard installer stops on this model. Measured on the Mac Studio M4 Max, 40-core GPU, 64 GB: 131.0 tok/s solo, 270.2 tok/s with opt-in DFlash2, 456.1 tok/s at 32 agents. A 128 GB M4 Max uses this same package. A laptop will not hold the Studio’s sustained speed.",
+      facts: "The package at 64 GB and above, on any chip. Manual setup. The standard installer stops on this model. Measured on the Mac Studio M4 Max, 40-core GPU, 64 GB: 131.0 tok/s solo, 270.2 tok/s with opt-in DFlash2, 456.1 tok/s at 32 agents. A laptop will not hold the Studio’s sustained speed.",
       wired: "A person runs sudo sysctl iogpu.wired_limit_mb=60000. That limit resets at reboot unless a boot job is installed.",
       command: [
         "# Weights and the oMLX 0.8.5 venv come first. Open the Turbo recipe.",
@@ -669,7 +669,7 @@
     ["M4 Pro", "oq", [
       ["mini-m4pro-24", "Mac mini (M4 Pro, 2024) · 24 GB", true, "This is the 256K bench machine: 16-core GPU, 42.5 tok/s solo."],
       ["mini-m4pro-48", "Mac mini (M4 Pro, 2024) · 48 GB", false, "Same 256K package. The published sweep was the 24 GB mini."],
-      ["mini-m4pro-64", "Mac mini (M4 Pro, 2024) · 64 GB", false, "Memory is enough for a big model. This chip is M4 Pro, so it stays on the 256K Inkling package. Turbo is the M4 Max build."],
+      ["mini-m4pro-64", "Mac mini (M4 Pro, 2024) · 64 GB", false, "64 GB, so this is Qwen4, same as every other 64 GB Mac. The published speeds were measured on the M4 Max Studio."],
       ["mbp14-m4pro-24", "MacBook Pro 14-inch (M4 Pro, 2024) · 24 GB", false, "Same 256K package as the measured M4 Pro mini."],
       ["mbp14-m4pro-48", "MacBook Pro 14-inch (M4 Pro, 2024) · 48 GB", false, "M4 Pro laptops ship at 24 or 48 GB. Same 256K package."],
       ["mbp16-m4pro-24", "MacBook Pro 16-inch (M4 Pro, 2024) · 24 GB", false, "Same 256K package as the measured M4 Pro mini."],
@@ -721,16 +721,16 @@
       ["mbp16-m5pro-64", "MacBook Pro 16-inch (M5 Pro, 2026) · 64 GB", false, "Includes the PROLED XDR display model with this chip and memory."],
       ["mbp14-m5max-36", "MacBook Pro 14-inch (M5 Max, 2026) · 36 GB", false, "32-core GPU. Includes the PROLED XDR display model."],
       ["mbp14-m5max-48", "MacBook Pro 14-inch (M5 Max, 2026) · 48 GB", false, "40-core GPU. Includes the PROLED XDR display model."],
-      ["mbp14-m5max-64", "MacBook Pro 14-inch (M5 Max, 2026) · 64 GB", false, "40-core GPU. This is M5 Max, so it stays on the 256K Inkling package."],
-      ["mbp14-m5max-128", "MacBook Pro 14-inch (M5 Max, 2026) · 128 GB", false, "40-core GPU. This is M5 Max, so it stays on the 256K Inkling package."],
+      ["mbp14-m5max-64", "MacBook Pro 14-inch (M5 Max, 2026) · 64 GB", false, "40-core GPU. 64 GB, so this is Qwen4. The published speeds were measured on the M4 Max Studio."],
+      ["mbp14-m5max-128", "MacBook Pro 14-inch (M5 Max, 2026) · 128 GB", false, "40-core GPU. 128 GB uses the same Qwen4 package. The published speeds were measured on the M4 Max Studio."],
       ["mbp16-m5max-36", "MacBook Pro 16-inch (M5 Max, 2026) · 36 GB", false, "32-core GPU. Includes the PROLED XDR display model."],
       ["mbp16-m5max-48", "MacBook Pro 16-inch (M5 Max, 2026) · 48 GB", false, "40-core GPU. Includes the PROLED XDR display model."],
-      ["mbp16-m5max-64", "MacBook Pro 16-inch (M5 Max, 2026) · 64 GB", false, "40-core GPU. This is M5 Max, so it stays on the 256K Inkling package."],
-      ["mbp16-m5max-128", "MacBook Pro 16-inch (M5 Max, 2026) · 128 GB", false, "40-core GPU. This is M5 Max, so it stays on the 256K Inkling package."],
+      ["mbp16-m5max-64", "MacBook Pro 16-inch (M5 Max, 2026) · 64 GB", false, "40-core GPU. 64 GB, so this is Qwen4. The published speeds were measured on the M4 Max Studio."],
+      ["mbp16-m5max-128", "MacBook Pro 16-inch (M5 Max, 2026) · 128 GB", false, "40-core GPU. 128 GB uses the same Qwen4 package. The published speeds were measured on the M4 Max Studio."],
       ["studio-m5max-36", "Mac Studio (M5 Max, 2026) · 36 GB", false, "32-core GPU."],
       ["studio-m5max-48", "Mac Studio (M5 Max, 2026) · 48 GB", false, "40-core GPU."],
-      ["studio-m5max-64", "Mac Studio (M5 Max, 2026) · 64 GB", false, "40-core GPU. Turbo was measured on the M4 Max Studio, so this M5 Max stays on the 256K Inkling package."],
-      ["studio-m5max-128", "Mac Studio (M5 Max, 2026) · 128 GB", false, "40-core GPU. Turbo was measured on the M4 Max Studio, so this M5 Max stays on the 256K Inkling package."],
+      ["studio-m5max-64", "Mac Studio (M5 Max, 2026) · 64 GB", false, "40-core GPU. 64 GB, so this is Qwen4. The published speeds were measured on the M4 Max Studio."],
+      ["studio-m5max-128", "Mac Studio (M5 Max, 2026) · 128 GB", false, "40-core GPU. 128 GB uses the same Qwen4 package. The published speeds were measured on the M4 Max Studio."],
       ["studio-m5ultra-96", "Mac Studio (M5 Ultra, 2026) · 96 GB", false, ""],
       ["studio-m5ultra-256", "Mac Studio (M5 Ultra, 2026) · 256 GB", false, ""],
       ["studio-m5ultra-512", "Mac Studio (M5 Ultra, 2026) · 512 GB", false, ""],
@@ -808,14 +808,23 @@
     return match ? Number(match[1]) : 0;
   }
 
-  function resolveBuild(groupBuild, label) {
-    if (groupBuild !== "auto") return groupBuild;
-    return memoryGb(label) >= 24 ? "oq" : "tg";
+  function tierFor(label) {
+    const gb = memoryGb(label);
+    if (gb >= 64) return "turbo";
+    if (gb >= 24) return "oq";
+    return "tg";
   }
 
-  const deviceList = DEVICES.flatMap(([group, groupBuild, rows]) => rows.map(([id, label, measured, note]) => ({
-    id, group, label, measured, note, build: resolveBuild(groupBuild, label),
-  })));
+  const TIER_GROUP = {
+    tg: "16 GB · Inkling",
+    oq: "24 GB · Inkling 256K",
+    turbo: "64 GB · Qwen4",
+  };
+
+  const deviceList = DEVICES.flatMap(([, , rows]) => rows.map(([id, label, measured, note]) => {
+    const build = tierFor(label);
+    return { id, group: TIER_GROUP[build], label, measured, note, build };
+  })).sort((a, b) => ["tg", "oq", "turbo"].indexOf(a.build) - ["tg", "oq", "turbo"].indexOf(b.build));
 
   const deviceSearch = $("#device-search");
   const deviceSelect = $("#device-select");
@@ -839,12 +848,9 @@
         "The line sudo sysctl iogpu.wired_limit_mb=60000 still needs a person.",
       ].join("\n");
     }
-    const older = device.group.startsWith("M1") || device.group.startsWith("M5");
     const measuredLine = device.measured
       ? "This is a measured configuration."
-      : older
-        ? "This chip was not the bench machine. After install, run nuemac bench. Do not switch this Mac to the Qwen4 package."
-        : "Use this model even if another Mac in the house measured a different one.";
+      : "The package follows RAM, on any chip. After install, run nuemac bench. The published speeds were taken on the bench machine for this tier.";
     return [
       `Install Nuemac on ${where}.`,
       `Follow ${AGENTS}.`,
@@ -861,11 +867,10 @@
       ? `<a href="recipes/qwen4-35b-a3b.md">Open the Turbo recipe</a>`
       : `<a href="${AGENTS}">Agent install notes</a>`;
     let olderNote = device.note;
-    const unmeasuredFamily = device.group.startsWith("M1") || device.group.startsWith("M5");
-    if (unmeasuredFamily && !device.measured && !/bench|Turbo/i.test(device.note)) {
-      const rule = memoryGb(device.label) >= 64
-        ? "Turbo was measured only on M4 Max, so this Mac stays on the package above."
-        : "This chip was not the bench machine. Run nuemac bench after it is up.";
+    if (!device.measured && !/bench|Qwen4|256K|package/i.test(device.note)) {
+      const rule = device.build === "turbo"
+        ? "64 GB and above uses Qwen4 on any chip. The published speeds were measured on the 64 GB M4 Max Studio."
+        : "This memory uses the package above on any chip. Run nuemac bench after it is up.";
       olderNote = [device.note, rule].filter(Boolean).join(" ");
     }
     deviceCard.innerHTML = `
