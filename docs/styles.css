@@ -181,7 +181,7 @@ button {
 .primary-nav {
   display: flex;
   align-items: center;
-  gap: 24px;
+  gap: 16px;
 }
 
 .primary-nav a {
@@ -761,6 +761,66 @@ button {
   background: rgba(45, 255, 106, 0.08);
   color: var(--green);
 }
+
+.device-picker {
+  display: grid;
+  grid-template-columns: minmax(0, 0.86fr) minmax(0, 1.14fr);
+  gap: 18px;
+  align-items: stretch;
+}
+.device-controls, .device-card {
+  border: 1px solid var(--line-hi);
+  border-radius: var(--radius-lg);
+  background: #0c0e0f;
+  min-width: 0;
+}
+.device-controls { padding: 18px; display: flex; flex-direction: column; gap: 8px; }
+.device-controls label {
+  font: 600 11px/1 var(--font-mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-top: 6px;
+}
+.device-controls input,
+.device-controls select {
+  width: 100%;
+  border: 1px solid var(--line-hi);
+  border-radius: 8px;
+  background: #070809;
+  color: var(--ink);
+  color-scheme: dark;
+  font: 500 14px/1.4 var(--font-body);
+}
+.device-controls input { padding: 11px 12px; }
+.device-controls select {
+  flex: 1;
+  min-height: 280px;
+  padding: 6px;
+  font: 500 13.5px/1.35 var(--font-body);
+}
+.device-controls select option { padding: 4px 6px; }
+.device-controls input:focus,
+.device-controls select:focus { outline: 2px solid var(--green); outline-offset: 2px; }
+.device-count { margin: 4px 0 0; font: 500 12px/1.4 var(--font-mono); color: var(--dim); }
+.device-card { padding: 22px 22px 18px; display: flex; flex-direction: column; gap: 14px; }
+.device-kicker {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  font: 600 11px/1 var(--font-mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--green);
+}
+.device-kicker .ribbon-badge { letter-spacing: 0.06em; }
+.device-card h3 { margin: 0; font: 700 26px/1.15 var(--font-display); color: #fff; }
+.device-card .device-model { margin: 0; font: 600 13px/1.4 var(--font-mono); color: var(--ink-soft); }
+.device-card p { margin: 0; color: var(--muted); font-size: 14.5px; }
+.device-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.device-actions a { font: 600 13px/1 var(--font-mono); }
+.device-cmd {
+  margin: 0; padding: 12px 14px; border-radius: 8px; border: 1px solid var(--line);
+  background: #060708; color: #e7eeea; font: 400 12px/1.55 var(--font-mono);
+  white-space: pre-wrap; overflow-x: auto;
+}
+.device-footnote { margin: 16px 0 0; color: var(--muted); font-size: 13.5px; max-width: 82ch; }
+.device-card a { color: var(--green); }
 
 /* ===========================
    SECTION RHYTHM & HEADINGS
@@ -2163,7 +2223,8 @@ section[id],
   .console-left { border-right: 0; border-bottom: 1px solid var(--line); }
   .console-compat { grid-template-columns: 1fr; }
   .story-grid { grid-template-columns: 1fr; }
-  .api-deck { grid-template-columns: 1fr; }
+  .api-deck, .device-picker { grid-template-columns: 1fr; }
+  .device-controls select { min-height: 220px; }
   .cards-grid-3 { grid-template-columns: 1fr 1fr; }
 }
 

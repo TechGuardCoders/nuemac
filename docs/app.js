@@ -51,24 +51,25 @@
     });
   }
 
-  /* Copy buttons */
-  $$("[data-copy]").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const node = document.getElementById(button.dataset.copy);
-      const text = (node.innerText || node.textContent || "").replace(/^\$\s*/, "").trim();
-      const original = button.textContent;
-      try {
-        await navigator.clipboard.writeText(text);
-        button.textContent = "Copied";
-        button.classList.add("copied");
-      } catch (err) {
-        button.textContent = "Select";
-      }
-      setTimeout(() => {
-        button.textContent = original;
-        button.classList.remove("copied");
-      }, 1400);
-    });
+  /* Copy buttons, including ones drawn after load. */
+  document.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-copy]");
+    if (!button) return;
+    const node = document.getElementById(button.dataset.copy);
+    if (!node) return;
+    const text = (node.innerText || node.textContent || "").replace(/^\$\s*/, "").trim();
+    const original = button.textContent;
+    try {
+      await navigator.clipboard.writeText(text);
+      button.textContent = "Copied";
+      button.classList.add("copied");
+    } catch (err) {
+      button.textContent = "Select";
+    }
+    setTimeout(() => {
+      button.textContent = original;
+      button.classList.remove("copied");
+    }, 1400);
   });
 
   /* Motion */
@@ -601,6 +602,324 @@
     paintStream(false);
     playTimer = setTimeout(stepPlay, 80);
   });
+
+  /* Supported devices. The package follows memory, not the enclosure. */
+  const INSTALL = "curl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/main/install.sh | bash -s --";
+  const AGENTS = "https://github.com/TechGuardCoders/nuemac/blob/main/AGENTS.md";
+  const TURBO_RECIPE = "https://github.com/TechGuardCoders/nuemac/blob/main/docs/recipes/qwen4-35b-a3b.md";
+  const BUILDS = {
+    tg: {
+      key: "inkling-2-mini-tg",
+      name: "Tech Guard quant",
+      headline: "Inkling 2 Mini · 96K",
+      facts: "One 16 GB package. Model id inkling-2-mini. Images, streaming, tools, up to 4 requests. Measured at 27.1 tok/s solo on the base Mac mini M4, 10-core GPU. An 8-core GPU reads a long prompt slower. Decode stays close, because base M4 memory is 120 GB/s.",
+      wired: "The installer asks for sudo sysctl iogpu.wired_limit_mb=14500.",
+      command: "curl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/main/install.sh \\\n  | bash -s -- --model inkling-2-mini-tg",
+      agentFlag: "--yes --model inkling-2-mini-tg",
+    },
+    oq: {
+      key: "inkling-2-mini-oq3e",
+      name: "256K build",
+      headline: "Inkling 2 Mini · 256K",
+      facts: "The installer default at 24 GB and above. Up to 8 requests. Measured on the Mac mini M4 Pro, 24 GB, 16-core GPU: 42.5 tok/s solo, 71.5 tok/s at 8 agents, 0.44 s next-turn start.",
+      wired: "The installer asks for sudo sysctl iogpu.wired_limit_mb=19300.",
+      command: "curl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/main/install.sh \\\n  | bash -s -- --model inkling-2-mini-oq3e",
+      agentFlag: "--yes --model inkling-2-mini-oq3e",
+    },
+    turbo: {
+      key: "qwen4-35b-a3b-oq4e",
+      name: "Nuemac Turbo",
+      headline: "Qwen4-35B-A3B · 1M",
+      facts: "Manual setup. The standard installer stops on this model. Measured on the Mac Studio M4 Max, 40-core GPU, 64 GB: 131.0 tok/s solo, 270.2 tok/s with opt-in DFlash2, 456.1 tok/s at 32 agents. A 128 GB M4 Max uses this same package. A laptop will not hold the Studio’s sustained speed.",
+      wired: "A person runs sudo sysctl iogpu.wired_limit_mb=60000. That limit resets at reboot unless a boot job is installed.",
+      command: [
+        "# Weights and the oMLX 0.8.5 venv come first. Open the Turbo recipe.",
+        "sudo sysctl iogpu.wired_limit_mb=60000",
+        "",
+        "cd engine",
+        "~/.nuemac/venv/bin/python -I server.py \\",
+        "  --model ~/.nuemac/models/Qwen4-35B-A3B-oQ4e-mtp \\",
+        "  --alias qwen4-35b-a3b --port 8080 --ctx 1048576 --slots 32 --kv-bits 4 \\",
+        "  --prefix-cache-dir ~/.nuemac/prefix-cache --prefix-cache-gb 32 --expect-omlx 0.8.5",
+      ].join("\n"),
+      agentFlag: null,
+    },
+  };
+
+  const DEVICES = [
+    ["M4 · 16 GB", "tg", [
+      ["mini-m4-16", "Mac mini (M4, 2024) · 16 GB", true, "This is the bench machine. 10-core GPU."],
+      ["air13-m4-16", "MacBook Air 13-inch (M4, 2025) · 16 GB", false, "Same package as the Mac mini. The 8-core GPU model reads prompts slower, and the fanless chassis can ease off on a long run."],
+      ["air15-m4-16", "MacBook Air 15-inch (M4, 2025) · 16 GB", false, "Same package as the Mac mini. Fanless, so a long run can ease off as it warms."],
+      ["mbp14-m4-16", "MacBook Pro 14-inch (M4, 2024) · 16 GB", false, "Same package as the Mac mini. Expect mini-class decode."],
+      ["imac-m4-16", "iMac 24-inch (M4, 2024) · 16 GB", false, "Same package as the Mac mini. The 8-core GPU model reads prompts slower."],
+    ]],
+    ["M4 · 24 and 32 GB", "oq", [
+      ["mini-m4-24", "Mac mini (M4, 2024) · 24 GB", false, "Base M4, not the M4 Pro bench. The 256K package is the one this memory installs."],
+      ["mini-m4-32", "Mac mini (M4, 2024) · 32 GB", false, "Base M4 at 32 GB. Same 256K package."],
+      ["air13-m4-24", "MacBook Air 13-inch (M4, 2025) · 24 GB", false, "Same 256K package as every other 24 GB M4."],
+      ["air13-m4-32", "MacBook Air 13-inch (M4, 2025) · 32 GB", false, "Same 256K package as every other 32 GB M4."],
+      ["air15-m4-24", "MacBook Air 15-inch (M4, 2025) · 24 GB", false, "Same 256K package as every other 24 GB M4."],
+      ["air15-m4-32", "MacBook Air 15-inch (M4, 2025) · 32 GB", false, "Same 256K package as every other 32 GB M4."],
+      ["mbp14-m4-24", "MacBook Pro 14-inch (M4, 2024) · 24 GB", false, "Base M4, 10-core GPU. Same 256K package."],
+      ["mbp14-m4-32", "MacBook Pro 14-inch (M4, 2024) · 32 GB", false, "Base M4, 10-core GPU. Same 256K package."],
+      ["imac-m4-24", "iMac 24-inch (M4, 2024) · 24 GB", false, "Same 256K package as every other 24 GB M4."],
+      ["imac-m4-32", "iMac 24-inch (M4, 2024) · 32 GB", false, "Same 256K package as every other 32 GB M4."],
+    ]],
+    ["M4 Pro", "oq", [
+      ["mini-m4pro-24", "Mac mini (M4 Pro, 2024) · 24 GB", true, "This is the 256K bench machine: 16-core GPU, 42.5 tok/s solo."],
+      ["mini-m4pro-48", "Mac mini (M4 Pro, 2024) · 48 GB", false, "Same 256K package. The published sweep was the 24 GB mini."],
+      ["mini-m4pro-64", "Mac mini (M4 Pro, 2024) · 64 GB", false, "Memory is enough for a big model. This chip is M4 Pro, so it stays on the 256K Inkling package. Turbo is the M4 Max build."],
+      ["mbp14-m4pro-24", "MacBook Pro 14-inch (M4 Pro, 2024) · 24 GB", false, "Same 256K package as the measured M4 Pro mini."],
+      ["mbp14-m4pro-48", "MacBook Pro 14-inch (M4 Pro, 2024) · 48 GB", false, "M4 Pro laptops ship at 24 or 48 GB. Same 256K package."],
+      ["mbp16-m4pro-24", "MacBook Pro 16-inch (M4 Pro, 2024) · 24 GB", false, "Same 256K package as the measured M4 Pro mini."],
+      ["mbp16-m4pro-48", "MacBook Pro 16-inch (M4 Pro, 2024) · 48 GB", false, "Same 256K package. The 16-inch Pro does not ship a 64 GB M4 Pro."],
+    ]],
+    ["M4 Max · under 64 GB", "oq", [
+      ["mbp14-m4max-36", "MacBook Pro 14-inch (M4 Max, 2024) · 36 GB", false, "14-core CPU, 32-core GPU. Under the 64 GB floor, so this is the 256K Inkling package."],
+      ["mbp14-m4max-48", "MacBook Pro 14-inch (M4 Max, 2024) · 48 GB", false, "16-core CPU, 40-core GPU at this memory. Still under the Qwen4 floor."],
+      ["mbp16-m4max-36", "MacBook Pro 16-inch (M4 Max, 2024) · 36 GB", false, "14-core CPU, 32-core GPU. The 256K Inkling package."],
+      ["mbp16-m4max-48", "MacBook Pro 16-inch (M4 Max, 2024) · 48 GB", false, "16-core CPU, 40-core GPU at this memory. Still under the Qwen4 floor."],
+      ["studio-m4max-36", "Mac Studio (M4 Max, 2025) · 36 GB", false, "14-core CPU, 32-core GPU base. The 256K Inkling package."],
+      ["studio-m4max-48", "Mac Studio (M4 Max, 2025) · 48 GB", false, "16-core CPU, 40-core GPU. 48 GB is still under the Qwen4 floor."],
+    ]],
+    ["M4 Max · 64 and 128 GB", "turbo", [
+      ["studio-m4max-64", "Mac Studio (M4 Max, 2025) · 64 GB", true, "This is the Turbo bench machine. 16-core CPU, 40-core GPU."],
+      ["studio-m4max-128", "Mac Studio (M4 Max, 2025) · 128 GB", false, "Same Turbo package as the 64 GB Studio. The published sweep was 64 GB."],
+      ["mbp14-m4max-64", "MacBook Pro 14-inch (M4 Max, 2024) · 64 GB", false, "Same Turbo package. 40-core GPU. The sweep was the Studio, which holds speed longer than a laptop."],
+      ["mbp14-m4max-128", "MacBook Pro 14-inch (M4 Max, 2024) · 128 GB", false, "Same Turbo package as the 64 GB Studio. 40-core GPU."],
+      ["mbp16-m4max-64", "MacBook Pro 16-inch (M4 Max, 2024) · 64 GB", false, "Same Turbo package. 40-core GPU. The sweep was the Studio."],
+      ["mbp16-m4max-128", "MacBook Pro 16-inch (M4 Max, 2024) · 128 GB", false, "Same Turbo package as the 64 GB Studio. 40-core GPU."],
+    ]],
+    ["M5 and M6", "auto", [
+      ["air13-m5-16", "MacBook Air 13-inch (M5, 2026) · 16 GB", false, "The 8-core GPU model reads prompts slower. Choosing 24 GB or 32 GB moves this Air to the 10-core GPU."],
+      ["air13-m5-24", "MacBook Air 13-inch (M5, 2026) · 24 GB", false, ""],
+      ["air13-m5-32", "MacBook Air 13-inch (M5, 2026) · 32 GB", false, ""],
+      ["air15-m5-16", "MacBook Air 15-inch (M5, 2026) · 16 GB", false, ""],
+      ["air15-m5-24", "MacBook Air 15-inch (M5, 2026) · 24 GB", false, ""],
+      ["air15-m5-32", "MacBook Air 15-inch (M5, 2026) · 32 GB", false, ""],
+      ["mbp14-m5-16", "MacBook Pro 14-inch (M5, 2025) · 16 GB", false, ""],
+      ["mbp14-m5-24", "MacBook Pro 14-inch (M5, 2025) · 24 GB", false, ""],
+      ["mbp14-m5-32", "MacBook Pro 14-inch (M5, 2025) · 32 GB", false, ""],
+      ["mini-m6-16", "Mac mini (M6, 2026) · 16 GB", false, ""],
+      ["mini-m6-24", "Mac mini (M6, 2026) · 24 GB", false, ""],
+      ["mini-m6-32", "Mac mini (M6, 2026) · 32 GB", false, ""],
+      ["imac-m6-16", "iMac 24-inch (M6, 2026) · 16 GB", false, "The 10-core and 12-core M6 iMac both use this package at 16 GB."],
+      ["imac-m6-24", "iMac 24-inch (M6, 2026) · 24 GB", false, ""],
+      ["imac-m6-32", "iMac 24-inch (M6, 2026) · 32 GB", false, ""],
+      ["mbp14-m6-16", "MacBook Pro 14-inch (M6, 2026) · 16 GB", false, ""],
+      ["mbp14-m6-24", "MacBook Pro 14-inch (M6, 2026) · 24 GB", false, ""],
+      ["mbp14-m6-32", "MacBook Pro 14-inch (M6, 2026) · 32 GB", false, ""],
+      ["mini-m5pro-24", "Mac mini (M5 Pro, 2026) · 24 GB", false, ""],
+      ["mini-m5pro-48", "Mac mini (M5 Pro, 2026) · 48 GB", false, ""],
+      ["mini-m5pro-64", "Mac mini (M5 Pro, 2026) · 64 GB", false, ""],
+      ["mbp14-m5pro-24", "MacBook Pro 14-inch (M5 Pro, 2026) · 24 GB", false, "Includes the PROLED XDR display model with this chip and memory."],
+      ["mbp14-m5pro-48", "MacBook Pro 14-inch (M5 Pro, 2026) · 48 GB", false, "Includes the PROLED XDR display model with this chip and memory."],
+      ["mbp14-m5pro-64", "MacBook Pro 14-inch (M5 Pro, 2026) · 64 GB", false, "Includes the PROLED XDR display model with this chip and memory."],
+      ["mbp16-m5pro-24", "MacBook Pro 16-inch (M5 Pro, 2026) · 24 GB", false, "Includes the PROLED XDR display model with this chip and memory."],
+      ["mbp16-m5pro-48", "MacBook Pro 16-inch (M5 Pro, 2026) · 48 GB", false, "Includes the PROLED XDR display model with this chip and memory."],
+      ["mbp16-m5pro-64", "MacBook Pro 16-inch (M5 Pro, 2026) · 64 GB", false, "Includes the PROLED XDR display model with this chip and memory."],
+      ["mbp14-m5max-36", "MacBook Pro 14-inch (M5 Max, 2026) · 36 GB", false, "32-core GPU. Includes the PROLED XDR display model."],
+      ["mbp14-m5max-48", "MacBook Pro 14-inch (M5 Max, 2026) · 48 GB", false, "40-core GPU. Includes the PROLED XDR display model."],
+      ["mbp14-m5max-64", "MacBook Pro 14-inch (M5 Max, 2026) · 64 GB", false, "40-core GPU. This is M5 Max, so it stays on the 256K Inkling package."],
+      ["mbp14-m5max-128", "MacBook Pro 14-inch (M5 Max, 2026) · 128 GB", false, "40-core GPU. This is M5 Max, so it stays on the 256K Inkling package."],
+      ["mbp16-m5max-36", "MacBook Pro 16-inch (M5 Max, 2026) · 36 GB", false, "32-core GPU. Includes the PROLED XDR display model."],
+      ["mbp16-m5max-48", "MacBook Pro 16-inch (M5 Max, 2026) · 48 GB", false, "40-core GPU. Includes the PROLED XDR display model."],
+      ["mbp16-m5max-64", "MacBook Pro 16-inch (M5 Max, 2026) · 64 GB", false, "40-core GPU. This is M5 Max, so it stays on the 256K Inkling package."],
+      ["mbp16-m5max-128", "MacBook Pro 16-inch (M5 Max, 2026) · 128 GB", false, "40-core GPU. This is M5 Max, so it stays on the 256K Inkling package."],
+      ["studio-m5max-36", "Mac Studio (M5 Max, 2026) · 36 GB", false, "32-core GPU."],
+      ["studio-m5max-48", "Mac Studio (M5 Max, 2026) · 48 GB", false, "40-core GPU."],
+      ["studio-m5max-64", "Mac Studio (M5 Max, 2026) · 64 GB", false, "40-core GPU. Turbo was measured on the M4 Max Studio, so this M5 Max stays on the 256K Inkling package."],
+      ["studio-m5max-128", "Mac Studio (M5 Max, 2026) · 128 GB", false, "40-core GPU. Turbo was measured on the M4 Max Studio, so this M5 Max stays on the 256K Inkling package."],
+      ["studio-m5ultra-96", "Mac Studio (M5 Ultra, 2026) · 96 GB", false, ""],
+      ["studio-m5ultra-256", "Mac Studio (M5 Ultra, 2026) · 256 GB", false, ""],
+      ["studio-m5ultra-512", "Mac Studio (M5 Ultra, 2026) · 512 GB", false, ""],
+    ]],
+    ["M1, M2, and M3", "auto", [
+      ["air13-m1-16", "MacBook Air 13-inch (M1, 2020) · 16 GB", false, ""],
+      ["air13-m2-16", "MacBook Air 13-inch (M2, 2022) · 16 GB", false, ""],
+      ["air13-m2-24", "MacBook Air 13-inch (M2, 2022) · 24 GB", false, ""],
+      ["air15-m2-16", "MacBook Air 15-inch (M2, 2023) · 16 GB", false, ""],
+      ["air15-m2-24", "MacBook Air 15-inch (M2, 2023) · 24 GB", false, ""],
+      ["air13-m3-16", "MacBook Air 13-inch (M3, 2024) · 16 GB", false, ""],
+      ["air13-m3-24", "MacBook Air 13-inch (M3, 2024) · 24 GB", false, ""],
+      ["air15-m3-16", "MacBook Air 15-inch (M3, 2024) · 16 GB", false, ""],
+      ["air15-m3-24", "MacBook Air 15-inch (M3, 2024) · 24 GB", false, ""],
+      ["mbp13-m1-16", "MacBook Pro 13-inch (M1, 2020) · 16 GB", false, ""],
+      ["mbp13-m2-16", "MacBook Pro 13-inch (M2, 2022) · 16 GB", false, ""],
+      ["mbp13-m2-24", "MacBook Pro 13-inch (M2, 2022) · 24 GB", false, ""],
+      ["mbp14-m1pro-16", "MacBook Pro 14-inch (M1 Pro, 2021) · 16 GB", false, ""],
+      ["mbp14-m1pro-32", "MacBook Pro 14-inch (M1 Pro, 2021) · 32 GB", false, ""],
+      ["mbp16-m1pro-16", "MacBook Pro 16-inch (M1 Pro, 2021) · 16 GB", false, ""],
+      ["mbp16-m1pro-32", "MacBook Pro 16-inch (M1 Pro, 2021) · 32 GB", false, ""],
+      ["mbp14-m1max-32", "MacBook Pro 14-inch (M1 Max, 2021) · 32 GB", false, ""],
+      ["mbp14-m1max-64", "MacBook Pro 14-inch (M1 Max, 2021) · 64 GB", false, ""],
+      ["mbp16-m1max-32", "MacBook Pro 16-inch (M1 Max, 2021) · 32 GB", false, ""],
+      ["mbp16-m1max-64", "MacBook Pro 16-inch (M1 Max, 2021) · 64 GB", false, ""],
+      ["mbp14-m2pro-16", "MacBook Pro 14-inch (M2 Pro, 2023) · 16 GB", false, ""],
+      ["mbp14-m2pro-32", "MacBook Pro 14-inch (M2 Pro, 2023) · 32 GB", false, ""],
+      ["mbp16-m2pro-16", "MacBook Pro 16-inch (M2 Pro, 2023) · 16 GB", false, ""],
+      ["mbp16-m2pro-32", "MacBook Pro 16-inch (M2 Pro, 2023) · 32 GB", false, ""],
+      ["mbp14-m2max-32", "MacBook Pro 14-inch (M2 Max, 2023) · 32 GB", false, ""],
+      ["mbp14-m2max-64", "MacBook Pro 14-inch (M2 Max, 2023) · 64 GB", false, ""],
+      ["mbp14-m2max-96", "MacBook Pro 14-inch (M2 Max, 2023) · 96 GB", false, ""],
+      ["mbp16-m2max-32", "MacBook Pro 16-inch (M2 Max, 2023) · 32 GB", false, ""],
+      ["mbp16-m2max-64", "MacBook Pro 16-inch (M2 Max, 2023) · 64 GB", false, ""],
+      ["mbp16-m2max-96", "MacBook Pro 16-inch (M2 Max, 2023) · 96 GB", false, ""],
+      ["mbp14-m3-16", "MacBook Pro 14-inch (M3, 2023) · 16 GB", false, ""],
+      ["mbp14-m3pro-18", "MacBook Pro 14-inch (M3 Pro, 2023) · 18 GB", false, ""],
+      ["mbp14-m3pro-36", "MacBook Pro 14-inch (M3 Pro, 2023) · 36 GB", false, ""],
+      ["mbp16-m3pro-18", "MacBook Pro 16-inch (M3 Pro, 2023) · 18 GB", false, ""],
+      ["mbp16-m3pro-36", "MacBook Pro 16-inch (M3 Pro, 2023) · 36 GB", false, ""],
+      ["mbp14-m3max-36", "MacBook Pro 14-inch (M3 Max, 2023) · 36 GB", false, ""],
+      ["mbp14-m3max-48", "MacBook Pro 14-inch (M3 Max, 2023) · 48 GB", false, ""],
+      ["mbp14-m3max-64", "MacBook Pro 14-inch (M3 Max, 2023) · 64 GB", false, ""],
+      ["mbp14-m3max-96", "MacBook Pro 14-inch (M3 Max, 2023) · 96 GB", false, ""],
+      ["mbp14-m3max-128", "MacBook Pro 14-inch (M3 Max, 2023) · 128 GB", false, ""],
+      ["mbp16-m3max-36", "MacBook Pro 16-inch (M3 Max, 2023) · 36 GB", false, ""],
+      ["mbp16-m3max-48", "MacBook Pro 16-inch (M3 Max, 2023) · 48 GB", false, ""],
+      ["mbp16-m3max-64", "MacBook Pro 16-inch (M3 Max, 2023) · 64 GB", false, ""],
+      ["mbp16-m3max-96", "MacBook Pro 16-inch (M3 Max, 2023) · 96 GB", false, ""],
+      ["mbp16-m3max-128", "MacBook Pro 16-inch (M3 Max, 2023) · 128 GB", false, ""],
+      ["mini-m1-16", "Mac mini (M1, 2020) · 16 GB", false, ""],
+      ["mini-m2-16", "Mac mini (M2, 2023) · 16 GB", false, ""],
+      ["mini-m2-24", "Mac mini (M2, 2023) · 24 GB", false, ""],
+      ["mini-m2pro-16", "Mac mini (M2 Pro, 2023) · 16 GB", false, ""],
+      ["mini-m2pro-32", "Mac mini (M2 Pro, 2023) · 32 GB", false, ""],
+      ["imac-m1-16", "iMac 24-inch (M1, 2021) · 16 GB", false, ""],
+      ["imac-m3-16", "iMac 24-inch (M3, 2023) · 16 GB", false, ""],
+      ["imac-m3-24", "iMac 24-inch (M3, 2023) · 24 GB", false, ""],
+      ["studio-m1max-32", "Mac Studio (M1 Max, 2022) · 32 GB", false, ""],
+      ["studio-m1ultra-64", "Mac Studio (M1 Ultra, 2022) · 64 GB", false, ""],
+      ["studio-m1ultra-128", "Mac Studio (M1 Ultra, 2022) · 128 GB", false, ""],
+      ["studio-m2max-32", "Mac Studio (M2 Max, 2023) · 32 GB", false, ""],
+      ["studio-m2ultra-64", "Mac Studio (M2 Ultra, 2023) · 64 GB", false, ""],
+      ["studio-m2ultra-128", "Mac Studio (M2 Ultra, 2023) · 128 GB", false, ""],
+      ["studio-m2ultra-192", "Mac Studio (M2 Ultra, 2023) · 192 GB", false, ""],
+      ["studio-m3ultra-96", "Mac Studio (M3 Ultra, 2025) · 96 GB", false, ""],
+      ["studio-m3ultra-256", "Mac Studio (M3 Ultra, 2025) · 256 GB", false, ""],
+      ["studio-m3ultra-512", "Mac Studio (M3 Ultra, 2025) · 512 GB", false, ""],
+      ["macpro-m2ultra-64", "Mac Pro (M2 Ultra, 2023) · 64 GB or more", false, ""],
+    ]],
+  ];
+
+  function memoryGb(label) {
+    const match = label.match(/(\d+)\s*GB/);
+    return match ? Number(match[1]) : 0;
+  }
+
+  function resolveBuild(groupBuild, label) {
+    if (groupBuild !== "auto") return groupBuild;
+    return memoryGb(label) >= 24 ? "oq" : "tg";
+  }
+
+  const deviceList = DEVICES.flatMap(([group, groupBuild, rows]) => rows.map(([id, label, measured, note]) => ({
+    id, group, label, measured, note, build: resolveBuild(groupBuild, label),
+  })));
+
+  const deviceSearch = $("#device-search");
+  const deviceSelect = $("#device-select");
+  const deviceCard = $("#device-card");
+  const deviceCount = $("#device-count");
+
+  function esc(value) {
+    return String(value).replace(/[&<>"']/g, (ch) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[ch]));
+  }
+
+  function agentPrompt(device, build) {
+    const where = `this Mac (${device.label.replace(" · ", ", ")})`;
+    if (build.key === "qwen4-35b-a3b-oq4e") {
+      return [
+        `Install Nuemac Turbo, model ${build.key}, on ${where}.`,
+        "Do not pass that model to install.sh. The installer stops because the model is experimental.",
+        `Follow ${TURBO_RECIPE} and the server command in ${AGENTS}.`,
+        "Install oMLX 0.8.5 and xgrammar into ~/.nuemac/venv, download the pinned files in models/qwen4-35b-a3b-oq4e.conf, then start server.py with --ctx 1048576 --slots 32 --kv-bits 4.",
+        "The line sudo sysctl iogpu.wired_limit_mb=60000 still needs a person.",
+      ].join("\n");
+    }
+    const older = device.group.startsWith("M1") || device.group.startsWith("M5");
+    const measuredLine = device.measured
+      ? "This is a measured configuration."
+      : older
+        ? "This chip was not the bench machine. After install, run nuemac bench. Do not switch this Mac to the Qwen4 package."
+        : "Use this model even if another Mac in the house measured a different one.";
+    return [
+      `Install Nuemac on ${where}.`,
+      `Follow ${AGENTS}.`,
+      `Run: ${INSTALL} ${build.agentFlag}`,
+      measuredLine,
+      `${build.wired} That sudo line still needs a person.`,
+    ].join("\n");
+  }
+
+  function renderDevice(device) {
+    const build = BUILDS[device.build];
+    const badge = device.measured ? "Measured" : "Supported";
+    const recipe = build.key === "qwen4-35b-a3b-oq4e"
+      ? `<a href="recipes/qwen4-35b-a3b.md">Open the Turbo recipe</a>`
+      : `<a href="${AGENTS}">Agent install notes</a>`;
+    let olderNote = device.note;
+    const unmeasuredFamily = device.group.startsWith("M1") || device.group.startsWith("M5");
+    if (unmeasuredFamily && !device.measured && !/bench|Turbo/i.test(device.note)) {
+      const rule = memoryGb(device.label) >= 64
+        ? "Turbo was measured only on M4 Max, so this Mac stays on the package above."
+        : "This chip was not the bench machine. Run nuemac bench after it is up.";
+      olderNote = [device.note, rule].filter(Boolean).join(" ");
+    }
+    deviceCard.innerHTML = `
+      <div class="device-kicker">${esc(device.group)} <span class="ribbon-badge${device.measured ? " green" : ""}">${badge}</span></div>
+      <h3>${esc(device.label)}</h3>
+      <p class="device-model">${esc(build.key)} · ${esc(build.headline)}</p>
+      <p>${esc(build.facts)}</p>
+      <p>${esc(olderNote)} ${esc(build.wired)}</p>
+      <div class="device-actions">
+        <button class="btn btn-primary" type="button" data-copy="device-cmd">Copy install command</button>
+        <button class="btn btn-ghost" type="button" data-copy="device-agent">Copy agent prompt</button>
+        ${recipe}
+      </div>
+      <pre class="device-cmd" id="device-cmd">${esc(build.command)}</pre>
+      <pre class="device-cmd" id="device-agent">${esc(agentPrompt(device, build))}</pre>`;
+  }
+
+  function paintDevices(preferredId) {
+    const query = (deviceSearch.value || "").trim().toLowerCase();
+    const visible = deviceList.filter((device) => {
+      const hay = `${device.group} ${device.label} ${BUILDS[device.build].key}`.toLowerCase();
+      return query.split(/\s+/).every((part) => hay.includes(part));
+    });
+    deviceSelect.replaceChildren();
+    let currentGroup = "";
+    visible.forEach((device) => {
+      if (device.group !== currentGroup) {
+        currentGroup = device.group;
+        const group = document.createElement("optgroup");
+        group.label = device.group;
+        deviceSelect.appendChild(group);
+      }
+      const option = document.createElement("option");
+      option.value = device.id;
+      option.textContent = device.label;
+      deviceSelect.lastElementChild.appendChild(option);
+    });
+    const pick = visible.find((device) => device.id === preferredId) || visible[0];
+    deviceCount.textContent = visible.length
+      ? `${visible.length} of ${deviceList.length} Macs`
+      : "No Mac matches. Try mini, Air, Studio, or 16 GB.";
+    if (!pick) {
+      deviceCard.innerHTML = "<h3>No matching Mac</h3><p>Clear the search to see every supported memory configuration.</p>";
+      return;
+    }
+    deviceSelect.value = pick.id;
+    renderDevice(pick);
+  }
+
+  if (deviceSelect && deviceCard) {
+    paintDevices("mini-m4-16");
+    deviceSelect.addEventListener("change", () => paintDevices(deviceSelect.value));
+    deviceSearch.addEventListener("input", () => paintDevices(deviceSelect.value));
+  }
 
   applyMotion();
 })();
