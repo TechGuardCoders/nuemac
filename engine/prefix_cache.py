@@ -19,18 +19,77 @@ Lookup is O(distinct_lengths) via incremental SHA-256 prefix hashing (typically 
 and always returns the LONGEST matching cached prefix strictly shorter than the incoming prompt.
 """
 import hashlib
+import json
 import logging
 import os
+import queue
 import struct
+import threading
 import time
 from pathlib import Path
 
 import mlx.core as mx
+import numpy as np
 
 log = logging.getLogger("nuemac.prefix_cache")
 
 SCHEMA_VERSION = "1"
 MIN_TOKENS = 512
+
+_ST_DTYPE = {
+    "bfloat16": ("BF16", True),
+    "float16": ("F16", False),
+    "float32": ("F32", False),
+    "uint32": ("U32", False),
+    "int32": ("I32", False),
+    "int64": ("I64", False),
+    "uint64": ("U64", False),
+    "uint16": ("U16", False),
+    "int16": ("I16", False),
+    "uint8": ("U8", False),
+    "int8": ("I8", False),
+    "bool": ("BOOL", False),
+}
+
+
+def _mx_to_host_tensors(tensors):
+    """Materialize MLX tensors into pure-Python/NumPy host bytes on the EngineThread.
+
+    Returns dict[name, (st_dtype, list_shape, bytes)] or None if an unsupported dtype is present.
+    """
+    out = {}
+    for name, arr in tensors.items():
+        dname = str(arr.dtype).split(".")[-1]
+        spec = _ST_DTYPE.get(dname)
+        if spec is None:
+            return None
+        st_dt, is_bf16 = spec
+        shape = [int(s) for s in arr.shape]
+        a = arr.view(mx.uint16) if is_bf16 else arr
+        raw = np.ascontiguousarray(np.asarray(a)).tobytes()
+        out[name] = (st_dt, shape, raw)
+    return out
+
+
+def _write_safetensors_host(path, host_tensors, meta):
+    """Write a standard HuggingFace `.safetensors` file from host bytes with zero MLX calls."""
+    header = {}
+    if meta:
+        header["__metadata__"] = {str(k): str(v) for k, v in meta.items()}
+    offset = 0
+    chunks = []
+    for name in sorted(host_tensors):
+        st_dt, shape, raw = host_tensors[name]
+        n = len(raw)
+        header[name] = {"dtype": st_dt, "shape": shape, "data_offsets": [offset, offset + n]}
+        chunks.append(raw)
+        offset += n
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(hdr_bytes)))
+        f.write(hdr_bytes)
+        for c in chunks:
+            f.write(c)
 
 
 def _prefix_hashes(ids, lengths):
@@ -69,12 +128,12 @@ class RamEntry:
 class DiskEntry:
     __slots__ = ("length", "key_hash", "path", "file_bytes", "last_used")
 
-    def __init__(self, length, key_hash, path, file_bytes):
+    def __init__(self, length, key_hash, path, file_bytes, last_used=None):
         self.length = length
         self.key_hash = key_hash
         self.path = path
         self.file_bytes = file_bytes
-        self.last_used = time.monotonic()
+        self.last_used = time.time() if last_used is None else float(last_used)
 
 
 class PrefixCache:
@@ -101,6 +160,11 @@ class PrefixCache:
         self.ram = {}          # (length, hash) -> RamEntry
         self.disk = {}         # (length, hash) -> DiskEntry
         self._lengths = set()  # all known checkpoint lengths across RAM + disk
+        self._disk_lock = threading.Lock()
+        self._pending_disk = set()
+        self._async_disk = os.environ.get("NUEMAC_ASYNC_DISK_WRITE", "1") != "0"
+        self._write_q = None
+        self._writer = None
 
         # Telemetry
         self.stats = {
@@ -108,6 +172,7 @@ class PrefixCache:
             "ram_clones": 0,
             "disk_hits": 0,
             "disk_saves": 0,
+            "disk_dropped": 0,
             "misses": 0,
             "saved_tokens": 0,
         }
@@ -115,9 +180,14 @@ class PrefixCache:
         if self.can_disk:
             self.disk_dir.mkdir(parents=True, exist_ok=True)
             self._scan_disk()
+            if self._async_disk:
+                qsz = max(1, int(os.environ.get("NUEMAC_ASYNC_DISK_QUEUE", "4")))
+                self._write_q = queue.Queue(maxsize=qsz)
+                self._writer = threading.Thread(target=self._disk_writer_loop, daemon=True, name="prefix-nvme-io")
+                self._writer.start()
 
     def _scan_disk(self):
-        """Reload existing matching safetensors checkpoints from disk on startup."""
+        """Reload existing matching safetensors checkpoints from disk on startup (preserving LRU mtime)."""
         loaded = 0
         total_b = 0
         for p in sorted(self.disk_dir.glob("*.safetensors")):
@@ -128,9 +198,11 @@ class PrefixCache:
                     continue
                 length = int(meta["length"])
                 key_hash = meta["key_hash"]
-                sz = p.stat().st_size
-                self.disk[(length, key_hash)] = DiskEntry(length, key_hash, p, sz)
-                self._lengths.add(length)
+                st = p.stat()
+                sz = st.st_size
+                with self._disk_lock:
+                    self.disk[(length, key_hash)] = DiskEntry(length, key_hash, p, sz, last_used=st.st_mtime)
+                    self._lengths.add(length)
                 total_b += sz
                 loaded += 1
             except Exception:  # noqa: BLE001
@@ -144,10 +216,12 @@ class PrefixCache:
         return sum(e.nbytes for e in self.ram.values())
 
     def disk_bytes(self):
-        return sum(e.file_bytes for e in self.disk.values())
+        with self._disk_lock:
+            return sum(e.file_bytes for e in self.disk.values())
 
     def _rebuild_lengths(self):
-        self._lengths = {k[0] for k in self.ram} | {k[0] for k in self.disk}
+        with self._disk_lock:
+            self._lengths = {k[0] for k in self.ram} | {k[0] for k in self.disk}
 
     def peek_longest(self, ids):
         """Find longest matching prefix strictly shorter than `ids`.
@@ -155,7 +229,8 @@ class PrefixCache:
         Returns ("ram" | "disk", length, key_hash, entry) or None.
         """
         n_req = len(ids)
-        cand_lens = sorted(ln for ln in self._lengths if self.min_tokens <= ln < n_req)
+        with self._disk_lock:
+            cand_lens = sorted(ln for ln in self._lengths if self.min_tokens <= ln < n_req)
         if not cand_lens:
             return None
         hashes = _prefix_hashes(ids, cand_lens)
@@ -165,7 +240,8 @@ class PrefixCache:
             re_entry = self.ram.get(key)
             if re_entry is not None and ids[:ln] == re_entry.tokens:
                 return ("ram", ln, h, re_entry)
-            de_entry = self.disk.get(key)
+            with self._disk_lock:
+                de_entry = self.disk.get(key)
             if de_entry is not None:
                 return ("disk", ln, h, de_entry)
         return None
@@ -216,7 +292,11 @@ class PrefixCache:
                 cache = self.family.deserialize_cache(self.model, tensors, meta, need_max_len)
                 if callable(getattr(self.family, "tag_shared_prefix", None)):
                     self.family.tag_shared_prefix(cache, h, ln)
-                entry.last_used = time.monotonic()
+                entry.last_used = time.time()
+                try:
+                    os.utime(entry.path, None)
+                except OSError:
+                    pass
                 self.stats["disk_hits"] += 1
                 self.stats["saved_tokens"] += ln
                 dt = (time.perf_counter() - t0) * 1000
@@ -224,7 +304,8 @@ class PrefixCache:
                 return cache, need_max_len, None, None
             except Exception as e:  # noqa: BLE001
                 log.warning("prefix cache: NVMe restore failed for %s (%s); dropping entry", entry.path.name, e)
-                self.disk.pop(key, None)
+                with self._disk_lock:
+                    self.disk.pop(key, None)
                 try:
                     entry.path.unlink(missing_ok=True)
                 except OSError:
@@ -289,12 +370,53 @@ class PrefixCache:
         h = _prefix_hashes(tokens, [ln])[ln]
         self._save_to_disk(ln, h, cache)
 
+    def _disk_writer_loop(self):
+        while True:
+            item = self._write_q.get()
+            if item is None:
+                self._write_q.task_done()
+                return
+            length, key_hash, host_tensors, meta, path, tmp = item
+            key = (length, key_hash)
+            t0 = time.perf_counter()
+            try:
+                _write_safetensors_host(tmp, host_tensors, meta)
+                os.replace(tmp, path)
+                sz = path.stat().st_size
+                with self._disk_lock:
+                    self.disk[key] = DiskEntry(length, key_hash, path, sz, last_used=time.time())
+                    self._lengths.add(length)
+                    self.stats["disk_saves"] += 1
+                log.debug("prefix cache: async saved %d tokens (%.1f MiB) to NVMe in %.0f ms",
+                          length, sz / 2**20, (time.perf_counter() - t0) * 1000)
+                self._enforce_disk_quota()
+            except Exception as e:  # noqa: BLE001
+                log.warning("prefix cache: async NVMe save failed (%s)", e)
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            finally:
+                with self._disk_lock:
+                    self._pending_disk.discard(key)
+                self._write_q.task_done()
+
+    def flush_disk(self, timeout=10.0):
+        """Wait for any queued async NVMe checkpoint writes to finish (for tests & clean shutdown)."""
+        if self._write_q is None:
+            return True
+        deadline = time.monotonic() + float(timeout)
+        while self._write_q.unfinished_tasks > 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return self._write_q.unfinished_tasks == 0
+
     def _save_to_disk(self, length, key_hash, cache):
         if not self.can_disk or cache is None:
             return
         key = (length, key_hash)
-        if key in self.disk:
-            return
+        with self._disk_lock:
+            if key in self.disk or key in self._pending_disk:
+                return
         path = self.disk_dir / f"{length}_{key_hash}.safetensors"
         tmp = self.disk_dir / f".tmp_{os.getpid()}_{length}_{key_hash}.safetensors"
         t0 = time.perf_counter()
@@ -304,12 +426,29 @@ class PrefixCache:
             meta["model_sig"] = self.model_sig
             meta["length"] = str(length)
             meta["key_hash"] = key_hash
+            if self._write_q is not None:
+                host_tensors = _mx_to_host_tensors(tensors)
+                if host_tensors is not None:
+                    with self._disk_lock:
+                        if key in self.disk or key in self._pending_disk:
+                            return
+                        self._pending_disk.add(key)
+                    try:
+                        self._write_q.put_nowait((length, key_hash, host_tensors, meta, path, tmp))
+                        return
+                    except queue.Full:
+                        with self._disk_lock:
+                            self._pending_disk.discard(key)
+                            self.stats["disk_dropped"] += 1
+                        log.debug("prefix cache: async NVMe writer queue full; skipping save for %d tokens", length)
+                        return
             mx.save_safetensors(str(tmp), tensors, metadata=meta)
             os.replace(tmp, path)
             sz = path.stat().st_size
-            self.disk[key] = DiskEntry(length, key_hash, path, sz)
-            self._lengths.add(length)
-            self.stats["disk_saves"] += 1
+            with self._disk_lock:
+                self.disk[key] = DiskEntry(length, key_hash, path, sz, last_used=time.time())
+                self._lengths.add(length)
+                self.stats["disk_saves"] += 1
             log.debug("prefix cache: saved %d tokens (%.1f MiB) to NVMe in %.0f ms",
                       length, sz / 2**20, (time.perf_counter() - t0) * 1000)
             self._enforce_disk_quota()
@@ -323,22 +462,34 @@ class PrefixCache:
     def _enforce_disk_quota(self):
         if not self.can_disk:
             return
-        total = self.disk_bytes()
-        while total > self.max_disk_bytes and self.disk:
-            victim_key = min(self.disk, key=lambda k: self.disk[k].last_used)
-            victim = self.disk.pop(victim_key)
-            total -= victim.file_bytes
+        victims = []
+        with self._disk_lock:
+            total = sum(e.file_bytes for e in self.disk.values())
+            while total > self.max_disk_bytes and self.disk:
+                victim_key = min(self.disk, key=lambda k: self.disk[k].last_used)
+                victim = self.disk.pop(victim_key)
+                total -= victim.file_bytes
+                victims.append(victim)
+        for victim in victims:
             try:
                 victim.path.unlink(missing_ok=True)
             except OSError:
                 pass
-        self._rebuild_lengths()
+        if victims:
+            self._rebuild_lengths()
 
     def telemetry(self):
+        with self._disk_lock:
+            disk_entries = len(self.disk)
+            disk_b = sum(e.file_bytes for e in self.disk.values())
+            pending = len(self._pending_disk)
+            stats_copy = dict(self.stats)
         return {
             "ram_entries": len(self.ram),
             "ram_gib": round(self.ram_bytes() / 2**30, 3),
-            "disk_entries": len(self.disk),
-            "disk_gib": round(self.disk_bytes() / 2**30, 3),
-            **self.stats,
+            "disk_entries": disk_entries,
+            "disk_gib": round(disk_b / 2**30, 3),
+            "disk_pending": pending,
+            "async_disk": bool(self._write_q is not None),
+            **stats_copy,
         }

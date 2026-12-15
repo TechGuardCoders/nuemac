@@ -43,7 +43,7 @@ from prefix_cache import PrefixCache  # noqa: E402
 
 PROFILE = os.environ.get("NUEMAC_PROFILE") == "1"
 
-__version__ = "0.7.4"
+__version__ = "0.8.0"
 log = logging.getLogger("nuemac")
 
 
@@ -208,6 +208,8 @@ class Engine:
         self.limit = int(info["max_recommended_working_set_size"])
         mem = int(info.get("memory_size", 0)) or self.limit
         small = _tight_memory(self.limit, mem)
+        self.small = small
+        self._eager_clear_cache = small or (os.environ.get("NUEMAC_EAGER_CLEAR_CACHE", "0") == "1")
         mx.set_wired_limit(self.limit)
         # Freed buffers MLX keeps for reuse stay in memory (wired) and aren't in the peak figures. On 16-24 GB Macs
         # 512 MB of them squeezed macOS into swap or pushed tight wired limits over OOM; 128 MB keeps the reuse that matters.
@@ -230,15 +232,29 @@ class Engine:
             self.decoder = self.family.make_decoder(self.model, options)
         self.dec_seq = None              # the sequence the compiled decoder holds
         self.ctx = ctx
-        self.chunk = prefill_chunk           # while other sequences decode: they wait ~one chunk between tokens
+        # While other sequences decode: they wait ~one chunk between tokens. 256 was sized for 16-24 GB Macs;
+        # on 32+ GB Macs, MoE models (like Qwen4-35B-A3B) saturate all experts at 256 tokens and pay 4-8x extra
+        # weight reads unless chunk >= 1024. Explicit --prefill-chunk N or NUEMAC_PREFILL_CHUNK overrides.
+        if prefill_chunk <= 0:
+            env_chunk = int(os.environ.get("NUEMAC_PREFILL_CHUNK", "0") or 0)
+            if env_chunk > 0:
+                self.chunk = env_chunk
+            else:
+                self.chunk = 256 if small else int(getattr(self.family, "PREFILL_CHUNK", 1024))
+        else:
+            self.chunk = prefill_chunk
         # Nothing decoding: no one waits on a chunk, so a bigger one can read the prompt faster. Measured with
         # Inkling 2 Mini oQ3e on a 24 GB M4 Pro, 256 -> 1024 tokens: +6-9% prompt speed (1.6K-18K tokens), same
         # accuracy, +1.1-1.7 GiB peak memory (2048: no faster, +3 GiB). On a 16 GB M4 it was no faster and a 94K
         # prompt ran out of GPU memory, so "auto" (<= 0) keeps 256 below a 20 GiB GPU limit.
         alone = int(options.get("prefill_chunk_alone", 0))
         if alone <= 0:
-            alone = (prefill_chunk if small else getattr(self.family, "PREFILL_CHUNK_ALONE", 1024))
-        self.chunk_alone = max(prefill_chunk, alone)
+            env_alone = int(os.environ.get("NUEMAC_PREFILL_CHUNK_ALONE", "0") or 0)
+            if env_alone > 0:
+                alone = env_alone
+            else:
+                alone = (self.chunk if small else getattr(self.family, "PREFILL_CHUNK_ALONE", 1024))
+        self.chunk_alone = max(self.chunk, alone)
         self.family_hint("prefill_chunk", self.chunk_alone)
         self.slots = max(1, int(options.get("slots", 4)))
         # several sequences decode in one step: per-step batch views over their caches (family.batch_cache) or a
@@ -507,7 +523,9 @@ class Engine:
         prev_len = len(req.tokens)
         req.tokens.extend(part)
         req.todo = req.todo[len(part):]
-        # Mid-prefill prefix checkpointing at stride boundaries (enables shared system+tools reuse & long prompt resume)
+        # Mid-prefill prefix checkpointing at stride boundaries (enables shared system+tools reuse & long prompt resume).
+        # Cap mid-prefill NVMe writes at <= 16K tokens so a single 200K+ prompt never evicts warm system prefixes
+        # with dozens of multi-GB intermediate stride files (completed huge prompts still save once at end-of-prefill).
         pc = getattr(self, "prefix_cache", None)
         stride = getattr(self, "prefix_stride", 0)
         if (pc is not None and stride > 0 and req.cache_prompt and req.todo and not req.cancelled
@@ -515,7 +533,7 @@ class Engine:
             ck_bytes = self._bytes(band_for(len(req.tokens), self.ctx))
             if self._in_use() + ck_bytes <= self.budget:
                 pc.put_ram(req.tokens, req.cache, band_for(len(req.tokens), self.ctx), ck_bytes,
-                           clone=True, also_save_disk=pc.can_disk)
+                           clone=True, also_save_disk=(pc.can_disk and len(req.tokens) <= 16384))
         dt = time.time() - t
         req.t_prompt += dt
         self.decode_credit = dt               # decoding sequences get as much time before the next chunk
@@ -566,12 +584,89 @@ class Engine:
             self.prefilling.remove(req)
             self.decoding.append(req)
             self._pool_off()
+            if getattr(self, "_eager_clear_cache", False) or self._in_use() > 0.85 * self.budget:
+                mx.clear_cache()
+
+    def _prefill_packed(self, grp):
+        """Equal-width zero-padding packed multi-request prefill for B >= 2 eligible requests.
+
+        Runs all linear/MoE/GDN/HC projections ONCE across [B, W] tokens instead of B separate
+        weight reads (3-6x lower TTFT p95 on short-prompt and shared-prefix suffix bursts).
+        """
+        t = time.time()
+        if self.prefill_pool:
+            mx.set_cache_limit(self.prefill_pool)
+        chunk_cap = min(self.chunk if self.decoding else self.chunk_alone, 2048)
+        # Shrink group if needed so W >= 16 (keeps q8kv._batch strictly in prefill branch, never verify <= 8)
+        while len(grp) > 2 and (chunk_cap // len(grp)) < 16:
+            grp = grp[:-1]
+        W = min(min(len(r.todo) for r in grp), max(16, chunk_cap // len(grp)))
+        B = len(grp)
+        any_done = any(len(r.todo) == W for r in grp)
+        ids = mx.array([r.todo[:W] for r in grp], dtype=mx.int32)
+        batch_cache = [type(layer[0]).merge(list(layer)) for layer in zip(*[r.cache for r in grp])]
+        for r in grp:
+            r.cache = None
+        try:
+            h = self.model.model(ids, batch_cache, need_logits=any_done)
+            mx.eval(h)
+        finally:
+            for b, r in enumerate(grp):
+                if r.cache is None:
+                    r.cache = [c.extract(b) for c in batch_cache]
+        del batch_cache
+        if not self.prefill_pool:
+            mx.clear_cache()
+        dt = time.time() - t
+        self.decode_credit = dt
+        pc = getattr(self, "prefix_cache", None)
+        stride = getattr(self, "prefix_stride", 0)
+        for b, r in enumerate(grp):
+            part = r.todo[:W]
+            prev_len = len(r.tokens)
+            r.tokens.extend(part)
+            r.todo = r.todo[W:]
+            r.t_prompt += dt
+            if r.cancelled:
+                r._cap_buf = None
+                self.prefilling.remove(r)
+                self._pool_off()
+                self._finish(r, "stop")
+                continue
+            if (pc is not None and stride > 0 and r.cache_prompt and r.todo
+                    and pc.can_clone and (len(r.tokens) // stride > prev_len // stride)):
+                ck_bytes = self._bytes(band_for(len(r.tokens), self.ctx))
+                if self._in_use() + ck_bytes <= self.budget:
+                    pc.put_ram(r.tokens, r.cache, band_for(len(r.tokens), self.ctx), ck_bytes,
+                               clone=True, also_save_disk=(pc.can_disk and len(r.tokens) <= 16384))
+            if not r.todo:
+                if hasattr(self.family, "compact_cache"):
+                    self.family.compact_cache(r.cache)
+                r.snap = (len(r.tokens), self.family.snapshot(r.cache), None)
+                if pc is not None and r.cache_prompt and len(r.tokens) >= pc.min_tokens and pc.can_clone:
+                    ck_bytes = self._bytes(band_for(len(r.tokens), self.ctx))
+                    if len(r.tokens) <= 16384 and self._in_use() + ck_bytes <= self.budget:
+                        pc.put_ram(r.tokens, r.cache, band_for(len(r.tokens), self.ctx), ck_bytes,
+                                   clone=True, also_save_disk=pc.can_disk)
+                    elif pc.can_disk and (len(r.tokens) - r.reused) >= pc.min_tokens:
+                        pc.save_disk(r.tokens, r.cache)
+                logits_b = self.model.logits_from_hidden(h[b: b + 1, -1:, :])[:, -1, :]
+                r.y = r.sampler(logits_b)
+                mx.eval(r.y)
+                r.t1 = time.time()
+                self.prefilling.remove(r)
+                self.decoding.append(r)
+        self._pool_off()
+        if getattr(self, "_eager_clear_cache", False) or self._in_use() > 0.85 * self.budget:
             mx.clear_cache()
 
     def _pool_off(self):
-        """No prompt left to read: back to the small buffer pool (freed buffers are released at the next clear)."""
+        """No prompt left to read: back to the small buffer pool and release oversized prefill scratch."""
         if self.prefill_pool and not self.prefilling:
-            mx.set_cache_limit((128 if self.limit < 20 * 2**30 else 512) * 2**20)
+            limit = (128 if self.limit < 20 * 2**30 else 512) * 2**20
+            mx.set_cache_limit(limit)
+            if getattr(mx, "get_cache_memory", lambda: 0)() > limit:
+                mx.clear_cache()
 
     def _image_embeds(self, req, part):
         """Prompt embeddings for a chunk holding image stand-ins: token embeddings, with each image's features (run
@@ -844,6 +939,7 @@ class Engine:
             tp1 = time.perf_counter()
             mx.async_eval(nxts)               # queue the next step before reading this one's tokens
         tp2 = time.perf_counter()
+        finishing = []
         for r, nxt in zip(step, nxts):
             tok = r.y.item()
             r.tokens.append(tok)              # the queued step fed it: the cache holds it
@@ -853,7 +949,7 @@ class Engine:
                 stop = True
             if stop:
                 self.decoding.remove(r)
-                self._finish(r, "stop")
+                finishing.append((r, "stop"))
             else:
                 r.y = nxt
         for r in last:
@@ -862,7 +958,12 @@ class Engine:
             if r.on_token is not None:
                 r.on_token(tok)
             self.decoding.remove(r)
-            self._finish(r, "stop" if tok in self.stop_ids and not r.ignore_eos else "length")
+            finishing.append((r, "stop" if tok in self.stop_ids and not r.ignore_eos else "length"))
+        if finishing:
+            if self.group is not None and hasattr(self.group, "release_many"):
+                self.group.release_many([r for r, _ in finishing])
+            for r, reason in finishing:
+                self._finish(r, reason)
         self.decode_credit -= time.time() - t
         if PROFILE and step:
             # build: graph for this step (includes any sync the model forces, e.g. a host-side table lookup);
@@ -922,7 +1023,8 @@ class Engine:
             req.cache = None
             req.snap = None
         req.events.put(("done", req.out, self._stats(req, finish)))
-        mx.clear_cache()
+        if getattr(self, "_eager_clear_cache", False) or self._in_use() > 0.85 * self.budget:
+            mx.clear_cache()
 
     def _recover_after_error(self, e):
         """Fail in-flight requests and drop all cached GPU memory (including idle prompt-reuse caches and any
@@ -976,9 +1078,23 @@ class Engine:
             try:
                 self._admit()
                 if self.prefilling and (not self.decoding or self.decode_credit <= 0):
-                    # Shortest-Remaining-Prefill-First prevents a 30K prompt from head-of-line blocking short turns
-                    nxt_pf = min(self.prefilling, key=lambda r: len(r.todo))
-                    self._prefill_chunk(nxt_pf)
+                    packed = None
+                    if (os.environ.get("NUEMAC_PACKED_PREFILL", "1") != "0"
+                            and len(self.prefilling) >= 2 and self.group is not None
+                            and self.family.NAME == "qwen4"):
+                        elig = [r for r in self.prefilling
+                                if not r.images and not r.cancelled and r.cache is not None
+                                and len(r.tokens) <= 32768 and len(r.todo) >= 16
+                                and (self.dflash2 is None or len(r.todo) > self.dflash2.draft.window)]
+                        if len(elig) >= 2:
+                            elig.sort(key=lambda r: len(r.todo))
+                            packed = elig[:16]
+                    if packed is not None:
+                        self._prefill_packed(packed)
+                    else:
+                        # Shortest-Remaining-Prefill-First prevents a 30K prompt from head-of-line blocking short turns
+                        nxt_pf = min(self.prefilling, key=lambda r: len(r.todo))
+                        self._prefill_chunk(nxt_pf)
                 elif self.decoding:
                     self._decode_step()
             except Exception as e:  # noqa: BLE001  fail the requests in flight, keep serving
@@ -1452,8 +1568,8 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--ctx", type=int, default=98304)
-    ap.add_argument("--prefill-chunk", type=int, default=256,
-                    help="prompt tokens per step while other requests are generating (they wait about one step)")
+    ap.add_argument("--prefill-chunk", type=int, default=0,
+                    help="prompt tokens per step while other requests are generating; 0 = auto (256 on <=24 GB, family default e.g. 1024 on 32+ GB)")
     ap.add_argument("--prefill-chunk-alone", type=int, default=0,
                     help="prompt tokens per step when no request is generating; 0 = auto (1024, or the family's "
                          "choice, with a GPU limit of 20 GiB or more, else --prefill-chunk)")

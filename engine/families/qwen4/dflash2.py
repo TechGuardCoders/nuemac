@@ -21,6 +21,7 @@ and incoai/splash (Apache-2.0):
 import json
 import logging
 import math
+import os
 from pathlib import Path
 
 import mlx.core as mx
@@ -32,6 +33,23 @@ WINDOW = 2048
 BLOCK_SIZE = 8
 PROPOSAL_TOKENS = BLOCK_SIZE - 1  # 7 proposals + 1 anchor
 TOP_K_CANDS = 16
+DRAFT_Q_GROUP = 64
+ACTIVE_VOCAB_CUT = 100352         # Covers ASCII/Latin/code/JSON/math BPE merges in Qwen4's 248K vocab
+ACTIVE_VOCAB_TAIL = 512           # Always include special/chat/tool/think tokens at end of vocab
+
+
+def _qpack(w, bits, group_size=DRAFT_Q_GROUP):
+    """Quantize a 2D weight [out, in] to 4/8-bit affine if enabled and divisible by group_size."""
+    if bits in (4, 8) and w.ndim == 2 and w.shape[1] % group_size == 0:
+        return tuple(mx.quantize(w, group_size=group_size, bits=bits))
+    return w
+
+
+def _qlinear(x, w, bits, group_size=DRAFT_Q_GROUP):
+    """Linear projection supporting both quantized tuples/lists (w, scales, biases) and dense BF16 weights."""
+    if isinstance(w, (tuple, list)):
+        return mx.quantized_matmul(x, w[0], w[1], w[2], transpose=True, group_size=group_size, bits=bits)
+    return x @ w.T
 
 
 # ---- Target layer capture hook (zero extra target pass) -------------------------------------------------------------
@@ -128,9 +146,13 @@ def _dflash_conv(x, dynamic, base_kernel, group_size=16, finish=False, residual=
 
 
 class DraftLayer:
-    """One causal GQA layer of DFlash2DraftModel with attention_conv and mlp_conv."""
+    """One causal GQA layer of DFlash2DraftModel with attention_conv and mlp_conv.
 
-    def __init__(self, weights, prefix, n_q, n_kv, head_dim, conv_group, rope_theta, eps):
+    Supports 4-bit / 8-bit affine weight quantization (`draft_bits=4` by default, cutting draft
+    weight bandwidth 3.6x from 0.79 GB -> 0.22 GB while keeping target verification exact).
+    """
+
+    def __init__(self, weights, prefix, n_q, n_kv, head_dim, conv_group, rope_theta, eps, draft_bits=4):
         self.n_q = n_q
         self.n_kv = n_kv
         self.head_dim = head_dim
@@ -138,6 +160,7 @@ class DraftLayer:
         self.rope_theta = rope_theta
         self.eps = eps
         self.scale = head_dim ** -0.5
+        self.draft_bits = int(draft_bits)
 
         self.in_norm = weights[prefix + "input_layernorm.weight"]
         self.post_norm = weights[prefix + "post_attention_layernorm.weight"]
@@ -147,27 +170,38 @@ class DraftLayer:
         self.mlp_base = weights[prefix + "mlp_conv.base_kernel"]
         self.mlp_dyn_w = weights[prefix + "mlp_conv.kernel_projection.weight"]
 
-        self.q_w = weights[prefix + "self_attn.q_proj.weight"]
-        self.k_w = weights[prefix + "self_attn.k_proj.weight"]
-        self.v_w = weights[prefix + "self_attn.v_proj.weight"]
-        self.o_w = weights[prefix + "self_attn.o_proj.weight"]
+        q_w = weights[prefix + "self_attn.q_proj.weight"]
+        k_w = weights[prefix + "self_attn.k_proj.weight"]
+        v_w = weights[prefix + "self_attn.v_proj.weight"]
+        o_w = weights[prefix + "self_attn.o_proj.weight"]
         self.q_norm = weights[prefix + "self_attn.q_norm.weight"]
         self.k_norm = weights[prefix + "self_attn.k_norm.weight"]
 
-        self.gate_w = weights[prefix + "mlp.gate_proj.weight"]
-        self.up_w = weights[prefix + "mlp.up_proj.weight"]
-        self.down_w = weights[prefix + "mlp.down_proj.weight"]
+        gate_w = weights[prefix + "mlp.gate_proj.weight"]
+        up_w = weights[prefix + "mlp.up_proj.weight"]
+        down_w = weights[prefix + "mlp.down_proj.weight"]
+        self.inter_size = int(gate_w.shape[0])
 
-        # Pre-transpose linear weights for fast matmul (or use linear directly: x @ W.T)
-        self.kv_w = mx.concatenate([self.k_w, self.v_w], axis=0)
-        self.qkv_w = mx.concatenate([self.q_w, self.k_w, self.v_w], axis=0)
-        self.gate_up_w = mx.concatenate([self.gate_w, self.up_w], axis=0)
+        self.kv_w = _qpack(mx.concatenate([k_w, v_w], axis=0), self.draft_bits)
+        self.qkv_w = _qpack(mx.concatenate([q_w, k_w, v_w], axis=0), self.draft_bits)
+        self.o_w = _qpack(o_w, self.draft_bits)
+        self.gate_up_w = _qpack(mx.concatenate([gate_w, up_w], axis=0), self.draft_bits)
+        self.down_w = _qpack(down_w, self.draft_bits)
+
+    def eval_arrays(self):
+        out = []
+        for w in (self.kv_w, self.qkv_w, self.o_w, self.gate_up_w, self.down_w):
+            if isinstance(w, tuple):
+                out.extend(w)
+            else:
+                out.append(w)
+        return out
 
     def project_context_kv(self, h_ctx, start_pos):
         """Project normalized context hidden [B, T, D] into rotated K and V [B, n_kv, T, head_dim]."""
         B, T, _ = h_ctx.shape
         kv_dim = self.n_kv * self.head_dim
-        kv = h_ctx @ self.kv_w.T
+        kv = _qlinear(h_ctx, self.kv_w, self.draft_bits)
         k = kv[..., :kv_dim].reshape(B, T, self.n_kv, self.head_dim).transpose(0, 2, 1, 3)
         v = kv[..., kv_dim:].reshape(B, T, self.n_kv, self.head_dim).transpose(0, 2, 1, 3)
         k = mx.fast.rms_norm(k, self.k_norm, self.eps)
@@ -175,11 +209,7 @@ class DraftLayer:
         return k, v
 
     def __call__(self, h, ctx_k, ctx_v, ctx_mask, positions):
-        """Run one draft layer over [B, R, D] with per-lane context K/V [B, n_kv, C, hd].
-
-        positions: int scalar (single sequence) or mx.array [B] (batched per-lane offsets).
-        ctx_mask: None or additive float/bf16 mask [B, 1, R, C + R] (0 valid, -inf masked).
-        """
+        """Run one draft layer over [B, R, D] with per-lane context K/V [B, n_kv, C, hd]."""
         B, R, D = h.shape
         G = D // self.conv_group
         q_dim = self.n_q * self.head_dim
@@ -190,7 +220,7 @@ class DraftLayer:
         dyn_a = (n1 @ self.attn_dyn_w.T).reshape(B, R, 2, 2, G)
         x_a = _dflash_conv(n1, dyn_a, self.attn_base, self.conv_group, finish=False)
 
-        qkv = x_a @ self.qkv_w.T
+        qkv = _qlinear(x_a, self.qkv_w, self.draft_bits)
         q = qkv[..., :q_dim].reshape(B, R, self.n_q, self.head_dim).transpose(0, 2, 1, 3)
         k = qkv[..., q_dim: q_dim + kv_dim].reshape(B, R, self.n_kv, self.head_dim).transpose(0, 2, 1, 3)
         v = qkv[..., q_dim + kv_dim:].reshape(B, R, self.n_kv, self.head_dim).transpose(0, 2, 1, 3)
@@ -207,7 +237,7 @@ class DraftLayer:
 
         attn = mx.fast.scaled_dot_product_attention(q, k_all, v_all, scale=self.scale, mask=ctx_mask)
         attn = attn.transpose(0, 2, 1, 3).reshape(B, R, q_dim)
-        proj_a = attn @ self.o_w.T
+        proj_a = _qlinear(attn, self.o_w, self.draft_bits)
         h = _dflash_conv(proj_a, dyn_a, self.attn_base, self.conv_group, finish=True, residual=h)
 
         # 2. MLP block with dynamic conv Prepare & Residual
@@ -215,10 +245,10 @@ class DraftLayer:
         dyn_m = (n2 @ self.mlp_dyn_w.T).reshape(B, R, 2, 2, G)
         x_m = _dflash_conv(n2, dyn_m, self.mlp_base, self.conv_group, finish=False)
 
-        gu = x_m @ self.gate_up_w.T
-        inter = self.gate_w.shape[0]
+        gu = _qlinear(x_m, self.gate_up_w, self.draft_bits)
+        inter = self.inter_size
         mlp_h = nn.silu(gu[..., :inter]) * gu[..., inter:]
-        proj_m = mlp_h @ self.down_w.T
+        proj_m = _qlinear(mlp_h, self.down_w, self.draft_bits)
         h = _dflash_conv(proj_m, dyn_m, self.mlp_base, self.conv_group, finish=True, residual=h)
         return h
 
@@ -487,8 +517,13 @@ class DFlash2DraftModel:
         self.embed_tokens = target_lm.model.embed_tokens
         self.lm_head = target_lm.lm_head
 
+        self.draft_bits = int(os.environ.get("NUEMAC_DFLASH2_BITS", "4"))
+        self.vocab_prune = os.environ.get("NUEMAC_DFLASH2_VOCAB_PRUNE", "1") != "0"
+        self.active_cut = min(ACTIVE_VOCAB_CUT, self.vocab_size)
+        self.active_tail_start = max(self.active_cut, self.vocab_size - ACTIVE_VOCAB_TAIL)
+
         w = mx.load(str(self.path / "model.safetensors"))
-        self.fc_w = w["fc.weight"]
+        self.fc_w = _qpack(w["fc.weight"], self.draft_bits)
         self.hidden_norm = w["hidden_norm.weight"]
         self.norm = w["norm.weight"]
         self.sel_hidden_w = w["candidate_selector.hidden_projection.weight"]
@@ -498,24 +533,56 @@ class DFlash2DraftModel:
 
         self.layers = [
             DraftLayer(w, f"layers.{i}.", self.n_q, self.n_kv, self.head_dim,
-                       self.conv_group, self.rope_theta, self.eps)
+                       self.conv_group, self.rope_theta, self.eps, draft_bits=self.draft_bits)
             for i in range(self.n_layers)
         ]
+
+        # Zero-copy active-vocab head slices for QuantizedLinear lm_head (scores ~40.6% of 248K vocab on ASCII/code!)
+        self._pruned_head = None
+        if (self.vocab_prune and self.active_cut < self.active_tail_start
+                and hasattr(self.lm_head, "weight") and hasattr(self.lm_head, "scales")
+                and hasattr(self.lm_head, "biases") and hasattr(self.lm_head, "bits")
+                and hasattr(self.lm_head, "group_size")):
+            lh = self.lm_head
+            c, t = self.active_cut, self.active_tail_start
+            self._pruned_head = (
+                (lh.weight[:c], lh.scales[:c], lh.biases[:c]),
+                (lh.weight[t:], lh.scales[t:], lh.biases[t:]),
+                int(lh.group_size),
+                int(lh.bits),
+            )
 
         # Precompute mask token embedding [1, 1, hidden] from target's table unless checkpoint ships one
         if self.mask_emb is not None:
             self._mask_vec = self.mask_emb.reshape(1, 1, self.hidden_size).astype(mx.bfloat16)
         else:
             self._mask_vec = self.embed_tokens(mx.array([[self.mask_token_id]], dtype=mx.int32))
-        mx.eval(self._mask_vec, self.fc_w, self.hidden_norm, self.norm,
-                self.sel_hidden_w, self.pred_codebook, self.succ_codebook,
-                [l.qkv_w for l in self.layers], [l.gate_up_w for l in self.layers])
+        fc_arrs = list(self.fc_w) if isinstance(self.fc_w, tuple) else [self.fc_w]
+        lyr_arrs = [a for l in self.layers for a in l.eval_arrays()]
+        mx.eval(self._mask_vec, *fc_arrs, self.hidden_norm, self.norm,
+                self.sel_hidden_w, self.pred_codebook, self.succ_codebook, *lyr_arrs)
 
         # Attach target layer capture hooks once
         install_target_capture_hook(target_lm)
         attach_capture_wrappers(target_lm, self.target_layer_ids)
-        log.info("dflash2: loaded %s (%d layers, target_layers=%s, window=%d, block=%d)",
-                 self.path.name, self.n_layers, self.target_layer_ids, self.window, self.block_size)
+        log.info("dflash2: loaded %s (%d layers, %dbit draft, vocab_prune=%s [%d+%d/%d], target_layers=%s, window=%d, block=%d)",
+                 self.path.name, self.n_layers, self.draft_bits, self._pruned_head is not None,
+                 self.active_cut, self.vocab_size - self.active_tail_start, self.vocab_size,
+                 self.target_layer_ids, self.window, self.block_size)
+
+    def _draft_lm_head(self, h_prop, allow_pruned=True):
+        """Project draft hidden states to logits. Returns (logits, pruned_bool).
+
+        When pruned, scores zero-copy head slices [0..active_cut) + [active_tail_start..V)
+        (~40.6% of Qwen4's 248K vocab -> ~2.4x faster draft head & top16). Target verification
+        ALWAYS uses the full 248K head, preserving exact output distribution.
+        """
+        if allow_pruned and self._pruned_head is not None:
+            head_lo, head_hi, gs, bits = self._pruned_head
+            l0 = mx.quantized_matmul(h_prop, head_lo[0], head_lo[1], head_lo[2], transpose=True, group_size=gs, bits=bits)
+            l1 = mx.quantized_matmul(h_prop, head_hi[0], head_hi[1], head_hi[2], transpose=True, group_size=gs, bits=bits)
+            return mx.concatenate([l0, l1], axis=-1), True
+        return self.lm_head(h_prop), False
 
     def project_context(self, captured_hidden, start_pos):
         """Project captured 5-layer target hidden [B, T, 5*2048] into draft K/V layers.
@@ -523,7 +590,7 @@ class DFlash2DraftModel:
         start_pos: int scalar or mx.array [B] giving RoPE position of token 0 in captured_hidden.
         Returns (k_layers, v_layers, h_norm).
         """
-        h = mx.fast.rms_norm(captured_hidden @ self.fc_w.T, self.hidden_norm, self.eps)
+        h = mx.fast.rms_norm(_qlinear(captured_hidden, self.fc_w, self.draft_bits), self.hidden_norm, self.eps)
         ks, vs = [], []
         for lyr in self.layers:
             k, v = lyr.project_context_kv(h, start_pos)
@@ -541,7 +608,7 @@ class DFlash2DraftModel:
         return dkv
 
     def draft_batch(self, anchor_ids, ctx_k, ctx_v, ctx_mask, pos_arr, max_k=PROPOSAL_TOKENS,
-                    temps=None, rng_seeds=None, use_selector=True):
+                    temps=None, rng_seeds=None, use_selector=True, allow_pruned=True):
         """Run one batched DFlash2 forward for L lanes and propose up to `max_k` tokens/lane.
 
         anchor_ids: list[int] or mx.array [L] int32 (each lane's pending anchor token).
@@ -567,9 +634,10 @@ class DFlash2DraftModel:
 
         # Only rows 1..k_out predict the k_out proposals (saves lm_head compute when k_out < 7!)
         h_prop = mx.fast.rms_norm(h[:, 1: 1 + k_out, :], self.norm, self.eps)  # [L, k_out, D]
-        logits = self.lm_head(h_prop)                                          # [L, k_out, V]
+        can_prune = allow_pruned and all(t < self.active_cut or t >= self.active_tail_start for t in anchor_ids)
+        logits, is_pruned = self._draft_lm_head(h_prop, allow_pruned=can_prune)
 
-        # Top-16 candidates per (lane, pos) via fused Metal radix kernel (~0.8 ms vs ~9.4 ms mx.argpartition)
+        # Top-16 candidates per (lane, pos) via fused Metal radix kernel (~0.4-0.8 ms vs ~9.4 ms mx.argpartition)
         top_k = self.selector_top_k
         if top_k == 16 and os.environ.get("NUEMAC_SAMPLE_KERNEL") != "0":
             from nuekernels import sample as nk_sample
@@ -578,6 +646,11 @@ class DFlash2DraftModel:
         else:
             cand_ids = mx.argpartition(logits, kth=-top_k, axis=-1)[..., -top_k:].astype(mx.int32)
             unary = mx.take_along_axis(logits, cand_ids, axis=-1).astype(mx.float32)
+
+        if is_pruned:
+            # Map local pruned indices >= active_cut back to global tail token IDs [active_tail_start..V)
+            tail_shift = self.active_tail_start - self.active_cut
+            cand_ids = mx.where(cand_ids >= self.active_cut, cand_ids + tail_shift, cand_ids)
 
         if use_selector:
             sel_h = (h_prop @ self.sel_hidden_w.T).astype(mx.float32)  # [L, k_out, 256]
@@ -869,13 +942,13 @@ class AdaptiveKController:
     and binned acceptance rates (separate for greedy vs sampled lanes).
     """
 
-    # Exact measured step times (ms) on Studio 2 M4 Max (with MoE reshape+pad-128, QSA8 attend_verify,
-    # fused GDN commit_and_verify, and Metal top16_rows). Online EMA refines every (L, k) cell live.
+    # Updated DFlash2 v2 step-time priors (ms) on M4 Max with 4-bit draft + pruned draft lm_head
+    # (saves ~6-10 ms/step on draft forward + head). Online EMA refines every (L, k) cell live.
     _PRIOR_GRID = {
-        1:  {0: 9.9,  1: 17.0, 2: 19.0, 3: 21.0, 4: 22.8, 5: 24.5, 6: 25.9, 7: 27.2},
-        4:  {0: 15.3, 1: 27.5, 2: 35.0, 3: 41.9, 4: 48.5, 5: 54.6, 6: 58.2, 7: 61.5},
-        8:  {0: 21.0, 1: 42.0, 2: 52.5, 3: 62.3, 4: 78.0, 5: 92.3, 6: 93.5, 7: 94.7},
-        16: {0: 33.7, 1: 64.0, 2: 81.5, 3: 97.8, 4: 122.0, 5: 146.4, 6: 146.4, 7: 146.5},
+        1:  {0: 9.5,  1: 12.5, 2: 14.2, 3: 15.8, 4: 17.4, 5: 19.0, 6: 20.4, 7: 21.8},
+        4:  {0: 15.0, 1: 22.0, 2: 28.5, 3: 35.0, 4: 41.0, 5: 47.0, 6: 50.5, 7: 54.0},
+        8:  {0: 21.0, 1: 36.0, 2: 45.5, 3: 55.0, 4: 69.0, 5: 82.0, 6: 83.5, 7: 85.0},
+        16: {0: 33.0, 1: 57.0, 2: 73.0, 3: 88.5, 4: 112.0, 5: 134.0, 6: 134.5, 7: 135.0},
     }
 
     def __init__(self, fixed_k=None):
@@ -907,29 +980,35 @@ class AdaptiveKController:
     def _prob_bin(self, p):
         return min(4, max(0, int(p * 5.0)))
 
-    def calibrated_q(self, raw_p, is_sampled):
+    def calibrated_q(self, raw_p, is_sampled, req=None):
+        """Per-request calibrated acceptance probability (avoids earlier prose requests poisoning code!)."""
         b = self._prob_bin(raw_p)
-        key = (bool(is_sampled), b)
-        tot = self.bin_tot.get(key, 0.0)
-        if tot < 8.0:
-            # Conservative well-calibrated prior before online warmup
-            return max(0.05, min(0.98, raw_p * (0.88 if is_sampled else 0.94)))
-        return max(0.05, min(0.98, self.bin_hits[key] / tot))
+        last_full = bool(getattr(req, "_df_last_full", False)) if req is not None else False
+        prior_scale = (0.92 if last_full else 0.86) if is_sampled else (0.97 if last_full else 0.93)
+        prior_q = max(0.05, min(0.98, raw_p * prior_scale))
+        if req is not None:
+            bh = getattr(req, "_df_bin_hits", None)
+            bt = getattr(req, "_df_bin_tot", None)
+            if bh is not None and bt is not None:
+                key = (bool(is_sampled), b)
+                tot = bt.get(key, 0.0)
+                if tot >= 4.0:
+                    # Smooth Bayesian blend with 4-sample prior so new turns adapt immediately
+                    return max(0.05, min(0.98, (bh.get(key, 0.0) + 4.0 * prior_q) / (tot + 4.0)))
+        return prior_q
 
     def should_draft(self, L, max_k, reqs, is_sampled_per_lane):
         """Fast pre-draft gate: decide whether to run draft_batch() at all.
 
-        Avoids paying ~15-20 ms of draft_batch() overhead on low-predictability batches
-        where k=0 is already optimal, while probing every 12 steps so batches that
-        transition from prose/reasoning into code immediately re-engage speculation.
-        Does NOT inspect target outputs (purely past acceptance history + cost model).
+        Uses per-request AL EMA + fast probe cadence (every 6 steps at L <= 4, 12 at L > 4)
+        so prose->code transitions re-engage DFlash2 immediately.
         """
         if max_k <= 0:
             return False
         if self.fixed_k is not None:
             return int(self.fixed_k) > 0
 
-        # Ensure every request has an optimistic initial AL EMA and probe counter
+        probe_every = 6 if L <= 4 else 12
         need_probe = False
         est_als = []
         for r, samp in zip(reqs, is_sampled_per_lane):
@@ -938,9 +1017,10 @@ class AdaptiveKController:
                 al = 4.5 if samp else 6.0
                 r._df_al_ema = al
                 r._df_k0_streak = 0
+                r._df_last_full = False
                 need_probe = True
             else:
-                if getattr(r, "_df_k0_streak", 0) >= 12:
+                if getattr(r, "_df_k0_streak", 0) >= probe_every:
                     need_probe = True
             est_als.append(al)
         if need_probe:
@@ -949,17 +1029,16 @@ class AdaptiveKController:
         c0 = max(1e-3, self.step_cost_ms(L, 0))
         base_rate = 1.0 / c0
         mean_al = sum(est_als) / max(1, L)
-        # Check if k=min(7, max_k) or k=min(3, max_k) is within 5% of beating plain k=0
-        for k in (min(3, max_k), min(7, max_k)):
+        for k in (min(3, max_k), min(5, max_k), min(7, max_k)):
             if k <= 0:
                 continue
             ck = max(1e-3, self.step_cost_ms(L, k))
             capped_al = min(mean_al, float(k + 1))
-            if (capped_al / ck) >= base_rate * 0.95:
+            if (capped_al / ck) >= base_rate * 0.92:
                 return True
         return False
 
-    def choose_k(self, L, max_k, top1_probs_per_lane, is_sampled_per_lane):
+    def choose_k(self, L, max_k, top1_probs_per_lane, is_sampled_per_lane, reqs=None):
         """Pick uniform k in 0..max_k maximizing expected tokens/ms across all L lanes.
 
         Does NOT inspect target outputs (purely a function of draft probs + cost model),
@@ -970,13 +1049,7 @@ class AdaptiveKController:
         if self.fixed_k is not None:
             return min(int(self.fixed_k), max_k)
 
-        # Evaluate economically viable k candidates:
-        # At L >= 4, k=1 (max AL=2.0 vs >=2.0x step cost) can never beat k=0; focus on k in {0, 3, 7}
-        # (and k=5 only for L <= 4 where MoE pad-128 hasn't flattened R=96..128).
-        cand_ks = [k for k in (1, 2, 3, 5, 7) if k <= max_k] if L <= 2 else [k for k in (3, 7) if k <= max_k]
-        if max_k not in cand_ks and max_k >= 2:
-            cand_ks.append(max_k)
-
+        cand_ks = list(range(1, max_k + 1))
         best_k = 0
         best_rate = L / max(1e-3, self.step_cost_ms(L, 0))
         for k in cand_ks:
@@ -984,10 +1057,11 @@ class AdaptiveKController:
             for b in range(L):
                 ps = top1_probs_per_lane[b]
                 samp = is_sampled_per_lane[b]
+                req_b = reqs[b] if reqs is not None else None
                 e_b = 1.0
                 prod = 1.0
                 for t in range(k):
-                    q_i = self.calibrated_q(ps[t] if t < len(ps) else 0.5, samp)
+                    q_i = self.calibrated_q(ps[t] if t < len(ps) else 0.5, samp, req=req_b)
                     prod *= q_i
                     e_b += prod
                 exp_toks += e_b
@@ -999,12 +1073,10 @@ class AdaptiveKController:
 
     def record(self, L, k, step_ms, top1_probs_per_lane, is_sampled_per_lane, accepted_per_lane,
                reqs=None, clean_cost=True, probed=False):
-        # Update cost EMA only on clean measurements (avoid polluting k=0 cost with draft/flush probe steps)
         if clean_cost:
             key_c = (L, k)
             prev = self.cost_ema.get(key_c)
             self.cost_ema[key_c] = step_ms if prev is None else (0.85 * prev + 0.15 * step_ms)
-        # Update per-lane AL EMA & k=0 streak for pre-draft gate
         if reqs is not None:
             for b, r in enumerate(reqs):
                 samp = bool(is_sampled_per_lane[b])
@@ -1012,28 +1084,31 @@ class AdaptiveKController:
                 if k > 0:
                     m = int(accepted_per_lane[b])
                     obs_al = float(m + 1)
-                    # If lane accepted all k < 7 drafts, don't artificially cap its AL estimate at k+1
-                    if k < PROPOSAL_TOKENS and m >= k:
+                    full = (m >= k)
+                    r._df_last_full = full
+                    if k < PROPOSAL_TOKENS and full:
                         obs_al = min(float(PROPOSAL_TOKENS + 1), obs_al + 1.5)
-                    r._df_al_ema = 0.72 * ema + 0.28 * obs_al
+                    r._df_al_ema = 0.70 * ema + 0.30 * obs_al
                     r._df_k0_streak = 0
+                    # Per-request bin calibration (fast 0.90 decay so prose->code switches cleanly)
+                    bh = getattr(r, "_df_bin_hits", None)
+                    bt = getattr(r, "_df_bin_tot", None)
+                    if bh is None:
+                        bh, bt = {}, {}
+                        r._df_bin_hits, r._df_bin_tot = bh, bt
+                    ps = top1_probs_per_lane[b]
+                    for j in range(min(k, m + 1)):
+                        if j >= len(ps):
+                            break
+                        bk = (samp, self._prob_bin(ps[j]))
+                        bt[bk] = bt.get(bk, 0.0) * 0.90 + 1.0
+                        bh[bk] = bh.get(bk, 0.0) * 0.90 + (1.0 if j < m else 0.0)
                 elif probed:
-                    # Probe ran draft_batch() and choose_k() rejected speculation -> cool down for 12 steps
-                    r._df_al_ema = 0.72 * ema + 0.28 * 2.0
+                    r._df_last_full = False
+                    r._df_al_ema = 0.75 * ema + 0.25 * 2.0
                     r._df_k0_streak = 1
                 else:
                     r._df_k0_streak = getattr(r, "_df_k0_streak", 0) + 1
-        # Update per-bin calibration (for every drafted position up to first rejection)
-        for b in range(L):
-            m = int(accepted_per_lane[b])
-            samp = bool(is_sampled_per_lane[b])
-            ps = top1_probs_per_lane[b]
-            for j in range(min(k, m + 1)):
-                if j >= len(ps):
-                    break
-                bk = (samp, self._prob_bin(ps[j]))
-                self.bin_tot[bk] = self.bin_tot.get(bk, 0.0) * 0.995 + 1.0
-                self.bin_hits[bk] = self.bin_hits.get(bk, 0.0) * 0.995 + (1.0 if j < m else 0.0)
         # Update telemetry
         st = self.stats_by_L.setdefault(L, {"steps": 0, "k_gt_0": 0, "total_rows": 0, "total_accepted": 0, "total_ms": 0.0})
         st["steps"] += 1
@@ -1154,12 +1229,18 @@ class DFlash2Runner:
             dr = None
             pos_arr = mx.array(self.draft_batch_kv.pos, dtype=mx.int32)
         else:
+            # Allow active-vocab head pruning only when recent 16 tokens across all lanes stay inside active ranges
+            cut, tstart = self.draft.active_cut, self.draft.active_tail_start
+            allow_pruned = all(
+                all(tok < cut or tok >= tstart for tok in r.tokens[-16:])
+                for r in reqs
+            )
             ctx_k, ctx_v, ctx_mask, pos_arr = self.draft_batch_kv.active_kv_and_mask(self.draft.block_size)
             dr = self.draft.draft_batch(
                 anchors, ctx_k, ctx_v, ctx_mask, pos_arr,
-                max_k=draft_k_max, temps=temps, use_selector=True,
+                max_k=draft_k_max, temps=temps, use_selector=True, allow_pruned=allow_pruned,
             )
-            k_step = self.ctrl.choose_k(L, draft_k_max, dr["top1_probs"], is_sampled)
+            k_step = self.ctrl.choose_k(L, draft_k_max, dr["top1_probs"], is_sampled, reqs=reqs)
 
         if k_step <= 0:
             # Controller chose k=0 (either via fast pre-draft skip or after a probe)
@@ -1305,11 +1386,11 @@ class DFlash2Runner:
         self._deferred_counts = counts
         self._deferred_rows = list(reqs)
 
-        # Commit accepted target hidden states to BatchedDraftKV (only projecting up to max(counts) rows!)
+        # Commit accepted target hidden states to BatchedDraftKV asynchronously (overlaps next step setup!)
         max_c = max(counts)
         ks, vs, _ = self.draft.project_context(cap_h[:, :max_c, :], pos_arr)
         self.draft_batch_kv.append_per_lane(ks, vs, counts)
-        mx.eval(self.draft_batch_kv.k, self.draft_batch_kv.v)
+        mx.async_eval(self.draft_batch_kv.k, self.draft_batch_kv.v)
 
         step_ms = (_time.perf_counter() - t_cycle0) * 1000.0
         self.ctrl.record(L, k_step, step_ms, dr["top1_probs"], is_sampled, accepted_m,

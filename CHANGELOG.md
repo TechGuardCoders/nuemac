@@ -2,6 +2,16 @@
 
 Speeds are from `nuemac bench`: a base Mac mini M4 (10-core GPU, 16 GB) at 96K context unless a line says otherwise.
 
+## 0.8.0 - 2026-12-15: Nuemac Studio Turbo v2 (64 GB M4 Max Qwen4-35B-A3B)
+
+- **Native Metal `oMLX 0.8.6rc2` + `--ple mmap` (`+51.5%` GPU KV pool):** validated with prebuilt `omlx 0.8.6rc2` native Metal kernels (`fa256_attention`, `sparse_index`, `quant_matmul`, `oqh`, `moe_staging`) and `--ple mmap`, shrinking resident model weights from `31.97` to **`20.04 GiB`** and expanding the live GPU KV pool from `23.13` to **`35.05 GiB`** (**~4.00M unique live tokens** per 64 GB Mac Studio).
+- **Wave 1 — Adaptive prefill chunking & zero-stall async NVMe prefix cache (`server.py`, `prefix_cache.py`):** `--prefill-chunk 0` (`auto`: `1024` on `32+ GB`, `256` on `<=24 GB`), pure-host background Safetensors NVMe writer thread (`NUEMAC_ASYNC_DISK_WRITE=1`) eliminating synchronous disk stalls during decode, restart-safe LRU `mtime` persistence (`0.551 s` cold-restart restore), mid-prefill stride disk cap (`<= 16,384` tokens), and `_pool_off` oversized scratch cleanup.
+- **Wave 2A — O(1) Paged KV Pool (`_PagedRaggedQ8KV`, `PAGE_SIZE=256`, `q8kv.py`):** zero-copy aligned shared-prefix page refcounting and **`0.008 ms` `filter()`** (bit-exact parity on MLX).
+- **Wave 2B — Native Metal Sparse Indexer Top-K + 2-Block Sparse Prefill (`q8kv.py`, `qsa8.py`):** wired `sparse_index.fast.qsa_topk_indices` (`1.28–1.33×` faster, bit-exact, pre-sorted) and 2-block cooperative `_PREFILL_SPARSE_2BLK` Metal kernel (`max_abs_err = 0.000000`).
+- **Wave 2C — Equal-Width Zero-Padding Packed Multi-Request Prefill (`server.py`, `q8kv.py`):** `_prefill_packed` cuts `N=8..32` burst TTFT p95 by **`30–41%`** (`5.64 s -> 3.65 s` at `N=32`) and boosts solo prefill to **`1,612 tok/s`** (**`1,350 tok/s` under 4 active decoders**, **`2.08×`**) and `N=32` decode to **`475.1 tok/s`** (`+4.2%`).
+- **Wave 3 — DFlash2 v2 Opt-In Speculative Engine (`dflash2.py`):** 4-bit affine draft quantization (`0.79 -> 0.22 GB`), zero-copy active-vocab pruned draft `lm_head` (`40.6%` of 248K vocab; full 248K target verify), per-request Bayesian `AdaptiveKController` (`k in 1..7`), and async `BatchedDraftKV` commit (`165.2 median / 208.1 peak tok/s` solo code; `270.4 wall / 308.5 effective tok/s` at `N=4` code).
+- **MLX `ArraysCache` Slice-Alias Fix (`DecodeBatch.release_many` + `mx.take`):** eliminated `+25.7 GiB` peak GPU spike (`55.61 -> 29.89 GiB`) and `+13.3 GiB` zombie idle memory (`35.67 -> 22.38 GiB`) on simultaneous `N=32` completions. Added `22/22` unit tests (`tests/test_turbo_v2.py`) and benchmark gate (`bench/studio_v2_gate.py`). [Report](results/2026-12-15-qwen4-studio-turbo-v2/README.md).
+
 ## Unreleased: Nuemac Turbo for Inkling 2 Mini (16 GB M4 & 24 GB M4 Pro)
 
 - **`K8V4` asymmetric global KV cache (`--kv-bits 4` default; `--kv-bits 8` fallback) across `q8attn.py`, `slots.py`,

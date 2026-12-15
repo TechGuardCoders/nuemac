@@ -20,10 +20,13 @@ log = logging.getLogger("nuemac.qwen4")
 
 NAME = "qwen4"
 MODEL_TYPES = frozenset({"qwen4_moe"})
-TESTED_OMLX = ("0.8.5",)
-# Prompt reading (engine): keep 4 GiB of freed buffers between 2048-token chunks instead of clearing them each chunk.
-# 24K-token prompt on a 64 GB M4 Max: 36.4 s -> 29.0 s, +1.5 GiB peak (8 GiB with 8192 chunks: 26.3 s, +3.7 GiB).
+TESTED_OMLX = ("0.8.5", "0.8.6rc2", "0.8.6")
+# Prompt reading (engine):
+# - PREFILL_CHUNK: chunk width while other requests are decoding. 1024 (vs 256) avoids 4x redundant MoE weight reads
+#   on 64 GB Studios while keeping decode inter-token jitter bounded. Override via --prefill-chunk or NUEMAC_PREFILL_CHUNK.
+# - PREFILL_POOL_GB: keep 2 GiB of freed buffers between chunks (re-allocating workspaces cost ~40% of prompt time).
 PREFILL_POOL_GB = 2.0
+PREFILL_CHUNK = 1024
 PREFILL_CHUNK_ALONE = 4096
 BF16_SLACK = 1.3          # see _per_token
 # Attention K/V stored compactly by default (q8kv.py):
@@ -151,8 +154,9 @@ OMLX_KERNEL_PATCHES = (
 )
 
 
-def apply_kernel_patches(vlm_model):
+def apply_kernel_patches(vlm_model, *, is_oqh=False):
     import importlib
+    import os
 
     applied = []
     for module, fn, takes_model in OMLX_KERNEL_PATCHES:
@@ -162,6 +166,16 @@ def apply_kernel_patches(vlm_model):
             applied.append(fn[len("apply_"):-len("_patch")])
         except Exception as e:  # noqa: BLE001  as oMLX: a patch that doesn't fit this build is skipped
             log.warning("qwen4: oMLX kernel patch %s not applied: %s", fn, e)
+    # Opt-in INT8 Activation Prefill (oMLX 0.8.5/0.8.6rc2 qwen35_oq_a8; skipped on oQh trellis builds)
+    if os.environ.get("NUEMAC_A8_PREFILL", "0") == "1" and not is_oqh:
+        try:
+            from omlx.patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
+
+            min_tok = int(os.environ.get("NUEMAC_A8_PREFILL_MIN_TOKENS", "128"))
+            if apply_qwen35_oq_a8_patch(vlm_model, min_tokens=min_tok):
+                applied.append(f"oq_a8(min={min_tok})")
+        except Exception as e:  # noqa: BLE001
+            log.warning("qwen4: oQ A8 prefill patch not applied: %s", e)
     log.info("qwen4: oMLX kernel patches: %s", ", ".join(applied))
 
 
@@ -203,8 +217,15 @@ def load(model_path, options):
         # (bit-exact; 2 expert launches a layer instead of 3, and the layout its fused routed-expert decode needs)
         from omlx.patches.moe_gate_up_fusion import apply_moe_gate_up_fusion
 
-        log.info("qwen4: MoE gate/up fused in %d layers", apply_moe_gate_up_fusion(model))
-        apply_kernel_patches(model)
+        is_oqh = False
+        try:
+            from omlx.utils.model_loading import is_oqh_checkpoint
+
+            is_oqh = bool(is_oqh_checkpoint(str(model_path)))
+        except Exception:  # noqa: BLE001
+            pass
+        log.info("qwen4: MoE gate/up fused in %d layers (oqh=%s)", apply_moe_gate_up_fusion(model), is_oqh)
+        apply_kernel_patches(model, is_oqh=is_oqh)
         from . import turbo
 
         turbo.install()
@@ -342,19 +363,70 @@ class DecodeBatch:
             self.rows += new
         return self.cache, list(self.rows)
 
+    @staticmethod
+    def _extract_detached(c, k):
+        """Extract row `k` from batched cache `c` without aliasing the full B-lane MLX buffer.
+
+        `mlx_lm.models.cache.ArraysCache.extract(k)` uses `a[k:k+1]` which shares the entire B-lane
+        Metal buffer (even `mx.contiguous(a[0:1])` keeps the full B-lane buffer alive!). `mx.take`
+        allocates a true 1-row buffer, preventing +12-22 GiB zombie memory after N=32 bursts.
+        """
+        out = c.extract(k)
+        if hasattr(out, "cache") and isinstance(out.cache, list) and hasattr(c, "cache") and isinstance(c.cache, list):
+            idx_arr = mx.array([k], dtype=mx.int32)
+            out.cache = [mx.take(a, idx_arr, axis=0) if a is not None else None for a in c.cache]
+        return out
+
+    @staticmethod
+    def _cache_arrays(cache):
+        arrs = []
+        for c in cache:
+            if hasattr(c, "cache") and isinstance(c.cache, list):
+                arrs.extend(a for a in c.cache if isinstance(a, mx.array))
+            else:
+                for attr in ("keys", "values"):
+                    v = getattr(c, attr, None)
+                    if isinstance(v, mx.array):
+                        arrs.append(v)
+                    elif isinstance(v, (tuple, list)):
+                        arrs.extend(a for a in v if isinstance(a, mx.array))
+                for attr in ("_tail_k", "_tail_p", "_pooled_index_keys", "_ix_tail_k", "_ix_tail_p", "_ix_bank"):
+                    v = getattr(c, attr, None)
+                    if isinstance(v, mx.array):
+                        arrs.append(v)
+        return arrs
+
     def release(self, r):
         """Give r its own caches back (no-op when it is not in the batch)."""
-        if r not in self.rows:
+        self.release_many([r])
+
+    def release_many(self, reqs):
+        """Extract multiple leaving requests cleanly and run at most ONE `filter()` pass.
+
+        When all N lanes finish on the same step (e.g. N=32 batch), `keep` is empty so zero
+        intermediate `filter()` copies are allocated and the batch is dropped immediately.
+        """
+        want_ids = {id(r) for r in reqs}
+        leaving = [(i, row) for i, row in enumerate(self.rows) if id(row) in want_ids]
+        if not leaving:
             return
-        k = self.rows.index(r)
-        r.cache = [c.extract(k) for c in self.cache]
-        self.rows.pop(k)
+        extracted_arrs = []
+        for k, r in leaving:
+            r.cache = [self._extract_detached(c, k) for c in self.cache]
+            extracted_arrs.extend(self._cache_arrays(r.cache))
+        leave_idx = {k for k, _ in leaving}
+        keep = [i for i in range(len(self.rows)) if i not in leave_idx]
+        self.rows = [self.rows[i] for i in keep]
         if not self.rows:
+            if extracted_arrs:
+                mx.eval(*extracted_arrs)
             self.cache = None
         else:
-            keep = [i for i in range(len(self.rows) + 1) if i != k]
             for c in self.cache:
                 c.filter(keep)
+            surviving = self._cache_arrays(self.cache)
+            if extracted_arrs or surviving:
+                mx.eval(*(extracted_arrs + surviving))
 
 
 def decode_batch(model):
