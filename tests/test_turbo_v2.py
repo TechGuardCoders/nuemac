@@ -38,9 +38,10 @@ if "mlx" not in sys.modules or not hasattr(sys.modules.get("mlx.core"), "array")
     mx.uint8 = _DType("uint8", np.uint8)
 
     class _FakeArray:
-        def __init__(self, arr, dtype):
-            self._arr = np.ascontiguousarray(arr)
-            self.dtype = dtype
+        def __init__(self, arr, dtype=None):
+            dt = dtype or mx.int32
+            self._arr = np.ascontiguousarray(arr, dtype=(dt.np_dt if dtype is not None else None))
+            self.dtype = dt
             self.shape = self._arr.shape
 
         def view(self, new_dt):
@@ -50,7 +51,10 @@ if "mlx" not in sys.modules or not hasattr(sys.modules.get("mlx.core"), "array")
             return self._arr if dtype is None else self._arr.astype(dtype)
 
     mx._FakeArray = _FakeArray
+    mx.array = _FakeArray
     mx.clear_cache = lambda: None
+    mx.take = lambda a, idx, axis=0: _FakeArray(np.take(np.asarray(a), np.asarray(idx), axis=axis), a.dtype)
+    mx.eval = lambda *args: None
 
     def _fake_load(path, return_metadata=False):
         with open(path, "rb") as f:
@@ -153,6 +157,45 @@ class AsyncPrefixCacheTests(unittest.TestCase):
                                      max_disk_gb=(one_sz + 64) / 2**30, min_tokens=64)
             self.assertIn((100, h_old), pc2.disk)
             self.assertNotIn((100, h_hot), pc2.disk)
+
+
+class DecodeBatchReleaseTests(unittest.TestCase):
+    def test_release_many_single_filter_and_detached_arrays(self):
+        from families.qwen4 import DecodeBatch
+
+        class _FakeArraysCache:
+            def __init__(self, arr):
+                self.cache = [arr]
+                self.filter_calls = 0
+
+            def extract(self, idx):
+                sub = _FakeArraysCache(self.cache[0])
+                return sub
+
+            def filter(self, keep):
+                self.filter_calls += 1
+                self.cache = [mx.take(self.cache[0], mx.array(keep, dtype=mx.int32), axis=0)]
+
+        arr = mx.array(np.arange(4 * 8, dtype=np.float32).reshape(4, 8), dtype=mx.float32)
+        layer = _FakeArraysCache(arr)
+        reqs = [types.SimpleNamespace(cache=None) for _ in range(4)]
+        db = DecodeBatch()
+        db.rows = list(reqs)
+        db.cache = [layer]
+
+        # Partial batch release: 2 leave, 2 stay -> exactly ONE filter call, detached 1-row extracts
+        db.release_many([reqs[0], reqs[2]])
+        self.assertEqual(layer.filter_calls, 1)
+        self.assertEqual(len(db.rows), 2)
+        self.assertEqual(reqs[0].cache[0].cache[0].shape, (1, 8))
+        self.assertEqual(reqs[2].cache[0].cache[0].shape, (1, 8))
+        np.testing.assert_array_equal(np.asarray(reqs[2].cache[0].cache[0]), np.arange(16, 24, dtype=np.float32).reshape(1, 8))
+
+        # Final release of remaining 2: ZERO additional filter calls, batch dropped cleanly
+        db.release_many([reqs[1], reqs[3]])
+        self.assertEqual(layer.filter_calls, 1)
+        self.assertIsNone(db.cache)
+        self.assertEqual(db.rows, [])
 
 
 if __name__ == "__main__":

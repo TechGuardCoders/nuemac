@@ -661,9 +661,12 @@ class Engine:
             mx.clear_cache()
 
     def _pool_off(self):
-        """No prompt left to read: back to the small buffer pool (freed buffers are released at the next clear)."""
+        """No prompt left to read: back to the small buffer pool and release oversized prefill scratch."""
         if self.prefill_pool and not self.prefilling:
-            mx.set_cache_limit((128 if self.limit < 20 * 2**30 else 512) * 2**20)
+            limit = (128 if self.limit < 20 * 2**30 else 512) * 2**20
+            mx.set_cache_limit(limit)
+            if getattr(mx, "get_cache_memory", lambda: 0)() > limit:
+                mx.clear_cache()
 
     def _image_embeds(self, req, part):
         """Prompt embeddings for a chunk holding image stand-ins: token embeddings, with each image's features (run
@@ -936,6 +939,7 @@ class Engine:
             tp1 = time.perf_counter()
             mx.async_eval(nxts)               # queue the next step before reading this one's tokens
         tp2 = time.perf_counter()
+        finishing = []
         for r, nxt in zip(step, nxts):
             tok = r.y.item()
             r.tokens.append(tok)              # the queued step fed it: the cache holds it
@@ -945,7 +949,7 @@ class Engine:
                 stop = True
             if stop:
                 self.decoding.remove(r)
-                self._finish(r, "stop")
+                finishing.append((r, "stop"))
             else:
                 r.y = nxt
         for r in last:
@@ -954,7 +958,12 @@ class Engine:
             if r.on_token is not None:
                 r.on_token(tok)
             self.decoding.remove(r)
-            self._finish(r, "stop" if tok in self.stop_ids and not r.ignore_eos else "length")
+            finishing.append((r, "stop" if tok in self.stop_ids and not r.ignore_eos else "length"))
+        if finishing:
+            if self.group is not None and hasattr(self.group, "release_many"):
+                self.group.release_many([r for r, _ in finishing])
+            for r, reason in finishing:
+                self._finish(r, reason)
         self.decode_credit -= time.time() - t
         if PROFILE and step:
             # build: graph for this step (includes any sync the model forces, e.g. a host-side table lookup);

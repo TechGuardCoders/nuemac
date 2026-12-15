@@ -363,19 +363,70 @@ class DecodeBatch:
             self.rows += new
         return self.cache, list(self.rows)
 
+    @staticmethod
+    def _extract_detached(c, k):
+        """Extract row `k` from batched cache `c` without aliasing the full B-lane MLX buffer.
+
+        `mlx_lm.models.cache.ArraysCache.extract(k)` uses `a[k:k+1]` which shares the entire B-lane
+        Metal buffer (even `mx.contiguous(a[0:1])` keeps the full B-lane buffer alive!). `mx.take`
+        allocates a true 1-row buffer, preventing +12-22 GiB zombie memory after N=32 bursts.
+        """
+        out = c.extract(k)
+        if hasattr(out, "cache") and isinstance(out.cache, list) and hasattr(c, "cache") and isinstance(c.cache, list):
+            idx_arr = mx.array([k], dtype=mx.int32)
+            out.cache = [mx.take(a, idx_arr, axis=0) if a is not None else None for a in c.cache]
+        return out
+
+    @staticmethod
+    def _cache_arrays(cache):
+        arrs = []
+        for c in cache:
+            if hasattr(c, "cache") and isinstance(c.cache, list):
+                arrs.extend(a for a in c.cache if isinstance(a, mx.array))
+            else:
+                for attr in ("keys", "values"):
+                    v = getattr(c, attr, None)
+                    if isinstance(v, mx.array):
+                        arrs.append(v)
+                    elif isinstance(v, (tuple, list)):
+                        arrs.extend(a for a in v if isinstance(a, mx.array))
+                for attr in ("_tail_k", "_tail_p", "_pooled_index_keys", "_ix_tail_k", "_ix_tail_p", "_ix_bank"):
+                    v = getattr(c, attr, None)
+                    if isinstance(v, mx.array):
+                        arrs.append(v)
+        return arrs
+
     def release(self, r):
         """Give r its own caches back (no-op when it is not in the batch)."""
-        if r not in self.rows:
+        self.release_many([r])
+
+    def release_many(self, reqs):
+        """Extract multiple leaving requests cleanly and run at most ONE `filter()` pass.
+
+        When all N lanes finish on the same step (e.g. N=32 batch), `keep` is empty so zero
+        intermediate `filter()` copies are allocated and the batch is dropped immediately.
+        """
+        want_ids = {id(r) for r in reqs}
+        leaving = [(i, row) for i, row in enumerate(self.rows) if id(row) in want_ids]
+        if not leaving:
             return
-        k = self.rows.index(r)
-        r.cache = [c.extract(k) for c in self.cache]
-        self.rows.pop(k)
+        extracted_arrs = []
+        for k, r in leaving:
+            r.cache = [self._extract_detached(c, k) for c in self.cache]
+            extracted_arrs.extend(self._cache_arrays(r.cache))
+        leave_idx = {k for k, _ in leaving}
+        keep = [i for i in range(len(self.rows)) if i not in leave_idx]
+        self.rows = [self.rows[i] for i in keep]
         if not self.rows:
+            if extracted_arrs:
+                mx.eval(*extracted_arrs)
             self.cache = None
         else:
-            keep = [i for i in range(len(self.rows) + 1) if i != k]
             for c in self.cache:
                 c.filter(keep)
+            surviving = self._cache_arrays(self.cache)
+            if extracted_arrs or surviving:
+                mx.eval(*(extracted_arrs + surviving))
 
 
 def decode_batch(model):

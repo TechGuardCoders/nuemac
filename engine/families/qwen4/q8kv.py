@@ -1250,12 +1250,14 @@ def _classes():
                 po = self._ix_pooled[idx]
                 cache._index_offset = ln
                 cache._tail_start = ts
+                idx_arr = mx.array([idx], dtype=mx.int32)
                 if tlen > 0:
-                    cache._tail_k = mx.contiguous(self._ix_tail_k[idx: idx + 1, :tlen])
+                    cache._tail_k = mx.contiguous(mx.take(self._ix_tail_k, idx_arr, axis=0)[:, :tlen])
                     pos = self._ix_tail_p
-                    cache._tail_p = mx.contiguous(pos[:, idx: idx + 1, :tlen] if pos.ndim == 3 else pos[idx: idx + 1, :tlen])
+                    p_row = mx.take(pos, idx_arr, axis=1)[:, :, :tlen] if pos.ndim == 3 else mx.take(pos, idx_arr, axis=0)[:, :tlen]
+                    cache._tail_p = mx.contiguous(p_row)
                 if po > 0 and self._ix_bank is not None:
-                    cache._pooled_index_keys = mx.contiguous(self._ix_bank[idx: idx + 1, :po])
+                    cache._pooled_index_keys = mx.contiguous(mx.take(self._ix_bank, idx_arr, axis=0)[:, :po])
                     cache._pooled_index_offset = po
                     cache._pooled_index_ratio = self._ix_ratio
             return cache
