@@ -54,7 +54,17 @@ if "mlx" not in sys.modules or not hasattr(sys.modules.get("mlx.core"), "array")
     mx.array = _FakeArray
     mx.clear_cache = lambda: None
     mx.take = lambda a, idx, axis=0: _FakeArray(np.take(np.asarray(a), np.asarray(idx), axis=axis), a.dtype)
+    mx.zeros_like = lambda a: _FakeArray(np.zeros_like(np.asarray(a)), a.dtype)
+    mx.concatenate = lambda arrs, axis=0: _FakeArray(np.concatenate([np.asarray(a) for a in arrs], axis=axis), arrs[0].dtype)
     mx.eval = lambda *args: None
+    mlx_lm_cache = types.ModuleType("mlx_lm.models.cache")
+    mlx_lm_cache.ArraysCache = type("ArraysCache", (), {})
+    mlx_lm_cache.CacheList = type("CacheList", (), {})
+    mlx_lm_cache.KVCache = type("KVCache", (), {})
+    mlx_lm_models = types.ModuleType("mlx_lm.models")
+    mlx_lm_models.cache = mlx_lm_cache
+    sys.modules.setdefault("mlx_lm.models", mlx_lm_models)
+    sys.modules.setdefault("mlx_lm.models.cache", mlx_lm_cache)
 
     def _fake_load(path, return_metadata=False):
         with open(path, "rb") as f:
@@ -196,6 +206,30 @@ class DecodeBatchReleaseTests(unittest.TestCase):
         self.assertEqual(layer.filter_calls, 1)
         self.assertIsNone(db.cache)
         self.assertEqual(db.rows, [])
+
+
+class InklingBatchConvTests(unittest.TestCase):
+    def test_mixed_warm_and_cold_conv_states_preserved(self):
+        from families.inkling2 import BatchConv
+
+        warm = [mx.array(np.ones((1, 3, 4), dtype=np.float32) * 7.0, dtype=mx.float32)]
+        cold = [None]
+        bc = BatchConv([warm, cold])
+        stacked = bc[0]
+        self.assertIsNotNone(stacked)
+        self.assertEqual(stacked.shape, (2, 3, 4))
+        np.testing.assert_array_equal(np.asarray(stacked)[0], np.ones((3, 4), dtype=np.float32) * 7.0)
+        np.testing.assert_array_equal(np.asarray(stacked)[1], np.zeros((3, 4), dtype=np.float32))
+
+        # Both cold -> None
+        self.assertIsNone(BatchConv([[None], [None]])[0])
+
+        # Write back detaches rows cleanly
+        updated = mx.array(np.arange(24, dtype=np.float32).reshape(2, 3, 4), dtype=mx.float32)
+        bc[0] = updated
+        self.assertEqual(warm[0].shape, (1, 3, 4))
+        self.assertEqual(cold[0].shape, (1, 3, 4))
+        np.testing.assert_array_equal(np.asarray(cold[0])[0], np.arange(12, 24, dtype=np.float32).reshape(3, 4))
 
 
 if __name__ == "__main__":

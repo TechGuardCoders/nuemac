@@ -253,7 +253,12 @@ class Engine:
             if env_alone > 0:
                 alone = env_alone
             else:
-                alone = (self.chunk if small else getattr(self.family, "PREFILL_CHUNK_ALONE", 1024))
+                if small:
+                    # 24 GB M4 Pro has 8+ GiB KV headroom and handles 512-token solo prefill chunks cleanly
+                    # (16 GB stays at 256 to protect peak GPU memory headroom).
+                    alone = 512 if mem >= 23 * 2**30 else self.chunk
+                else:
+                    alone = getattr(self.family, "PREFILL_CHUNK_ALONE", 1024)
         self.chunk_alone = max(self.chunk, alone)
         self.family_hint("prefill_chunk", self.chunk_alone)
         self.slots = max(1, int(options.get("slots", 4)))
@@ -596,24 +601,38 @@ class Engine:
         t = time.time()
         if self.prefill_pool:
             mx.set_cache_limit(self.prefill_pool)
-        chunk_cap = min(self.chunk if self.decoding else self.chunk_alone, 2048)
-        # Shrink group if needed so W >= 16 (keeps q8kv._batch strictly in prefill branch, never verify <= 8)
-        while len(grp) > 2 and (chunk_cap // len(grp)) < 16:
+        is_qwen4 = (self.family.NAME == "qwen4")
+        if is_qwen4:
+            chunk_cap = min(self.chunk if self.decoding else self.chunk_alone, 2048)
+            min_w = 16
+        else:
+            # On 16-24 GB Macs, cap total packed tokens at 512 so 4-8 short prompts pack into 1 forward pass
+            # without risking Metal OOM spikes.
+            base_cap = max(self.chunk if self.decoding else self.chunk_alone, 512)
+            chunk_cap = min(base_cap, 512 if self.small else 1024)
+            min_w = 4
+        # Shrink group if needed so W >= min_w (keeps qwen4 q8kv._batch strictly in prefill branch, never verify <= 8)
+        while len(grp) > 2 and (chunk_cap // len(grp)) < min_w:
             grp = grp[:-1]
-        W = min(min(len(r.todo) for r in grp), max(16, chunk_cap // len(grp)))
+        W = min(min(len(r.todo) for r in grp), max(min_w, chunk_cap // len(grp)))
         B = len(grp)
         any_done = any(len(r.todo) == W for r in grp)
         ids = mx.array([r.todo[:W] for r in grp], dtype=mx.int32)
-        batch_cache = [type(layer[0]).merge(list(layer)) for layer in zip(*[r.cache for r in grp])]
-        for r in grp:
-            r.cache = None
-        try:
-            h = self.model.model(ids, batch_cache, need_logits=any_done)
+        if is_qwen4:
+            batch_cache = [type(layer[0]).merge(list(layer)) for layer in zip(*[r.cache for r in grp])]
+            for r in grp:
+                r.cache = None
+            try:
+                h = self.model.model(ids, batch_cache, need_logits=any_done)
+                mx.eval(h)
+            finally:
+                for b, r in enumerate(grp):
+                    if r.cache is None:
+                        r.cache = [c.extract(b) for c in batch_cache]
+        else:
+            batch_cache = self.family.batch_cache([r.cache for r in grp])
+            h = self.model.model(ids, batch_cache)
             mx.eval(h)
-        finally:
-            for b, r in enumerate(grp):
-                if r.cache is None:
-                    r.cache = [c.extract(b) for c in batch_cache]
         del batch_cache
         if not self.prefill_pool:
             mx.clear_cache()
@@ -650,7 +669,8 @@ class Engine:
                                    clone=True, also_save_disk=pc.can_disk)
                     elif pc.can_disk and (len(r.tokens) - r.reused) >= pc.min_tokens:
                         pc.save_disk(r.tokens, r.cache)
-                logits_b = self.model.logits_from_hidden(h[b: b + 1, -1:, :])[:, -1, :]
+                logits_fn = getattr(self.model, "logits_from_hidden", self.model.lm_head)
+                logits_b = logits_fn(h[b: b + 1, -1:, :])[:, -1, :]
                 r.y = r.sampler(logits_b)
                 mx.eval(r.y)
                 r.t1 = time.time()
@@ -1080,15 +1100,18 @@ class Engine:
                 if self.prefilling and (not self.decoding or self.decode_credit <= 0):
                     packed = None
                     if (os.environ.get("NUEMAC_PACKED_PREFILL", "1") != "0"
-                            and len(self.prefilling) >= 2 and self.group is not None
-                            and self.family.NAME == "qwen4"):
+                            and len(self.prefilling) >= 2
+                            and ((self.group is not None and self.family.NAME == "qwen4")
+                                 or (self.family.NAME == "inkling2" and hasattr(self.family, "batch_cache")))):
+                        min_todo = 16 if self.family.NAME == "qwen4" else 4
+                        max_b = 16 if self.family.NAME == "qwen4" else 8
                         elig = [r for r in self.prefilling
                                 if not r.images and not r.cancelled and r.cache is not None
-                                and len(r.tokens) <= 32768 and len(r.todo) >= 16
+                                and len(r.tokens) <= 32768 and len(r.todo) >= min_todo
                                 and (self.dflash2 is None or len(r.todo) > self.dflash2.draft.window)]
                         if len(elig) >= 2:
                             elig.sort(key=lambda r: len(r.todo))
-                            packed = elig[:16]
+                            packed = elig[:max_b]
                     if packed is not None:
                         self._prefill_packed(packed)
                     else:

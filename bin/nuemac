@@ -31,8 +31,13 @@ wait_ready() {
   done
   echo; die "server did not become ready in 4 min; see: nuemac logs"
 }
-omlx_python() { for p in /opt/homebrew/opt/omlx/libexec/bin/python /usr/local/opt/omlx/libexec/bin/python; do
-  [ -x "$p" ] && { echo "$p"; return 0; }; done; return 1; }
+omlx_python() {
+  if [ -n "${NUEMAC_PYTHON:-}" ] && [ -x "$NUEMAC_PYTHON" ]; then echo "$NUEMAC_PYTHON"; return 0; fi
+  for p in "$PREFIX/venv/bin/python" /opt/homebrew/opt/omlx/libexec/bin/python /usr/local/opt/omlx/libexec/bin/python; do
+    [ -x "$p" ] && { echo "$p"; return 0; }
+  done
+  return 1
+}
 installed() { omlx_python >/dev/null && [ -f "$PREFIX/models/$MODEL_DIR/.verified" ]; }
 # MODEL_PATH in $PREFIX/settings serves your own build of the active model (same family and layout, e.g. a
 # re-quantization) from that folder instead of the downloaded weights; the model's other settings still apply.

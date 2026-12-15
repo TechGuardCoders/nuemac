@@ -23,7 +23,7 @@ log = logging.getLogger("nuemac.inkling2")
 
 NAME = "inkling2"
 MODEL_TYPES = frozenset({"inkling2_loop", "inkling2"})
-TESTED_OMLX = ("0.8.2", "0.8.3")
+TESTED_OMLX = ("0.8.2", "0.8.3", "0.8.5", "0.8.6rc2", "0.8.6")
 KV_BITS = 4
 
 # Below this many cached keys the plain MLX-ops path decodes faster end to end:
@@ -36,7 +36,7 @@ class WindowKVCache(KVCache):
     """Sliding-window visit: keeps the last window-1 keys plus the new ones,
     contiguous and in order (what oMLX's banded kernels expect)."""
 
-    def __init__(self, window, slack=256):
+    def __init__(self, window, slack=128):
         super().__init__()
         self.window = window
         self.slack = slack
@@ -269,6 +269,23 @@ def install_attend_patch():
     ink.Inkling2Attention.attend = attend
     if hasattr(ink.Inkling2TextModel, "visit_caches"):
         install_visit_caches_patch(ink)
+    _install_text_call_compat(ink)
+
+
+def _install_text_call_compat(ink):
+    """oMLX 0.8.6+ requires positional `(inputs, cache, input_embeddings, capture)` on Inkling2TextModel.__call__."""
+    import inspect
+
+    orig_call = ink.Inkling2TextModel.__call__
+    if getattr(orig_call, "_nuemac_compat", False):
+        return
+    params = list(inspect.signature(orig_call).parameters.values())
+    if len(params) >= 5 and params[4].name == "capture" and params[4].default is inspect.Parameter.empty:
+        def compat_call(self, inputs, cache=None, input_embeddings=None, capture=None):
+            return orig_call(self, inputs, cache, input_embeddings, {} if capture is None else capture)
+
+        compat_call._nuemac_compat = True
+        ink.Inkling2TextModel.__call__ = compat_call
 
 
 def install_visit_caches_patch(ink):
@@ -355,6 +372,45 @@ def shrink_weights(model, head_bits, attn_bits=8):
     mx.clear_cache()
 
 
+def _prewarm_omlx_caches(model):
+    """Pre-materialize oMLX 0.8.6+ per-layer FP32 norm stacks and BF16 loop weights outside mx.compile()."""
+    from omlx.patches.inkling2 import model as ink
+
+    keep_fn = getattr(ink, "_keep_fp32_weight", None)
+    stack_fn = getattr(ink, "_fp32_norm_stack", None)
+    bf16_fn = getattr(ink, "_bf16_loop_weights", None)
+    if keep_fn is None and bf16_fn is None:
+        return
+    if keep_fn is not None and stack_fn is not None and hasattr(model.model, "norm"):
+        keep_fn(model.model.norm)
+        stack_fn(model.model, (model.model.norm,), "final")
+    for layer in model.model.layers:
+        if keep_fn is not None and stack_fn is not None:
+            norms = ((layer.attn_norm, layer.mlp_norm) if getattr(layer, "sliding", False)
+                     else (layer.q_input_norm, layer.k_input_norm, layer.v_input_norm, layer.mlp_norm))
+            for norm in norms:
+                keep_fn(norm)
+            object.__setattr__(
+                layer,
+                "_omlx_norm_w",
+                (stack_fn(layer, norms[:-1], "attn"), stack_fn(layer, norms[-1:], "mlp")),
+            )
+        if bf16_fn is not None and hasattr(layer, "loop_down"):
+            bf16_fn(layer)
+
+
+def _per_token(model):
+    """(kv_bytes_per_token, indexer_bytes_per_token) for /status telemetry and shared-prefix accounting."""
+    args = model.args.text if hasattr(model.args, "text") else model.args
+    sched = model.model._schedule
+    n_global = sum(1 for idx, _p in sched if not args.is_sliding(idx))
+    v_bits = getattr(model, "kv_bits", KV_BITS)
+    k_per_head = args.head_dim + 2 * 2 * (args.head_dim // 64)
+    v_per_head = (args.head_dim * v_bits // 8) + 2 * 2 * (args.head_dim // 64)
+    per_tok = n_global * args.num_key_value_heads * (k_per_head + v_per_head)
+    return per_tok, 0
+
+
 # -- the family interface the engine calls ------------------------------------
 
 def load(model_path, options):
@@ -370,6 +426,7 @@ def load(model_path, options):
     if nrot:
         log.info("inkling2: %d expert projections in a Hadamard-rotated basis", nrot)
     shrink_weights(model, int(options.get("head_bits", 6)), int(options.get("attn_bits", 8)))
+    _prewarm_omlx_caches(model)
     kv_bits = int(options.get("kv_bits", 0) or KV_BITS)
     if kv_bits not in (4, 8):
         kv_bits = KV_BITS
@@ -621,13 +678,15 @@ class BatchConv:
 
     def __getitem__(self, slot):
         states = [c[slot] for c in self.convs]
-        if any(s is None for s in states):
+        if all(s is None for s in states):
             return None
-        return mx.concatenate(states, axis=0)
+        ref = next(s for s in states if s is not None)
+        return mx.concatenate([s if s is not None else mx.zeros_like(ref) for s in states], axis=0)
 
     def __setitem__(self, slot, value):
         for i, c in enumerate(self.convs):
-            c[slot] = value[i:i + 1]
+            # Use mx.take so each lane owns an isolated 1-row buffer instead of aliasing the full B-lane tensor
+            c[slot] = mx.take(value, mx.array([i], dtype=mx.int32), axis=0)
 
 
 def batch_cache(caches):
@@ -654,7 +713,9 @@ def cache_bytes(model, max_len):
     k_per_head = args.head_dim + 2 * 2 * (args.head_dim // 64)
     v_per_head = (args.head_dim * v_bits // 8) + 2 * 2 * (args.head_dim // 64)
     per_key = args.num_key_value_heads * (k_per_head + v_per_head)
-    window_keys = args.sliding_window_size + HINTS["prefill_chunk"] + 256                       # keep + chunk + slack
+    # compact_cache() trims every finished prompt's WindowKVCache down to (window + 64) keys,
+    # so charging (window + 128) accurately accounts for active + idle slots without +60 MiB/slot phantom bloat.
+    window_keys = args.sliding_window_size + 128
     win = 2 * args.swa_num_key_value_heads * args.swa_head_dim * 2 * window_keys
     return n_global * per_key * max_len + n_window * win
 
