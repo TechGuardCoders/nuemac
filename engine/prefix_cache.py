@@ -256,6 +256,14 @@ class PrefixCache:
         """
         tier, ln, h, entry = match
         key = (ln, h)
+        if tier == "ram" and (entry.cache is None or key not in self.ram):
+            # Budget eviction between peek_longest() and claim() may have spilled this RAM entry to disk.
+            with self._disk_lock:
+                de = self.disk.get(key)
+            if de is not None:
+                tier, entry = "disk", de
+            else:
+                return None
         if tier == "ram":
             entry.last_used = time.monotonic()
             entry.hits += 1

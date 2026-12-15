@@ -2,7 +2,13 @@
 
 Speeds are from `nuemac bench`: a base Mac mini M4 (10-core GPU, 16 GB) at 96K context unless a line says otherwise.
 
-## 0.8.0 - 2026-12-15: Nuemac Studio Turbo v2 (64 GB M4 Max Qwen4-35B-A3B)
+## 0.8.0 - 2026-12-15: Nuemac Turbo v2 (Mac Studio Qwen4-35B-A3B & Mac mini Inkling 2 Mini)
+
+- **Inkling 2 Mini Turbo v2 (16 GB M4 & 24 GB M4 Pro, `oMLX 0.8.6rc2` native + packed prefill):**
+  - Added full `oMLX 0.8.6rc2` native Metal compatibility (`_install_text_call_compat`, `_prewarm_omlx_caches`, `fastpath.py` `_EVAL_EVERY` compile guard, `NUEMAC_PYTHON` override in `bin/nuemac`, `_per_token` `13.0 KiB/tok` telemetry, compacted `WindowKVCache` accounting `-60 MiB/slot`).
+  - Extended equal-width zero-padding packed multi-request prefill (`_prefill_packed`) to `inkling2` (`<=512` tok/step on 16–24 GB Macs) + `512`-token solo prefill chunks on 24 GB Macs, fixed `BatchConv` mixed warm/cold padding + `mx.take` buffer detach, and fixed tight-memory `PrefixCache.claim()` RAM-eviction-to-disk fallback race (`23/23` unit tests PASS).
+  - **24 GB M4 Pro (`Inkling-2-Mini-oQ3e`, 256K):** `N=1` **`41.9 -> 47.6 tok/s` (`+13.6%`)**, `N=2` **`55.1 -> 66.9` (`+21.3%`)**, `N=4` **`63.2 -> 83.9` (`+32.7%`, TTFT `-57%`)**, `N=8` **`71.5 -> 97.1–98.2 tok/s` (`+36–37%`, TTFT `6.66 -> 1.99–2.12 s` = `3.2×`)**, `N=12` **`99.6 tok/s`**, 32K needle prefill **`289.5 -> 372.3 tok/s` (`+28.6%`)**, 4-agent burst **`2.23 -> 1.50 s` (`-33%`)**, cold-restart NVMe **`0.63 s`** (`52 ms` load).
+  - **16 GB M4 (`Inkling-2-Mini-TG-MLX`, 96K):** `N=1` **`26.4 -> 27.3` (`+3.5%`)**, `N=2` **`34.1 -> 35.6` (`+4.3%`)**, `N=4` **`39.0 -> 47.1 tok/s` (`+20.9%`, TTFT `4.67 -> 2.27 s` = `2.05×`)**, 32K needle prefill **`206.8 tok/s` (`147.9 s`, `+36%`)**, Vision + `12/12` QA PASS. [Report](results/2026-12-15-inkling2-turbo-v2/README.md).
 
 - **Native Metal `oMLX 0.8.6rc2` + `--ple mmap` (`+51.5%` GPU KV pool):** validated with prebuilt `omlx 0.8.6rc2` native Metal kernels (`fa256_attention`, `sparse_index`, `quant_matmul`, `oqh`, `moe_staging`) and `--ple mmap`, shrinking resident model weights from `31.97` to **`20.04 GiB`** and expanding the live GPU KV pool from `23.13` to **`35.05 GiB`** (**~4.00M unique live tokens** per 64 GB Mac Studio).
 - **Wave 1 — Adaptive prefill chunking & zero-stall async NVMe prefix cache (`server.py`, `prefix_cache.py`):** `--prefill-chunk 0` (`auto`: `1024` on `32+ GB`, `256` on `<=24 GB`), pure-host background Safetensors NVMe writer thread (`NUEMAC_ASYNC_DISK_WRITE=1`) eliminating synchronous disk stalls during decode, restart-safe LRU `mtime` persistence (`0.551 s` cold-restart restore), mid-prefill stride disk cap (`<= 16,384` tokens), and `_pool_off` oversized scratch cleanup.

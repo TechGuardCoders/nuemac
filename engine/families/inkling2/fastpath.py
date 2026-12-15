@@ -286,9 +286,18 @@ class Decoder:
         fn = self.fns.get(bucket)
         if fn is None:
             def step(tok, o, *flat):
-                caches = self._unflatten(flat, o, bucket)
-                logits = self.model(tok, cache=caches)[:, -1, :]
-                return (logits, *self._flatten(caches))
+                from omlx.patches.inkling2 import model as ink
+
+                prev_eval = getattr(ink, "_EVAL_EVERY", 0)
+                if prev_eval:
+                    ink._EVAL_EVERY = 0
+                try:
+                    caches = self._unflatten(flat, o, bucket)
+                    logits = self.model(tok, cache=caches)[:, -1, :]
+                    return (logits, *self._flatten(caches))
+                finally:
+                    if prev_eval:
+                        ink._EVAL_EVERY = prev_eval
 
             fn = self.fns[bucket] = mx.compile(step)
         return fn
