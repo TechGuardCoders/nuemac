@@ -10,7 +10,7 @@ each model and hardware tier, served as an OpenAI-compatible API on your own mac
 
 - **16 GB M4 Mac mini / Air / Pro (`inkling-2-mini-tg`, Nuemac Turbo):** 26.4–27.1 tok/s decode, 96K context + images, **up to 4 users/agents** (**39.0 tok/s** total, `+10–15%` batched), `K8V4` (`-23.5%` global KV), RAM + NVMe prefix cache, 94.2% match to the full model.
 - **24 GB M4 Pro Mac mini / MacBook Pro (`inkling-2-mini-oq3e`, Nuemac Turbo):** 42.5 tok/s decode, 256K context + images, **up to 8 concurrent agents** (**71.5 tok/s** total, `+12–27%` batched), `K8V4` (`~660K+` live GPU KV pool) + NVMe prefix cache, **0.44 s** multi-turn TTFT (`22.2×` faster) and **2.23 s** 4-agent burst TTFT (`26.8×` faster).
-- **64 GB M4 Max Mac Studio — Nuemac Turbo (`qwen4-35b-a3b-oq4e`):** **131.0 tok/s** single-user decode (**270.2 tok/s** on code with opt-in `--draft dflash2`), **up to 32 concurrent agents** (**456.1 tok/s** aggregate), **1M native context**, **2.55M–2.76M** unique live GPU KV pool (`3.3×` smaller with shared prefixes) + **32+ GiB** NVMe prefix cache, **0.095 s** next-turn TTFT.
+- **64 GB M4 Max Mac Studio — Nuemac Turbo v2 (`0.8.0`, `qwen4-35b-a3b-oq4e`):** **137.0 tok/s** single-user decode (**152.4 tok/s** code; **208.1 tok/s** peak with opt-in `--draft dflash2`), **1,612 tok/s** cold prefill (**1,350 tok/s** under 4 active decoders), **up to 32 concurrent agents** (**475.1 tok/s** aggregate, `3.65 s` burst TTFT p95), **1M native context**, **`35.05 GiB` (~4.00M unique)** live GPU KV pool (`--ple mmap` + O(1) paged KV) + **32+ GiB** async NVMe prefix cache (**0.55 s** cold-restart restore).
 
 Prompts, documents and answers never leave your machine, and there's no per-token bill.
 
@@ -42,7 +42,7 @@ prompt.)
 | MacBook Pro 14" (M4, 2024) | 16 GB | supported; expect Mac mini speeds |
 | iMac 24" (M4, 2024) | 16 GB | supported |
 | Mac mini M4 Pro, MacBook Pro M4 Pro/Max, any M4 Mac with 24 GB+ | 24 GB or more | **measured (Nuemac Turbo · 256K build)**: 42.5 tok/s solo, **up to 8 concurrent agents (71.5 tok/s total)**, **0.44 s** next-turn TTFT, **2.23 s** 4-agent burst TTFT |
-| Mac Studio (M4 Max, 40-core GPU) | 64 GB | **measured (Nuemac Turbo · Qwen4-35B-A3B)**: **131.0 tok/s** solo (**270.2 tok/s** w/ DFlash2), **up to 32 concurrent agents** (**456.1 tok/s** total), **1M native context**, **2.55M–2.76M** live GPU KV pool, **0.095 s** next-turn TTFT |
+| Mac Studio (M4 Max, 40-core GPU) | 64 GB | **measured (Nuemac Turbo v2 · Qwen4-35B-A3B)**: **137.0 tok/s** solo (`152.4` code), **1,612 tok/s** prefill (**1,350 tok/s** under load), **up to 32 concurrent agents (475.1 tok/s total)**, **1M native context**, **`35.05 GiB` (~4.0M unique)** live GPU KV pool, **0.55 s** cold NVMe restore |
 | M1, M2, M3 and newer Macs with 16 GB | 16 GB | should run the same build; not measured (`nuemac bench`) |
 
 Every M4 reads memory at 120 GB/s and decode follows memory bandwidth, so 8-core-GPU models should decode close to
@@ -134,7 +134,7 @@ telemetry and no per-token bill.
 
 | Model | Machine checked | Speed | Recipe |
 | --- | --- | --- | --- |
-| **Qwen4-35B-A3B** (oQ4e), **Nuemac Turbo** — **1M native context**, **32 concurrent slots**, `K8V4` (`8.75 KiB/tok`), RAM + NVMe prefix cache: `qwen4-35b-a3b-oq4e` | Mac Studio M4 Max, 64 GB | **131.0 tok/s** single-user (**270.2 tok/s** w/ opt-in DFlash2 on code); **456.1 tok/s** aggregate at 32 slots; **0.095 s** multi-turn TTFT (`66.8x`); **520K-token needle PASS** (`47.88 GiB` peak); **2.55M–2.76M** unique GPU KV pool (`5M+` shared) | [qwen4-35b-a3b](docs/recipes/qwen4-35b-a3b.md) / [report](results/2026-12-08-qwen4-studio-turbo/README.md) |
+| **Qwen4-35B-A3B** (oQ4e), **Nuemac Turbo v2 (`0.8.0`)** — **1M native context**, **32 concurrent slots**, `K8V4` (`8.75 KiB/tok`), `--ple mmap`, O(1) paged KV, packed prefill, async NVMe cache: `qwen4-35b-a3b-oq4e` | Mac Studio M4 Max, 64 GB | **137.0 tok/s** solo (`152.4` code; `208.1` peak w/ DFlash2 v2); **475.1 tok/s** aggregate at 32 slots (`3.65 s` TTFT p95); **1,612 tok/s** prefill (**1,350 tok/s** under load); **216K two-hop & 520K needle PASS**; **`35.05 GiB` (~4.0M unique)** GPU KV pool (`6M+` shared) | [qwen4-35b-a3b](docs/recipes/qwen4-35b-a3b.md) / [v2 report](results/2026-12-15-qwen4-studio-turbo-v2/README.md) |
 | **Inkling 2 Mini**, [Tech Guard MLX quant](https://huggingface.co/Techguardai/Inkling-2-Mini-TG-MLX) (11.2 GB, 94.2% match to the full model), **Nuemac Turbo** `K8V4`, 96K context, text + images: `inkling-2-mini-tg` (16 GB default) | Mac mini M4, 16 GB | **26.4–27.1 tok/s** decode; **34.1 / 39.0 tok/s** total at 2 / 4 requests (`+10–15%`); 44.7 tok/s rewriting a file; `-23.5%` global KV + NVMe prefix cache | [inkling-2-mini](docs/recipes/inkling-2-mini.md) / [report](results/2026-12-08-inkling2-turbo/README.md) |
 | **Inkling 2 Mini**, mlx-community oQ2.5e (91.1% match), 96K context, text + images: `inkling-2-mini` (16 GB default until 0.7.1) | Mac mini M4, 16 GB | **25.9 tok/s** decode, 191 tok/s prefill, 20.7 tok/s at 32K; 36.3 tok/s total at 4 requests; 43.5 tok/s rewriting a file | [inkling-2-mini](docs/recipes/inkling-2-mini.md) |
 | **Inkling 2 Mini**, MLX oQ3e, **Nuemac Turbo** `K8V4`, 256K context, **up to 8 slots**, RAM + NVMe prefix cache, text + images: `inkling-2-mini-oq3e` | Mac mini M4 Pro, 24 GB | **42.5 tok/s** decode; **55.1 / 63.2 / 71.5 tok/s** total at 2 / 4 / 8 requests (`+12–27%`); **0.44 s** multi-turn TTFT (`22.2×`); **2.23 s** 4-agent burst TTFT (`26.8×`); **0.68 s** cold NVMe restore | [inkling-2-mini, 24 GB](docs/recipes/inkling-2-mini.md#24-gb-m4-pro-256k-context) / [report](results/2026-12-08-inkling2-turbo/README.md) |
@@ -144,51 +144,55 @@ The installer picks the build for your Mac's memory: the 16 GB build below 24 GB
 Pinned downloads, memory needs and limits: [docs/supported-models.md](docs/supported-models.md). How a model
 gets here: [adding a family](docs/recipes/adding-a-family.md).
 
-## Nuemac Turbo: Qwen4-35B-A3B on a single 64 GB Mac Studio (M4 Max)
+## Nuemac Turbo v2 (`0.8.0`): Qwen4-35B-A3B on a single 64 GB Mac Studio (M4 Max)
 
-If you have a **single 64 GB Mac Studio M4 Max (40-core GPU)**, **Nuemac Turbo** delivers **131.0 tok/s**
-single-user decode out of the box (up to **270.2 tok/s** on code with opt-in `--draft dflash2`), and turns one
-desktop machine into a multi-agent server that **wins on concurrency**: up to **32 simultaneous users or coding
-agents** (**456.1 tok/s** aggregate), a **1,048,576-token (1M) native context**, a **`23.13 GiB` live shared GPU KV
-pool** (`2.55M–2.76M` unique live tokens; `3M–4.5M+` effective with shared-prefix deduplication), plus a **32+ GiB
-persistent NVMe prefix cache** that survives restarts.
+If you have a **single 64 GB Mac Studio M4 Max (40-core GPU)**, **Nuemac Turbo v2** delivers **137.0 tok/s**
+single-user decode (**152.4 tok/s** on code; up to **208.1 tok/s** peak / **308.5 tok/s** effective at `N=4` code with
+opt-in `--draft dflash2`), **1,612 tok/s** cold prefill (**1,350 tok/s** under 4 active decoders — `2.08×` faster), and
+turns one desktop machine into a multi-agent server that **wins on concurrency**: up to **32 simultaneous users or
+coding agents** (**475.1 tok/s** aggregate, `3.65 s` burst TTFT p95), a **1,048,576-token (1M) native context**, a
+**`35.05 GiB` live shared GPU KV pool** (`~4.00M` unique live tokens; `5M–7M+` effective with shared-prefix
+deduplication), plus a **32+ GiB background async NVMe prefix cache** that survives restarts with zero decode stalls.
 
-**Where Nuemac Turbo wins:** Fast for a single developer (**131.0 tok/s** standard / **270.2 tok/s** on code with
-DFlash2) and built to dominate when **8–32 concurrent agents** hammer one 64 GB Mac at once — where other MLX and
-speculative servers cap out at 1–8 lanes. Every agent's conversation stays hot in GPU RAM or NVMe so follow-up turns
-answer in **< 0.1 s** instead of re-reading thousands of tokens.
+**Where Nuemac Turbo v2 wins:** Fast for a single developer (**137.0 tok/s** standard / **152.4 tok/s** code) and built
+to dominate when **8–32 concurrent agents** hammer one 64 GB Mac at once — where other MLX and speculative servers cap
+out at 1–8 lanes. Equal-width packed multi-request prefill cuts burst TTFT p95 by **30–41%**, O(1) paged KV eliminates
+multi-GB pool reallocations (`0.008 ms` `filter()`), and `mx.take`-detached `DecodeBatch.release_many` caps `N=32` peak
+GPU memory at **`27.8–29.9 GiB`** (`22.4 GiB` settled idle).
 
 ### Single-user & concurrency numbers — one 64 GB Mac Studio M4 Max
 
-Measured on **one** 64 GB Mac Studio M4 Max (40-core GPU, `iogpu.wired_limit_mb=60000`, oMLX `0.8.5`),
-`Qwen4-35B-A3B-oQ4e-mtp` with `--ctx 1048576 --slots 32 --kv-bits 4` (`K8V4` + compacted indexer = **`8.75 KiB/tok`**,
-`60 MiB` fixed GDN state per active slot):
+Measured on **one** 64 GB Mac Studio M4 Max (40-core GPU, `iogpu.wired_limit_mb=60000`, prebuilt native Metal oMLX
+`0.8.6rc2`), `Qwen4-35B-A3B-oQ4e-mtp` with `--ctx 1048576 --slots 32 --kv-bits 4 --ple mmap` (`K8V4` + compacted
+indexer = **`8.75 KiB/tok`**, `20.04 GiB` resident weights, **`35.05 GiB`** GPU KV pool):
 
 | Concurrent agents (1 Mac Studio) | Aggregate decode | Avg speed / agent | Burst TTFT p95 | Live GPU KV pool (unique tokens, no sharing) | Avg unique context / agent |
 | --- | --- | --- | --- | --- | --- |
-| **1 agent** | **131.0 tok/s** *(270.2 w/ DFlash2)* | **131.0 tok/s** | `0.09 s` | **~2.76M tokens** *(1M max/req + idle RAM cache)* | up to **1,048,576** |
-| **4 agents** | **251.8 tok/s** *(265.4 w/ DFlash2)* | **63.0 tok/s** | `0.59 s` | **~2.74M tokens** | **~685K / agent** |
-| **8 agents** | **345.0 tok/s** | **43.1 tok/s** | `1.29 s` | **~2.71M tokens** | **~339K / agent** |
-| **16 agents** | **413.4 tok/s** | **25.8 tok/s** | `2.76 s` | **~2.66M tokens** | **~166K / agent** |
-| **24 agents** | **433.8 tok/s** | **18.1 tok/s** | `4.19 s` | **~2.60M tokens** | **~108K / agent** |
-| **32 agents** | **456.1 tok/s** | **14.3 tok/s** | `5.64 s` | **~2.55M tokens** *(3M–4.5M+ w/ shared prefix)* | **~80K / agent** *(95K–140K+ shared)* |
+| **1 agent** | **137.0 tok/s** *(152.4 code; 208.1 peak DFlash2 v2)* | **137.0 tok/s** | `0.08 s` | **~4.10M tokens** *(1M max/req + idle RAM cache)* | up to **1,048,576** |
+| **4 agents** | **250.5 tok/s** *(270.4 / 308.5 eff. code w/ DFlash2 v2)* | **62.6 tok/s** | `0.50 s` | **~4.08M tokens** | **~1.0M / agent** |
+| **8 agents** | **342.8 tok/s** | **42.9 tok/s** | **`0.90 s`** | **~4.06M tokens** | **~508K / agent** |
+| **16 agents** | **424.9 tok/s** | **26.6 tok/s** | **`1.67 s`** | **~4.04M tokens** | **~252K / agent** |
+| **24 agents** | **456.2 tok/s** | **19.0 tok/s** | **`2.48 s`** | **~4.02M tokens** | **~167K / agent** |
+| **32 agents** | **475.1 tok/s** | **14.8 tok/s** | **`3.65 s`** | **~4.00M tokens** *(5M–7M+ w/ shared prefix)* | **~125K / agent** *(155K–220K+ shared)* |
 
 ### Real-world agent, long-context & quality numbers (single node)
 
-| What matters to users (1× 64 GB Mac Studio M4 Max) | Baseline (`0.7.4`, 16 slots, 256K) | **Nuemac Turbo (`K8V4`, 32 slots, 1M)** | Gain |
+| What matters to users (1× 64 GB Mac Studio M4 Max) | Turbo v1 (`0.7.4`, `oMLX 0.8.5`) | **Nuemac Turbo v2 (`0.8.0`, `oMLX 0.8.6rc2` + `--ple mmap`)** | Gain |
 | --- | --- | --- | --- |
-| **Single-user decode (default MTP / opt-in DFlash2 code)** | `127.7 tok/s` | **`131.0 tok/s`** (**`270.2 tok/s`** w/ `--draft dflash2`) | **+2.6% / 1.77× code** |
-| **6-agent multi-turn (4.5K ctx) — next-turn TTFT** | `6.35 s` p50 | **`0.095 s` p50** (`0.104 s` max, `99.6%` cache hit) | **66.8× faster** |
-| **8 agents firing at once (shared 3.2K prompt)** | `42.05 s` TTFT p95 (`23.8 tok/s`) | **`6.49 s` TTFT p95 (`121.9 tok/s`, `90.2%` hit)** | **6.5× TTFT / 5.12× tok/s** |
-| **Shared-prefix GPU RAM (32 agents × 6K shared prompt)** | `1,720.3 MiB` (duplicated) | **`518.8 MiB`** (zero-copy shared KV slab) | **3.3× less KV RAM** |
-| **Cold-restart NVMe prefix restore (4K + 434 delta + reply)** | full re-prefill | **`0.90 s` total** (`32+ GiB` warm NVMe cache) | survives restarts |
-| **Half-million-token needle recall (`520,452` tokens)** | OOM past 256K | **PASS** (`992.4 tok/s`, **`47.88 GiB`** / `58.6 GiB` peak) | **10.7 GiB headroom left** |
-| **Quality (`nuemac qa` / KL vs BF16 @ 6K / tools)** | 12/12 / `0.00143` (`100%`) | **12/12 / `0.00168` (`100.0%` top-1) / `17/18` tools** (`9/9` native) | zero quality loss |
+| **Live GPU KV pool** | `23.13 GiB` (~2.64M unique) | **`35.05 GiB`** (**~4.00M unique**, `5M–7M+` shared) | **+51.5% KV capacity** |
+| **Cold prefill solo (11K / 44.7K prompt)** | `919–1,167 tok/s` | **`1,612.2 / 1,592.8 tok/s`** | **+40% to +75%** |
+| **Cold 42K prefill under 4 active decoders** | `~650 tok/s` | **`1,350.5 tok/s`** | **2.08× faster** |
+| **Burst TTFT p95 (`N=8 / 16 / 24 / 32`)** | `1.29 / 2.76 / 4.19 / 5.64 s` | **`0.90 / 1.67 / 2.48 / 3.65 s`** | **-30% to -41%** |
+| **8 agents firing at once (shared 3.2K prompt)** | `6.49 s` TTFT p95 | **`5.02 s` TTFT p95** (`90.3%` hit) | **-22.6% faster** |
+| **Cold-restart NVMe prefix restore (4K)** | sync disk writes | **`0.551 s` TTFT** (`4096/4524` cached, `async_disk=True`) | **Zero decode stalls** |
+| **Long-context needle recall (216K two-hop / 520K)** | 520K PASS (`992 tok/s`) | **216K two-hop decoy PASS (`1,390.4 tok/s`)** + 520K PASS | **100% PASS** |
+| **Quality (`nuemac qa` / strict JSON tools)** | `12/12` QA | **`12/12` QA / `3/3` strict JSON tools** | zero quality loss |
 
 ### Run it on your 64 GB Mac Studio
 
-Needs macOS with oMLX `0.8.5`, `xgrammar`, pinned `Qwen4-35B-A3B-oQ4e-mtp` weights (`models/qwen4-35b-a3b-oq4e.conf`),
-and the GPU wired limit set to 60 GB (`sudo sysctl iogpu.wired_limit_mb=60000`):
+Needs macOS with the prebuilt native Metal `omlx==0.8.6rc2` wheel (`pip install --pre omlx==0.8.6rc2`), `xgrammar`,
+pinned `Qwen4-35B-A3B-oQ4e-mtp` weights (`models/qwen4-35b-a3b-oq4e.conf`), and the GPU wired limit set to 60 GB
+(`sudo sysctl iogpu.wired_limit_mb=60000`):
 
 ```bash
 cd engine
@@ -199,13 +203,15 @@ cd engine
   --ctx 1048576 \
   --slots 32 \
   --kv-bits 4 \
+  --ple mmap \
   --prefix-cache-dir ~/.nuemac/prefix-cache \
   --prefix-cache-gb 32 \
-  --expect-omlx 0.8.5
+  --expect-omlx 0.8.6rc2
 ```
 
 Full setup, hardware headroom, raw JSON, and opt-in DFlash2 notes:
-[Studio Turbo report](results/2026-12-08-qwen4-studio-turbo/README.md) ·
+[Studio Turbo v2 report](results/2026-12-15-qwen4-studio-turbo-v2/README.md) ·
+[Studio Turbo v1 report](results/2026-12-08-qwen4-studio-turbo/README.md) ·
 [Qwen4 recipe](docs/recipes/qwen4-35b-a3b.md) ·
 [DFlash2 report](results/2026-12-08-qwen4-dflash2/README.md).
 
