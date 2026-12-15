@@ -20,10 +20,13 @@ log = logging.getLogger("nuemac.qwen4")
 
 NAME = "qwen4"
 MODEL_TYPES = frozenset({"qwen4_moe"})
-TESTED_OMLX = ("0.8.5",)
-# Prompt reading (engine): keep 4 GiB of freed buffers between 2048-token chunks instead of clearing them each chunk.
-# 24K-token prompt on a 64 GB M4 Max: 36.4 s -> 29.0 s, +1.5 GiB peak (8 GiB with 8192 chunks: 26.3 s, +3.7 GiB).
+TESTED_OMLX = ("0.8.5", "0.8.6rc2", "0.8.6")
+# Prompt reading (engine):
+# - PREFILL_CHUNK: chunk width while other requests are decoding. 1024 (vs 256) avoids 4x redundant MoE weight reads
+#   on 64 GB Studios while keeping decode inter-token jitter bounded. Override via --prefill-chunk or NUEMAC_PREFILL_CHUNK.
+# - PREFILL_POOL_GB: keep 2 GiB of freed buffers between chunks (re-allocating workspaces cost ~40% of prompt time).
 PREFILL_POOL_GB = 2.0
+PREFILL_CHUNK = 1024
 PREFILL_CHUNK_ALONE = 4096
 BF16_SLACK = 1.3          # see _per_token
 # Attention K/V stored compactly by default (q8kv.py):
@@ -151,8 +154,9 @@ OMLX_KERNEL_PATCHES = (
 )
 
 
-def apply_kernel_patches(vlm_model):
+def apply_kernel_patches(vlm_model, *, is_oqh=False):
     import importlib
+    import os
 
     applied = []
     for module, fn, takes_model in OMLX_KERNEL_PATCHES:
@@ -162,6 +166,16 @@ def apply_kernel_patches(vlm_model):
             applied.append(fn[len("apply_"):-len("_patch")])
         except Exception as e:  # noqa: BLE001  as oMLX: a patch that doesn't fit this build is skipped
             log.warning("qwen4: oMLX kernel patch %s not applied: %s", fn, e)
+    # Opt-in INT8 Activation Prefill (oMLX 0.8.5/0.8.6rc2 qwen35_oq_a8; skipped on oQh trellis builds)
+    if os.environ.get("NUEMAC_A8_PREFILL", "0") == "1" and not is_oqh:
+        try:
+            from omlx.patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
+
+            min_tok = int(os.environ.get("NUEMAC_A8_PREFILL_MIN_TOKENS", "128"))
+            if apply_qwen35_oq_a8_patch(vlm_model, min_tokens=min_tok):
+                applied.append(f"oq_a8(min={min_tok})")
+        except Exception as e:  # noqa: BLE001
+            log.warning("qwen4: oQ A8 prefill patch not applied: %s", e)
     log.info("qwen4: oMLX kernel patches: %s", ", ".join(applied))
 
 
@@ -203,8 +217,15 @@ def load(model_path, options):
         # (bit-exact; 2 expert launches a layer instead of 3, and the layout its fused routed-expert decode needs)
         from omlx.patches.moe_gate_up_fusion import apply_moe_gate_up_fusion
 
-        log.info("qwen4: MoE gate/up fused in %d layers", apply_moe_gate_up_fusion(model))
-        apply_kernel_patches(model)
+        is_oqh = False
+        try:
+            from omlx.utils.model_loading import is_oqh_checkpoint
+
+            is_oqh = bool(is_oqh_checkpoint(str(model_path)))
+        except Exception:  # noqa: BLE001
+            pass
+        log.info("qwen4: MoE gate/up fused in %d layers (oqh=%s)", apply_moe_gate_up_fusion(model), is_oqh)
+        apply_kernel_patches(model, is_oqh=is_oqh)
         from . import turbo
 
         turbo.install()

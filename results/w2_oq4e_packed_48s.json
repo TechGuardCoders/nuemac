@@ -1,0 +1,426 @@
+{
+  "label": "w2_oq4e_packed_48s",
+  "timestamp": "2026-12-15T12:06:16-0500",
+  "qa": {
+    "passed": 12,
+    "total": 12,
+    "details": [
+      {
+        "q": "What is the capital of Australia? Answer with one ",
+        "expected": "canberra",
+        "ok": true,
+        "got": "Canberra",
+        "err": null
+      },
+      {
+        "q": "What is 17 * 23? Answer with the number only.",
+        "expected": "391",
+        "ok": true,
+        "got": "391",
+        "err": null
+      },
+      {
+        "q": "A train leaves at 3:40 pm and the trip takes 2 hou",
+        "expected": "6:15",
+        "ok": true,
+        "got": "**6:15 pm**",
+        "err": null
+      },
+      {
+        "q": "Which planet is known as the Red Planet? One word.",
+        "expected": "mars",
+        "ok": true,
+        "got": "Mars",
+        "err": null
+      },
+      {
+        "q": "What is the chemical symbol for sodium?",
+        "expected": "na",
+        "ok": true,
+        "got": "The chemical symbol for sodium is **Na**.\n\nIt comes from the element's Latin nam",
+        "err": null
+      },
+      {
+        "q": "If a shirt costs 40 dollars and is discounted 25 p",
+        "expected": "30",
+        "ok": true,
+        "got": "30",
+        "err": null
+      },
+      {
+        "q": "Who wrote the play Romeo and Juliet? Last name onl",
+        "expected": "shakespeare",
+        "ok": true,
+        "got": "Shakespeare",
+        "err": null
+      },
+      {
+        "q": "What is the square root of 144? Number only.",
+        "expected": "12",
+        "ok": true,
+        "got": "12",
+        "err": null
+      },
+      {
+        "q": "In Python, what does len([1, 2, 3, 4]) return? Num",
+        "expected": "4",
+        "ok": true,
+        "got": "4",
+        "err": null
+      },
+      {
+        "q": "What port does HTTPS use by default? Number only.",
+        "expected": "443",
+        "ok": true,
+        "got": "443",
+        "err": null
+      },
+      {
+        "q": "Sam has 3 boxes with 12 apples each. He gives away",
+        "expected": "27",
+        "ok": true,
+        "got": "27",
+        "err": null
+      },
+      {
+        "q": "What is the largest ocean on Earth? Two words.",
+        "expected": "pacific",
+        "ok": true,
+        "got": "**Pacific Ocean**",
+        "err": null
+      }
+    ]
+  },
+  "batch_sweep": {
+    "1": {
+      "total_tok_s": 132.5,
+      "decode_tok_s": 136.0,
+      "ttft_p50_s": 0.078,
+      "ttft_p95_s": 0.078,
+      "errors": 0,
+      "runs": [
+        {
+          "done": 1,
+          "n": 1,
+          "tokens": 400,
+          "total_tok_s": 131.7,
+          "decode_tok_s": 135.2,
+          "ttft_p50_s": 0.079,
+          "ttft_p95_s": 0.079,
+          "wall_s": 3.04,
+          "cached_tokens": 0,
+          "prompt_tokens": 41,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        },
+        {
+          "done": 1,
+          "n": 1,
+          "tokens": 400,
+          "total_tok_s": 133.3,
+          "decode_tok_s": 136.8,
+          "ttft_p50_s": 0.077,
+          "ttft_p95_s": 0.077,
+          "wall_s": 3.0,
+          "cached_tokens": 0,
+          "prompt_tokens": 41,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        }
+      ]
+    },
+    "4": {
+      "total_tok_s": 237.4,
+      "decode_tok_s": 240.2,
+      "ttft_p50_s": 0.39,
+      "ttft_p95_s": 0.752,
+      "errors": 0,
+      "runs": [
+        {
+          "done": 4,
+          "n": 4,
+          "tokens": 1600,
+          "total_tok_s": 233.8,
+          "decode_tok_s": 236.4,
+          "ttft_p50_s": 0.374,
+          "ttft_p95_s": 0.865,
+          "wall_s": 6.84,
+          "cached_tokens": 0,
+          "prompt_tokens": 168,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        },
+        {
+          "done": 4,
+          "n": 4,
+          "tokens": 1600,
+          "total_tok_s": 241.1,
+          "decode_tok_s": 244.1,
+          "ttft_p50_s": 0.405,
+          "ttft_p95_s": 0.638,
+          "wall_s": 6.64,
+          "cached_tokens": 0,
+          "prompt_tokens": 168,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        }
+      ]
+    },
+    "8": {
+      "total_tok_s": 336.6,
+      "decode_tok_s": 339.3,
+      "ttft_p50_s": 0.72,
+      "ttft_p95_s": 1.022,
+      "errors": 0,
+      "runs": [
+        {
+          "done": 8,
+          "n": 8,
+          "tokens": 3200,
+          "total_tok_s": 332.5,
+          "decode_tok_s": 335.1,
+          "ttft_p50_s": 0.746,
+          "ttft_p95_s": 1.184,
+          "wall_s": 9.63,
+          "cached_tokens": 0,
+          "prompt_tokens": 327,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        },
+        {
+          "done": 8,
+          "n": 8,
+          "tokens": 3200,
+          "total_tok_s": 340.7,
+          "decode_tok_s": 343.5,
+          "ttft_p50_s": 0.695,
+          "ttft_p95_s": 0.859,
+          "wall_s": 9.39,
+          "cached_tokens": 0,
+          "prompt_tokens": 327,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        }
+      ]
+    },
+    "16": {
+      "total_tok_s": 420.7,
+      "decode_tok_s": 423.0,
+      "ttft_p50_s": 1.185,
+      "ttft_p95_s": 1.753,
+      "errors": 0,
+      "runs": [
+        {
+          "done": 16,
+          "n": 16,
+          "tokens": 6400,
+          "total_tok_s": 416.3,
+          "decode_tok_s": 418.5,
+          "ttft_p50_s": 1.221,
+          "ttft_p95_s": 1.888,
+          "wall_s": 15.37,
+          "cached_tokens": 0,
+          "prompt_tokens": 631,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        },
+        {
+          "done": 16,
+          "n": 16,
+          "tokens": 6400,
+          "total_tok_s": 425.1,
+          "decode_tok_s": 427.5,
+          "ttft_p50_s": 1.15,
+          "ttft_p95_s": 1.618,
+          "wall_s": 15.05,
+          "cached_tokens": 0,
+          "prompt_tokens": 631,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        }
+      ]
+    },
+    "24": {
+      "total_tok_s": 455.4,
+      "decode_tok_s": 457.4,
+      "ttft_p50_s": 1.778,
+      "ttft_p95_s": 2.512,
+      "errors": 0,
+      "runs": [
+        {
+          "done": 24,
+          "n": 24,
+          "tokens": 9600,
+          "total_tok_s": 451.3,
+          "decode_tok_s": 453.4,
+          "ttft_p50_s": 1.883,
+          "ttft_p95_s": 2.633,
+          "wall_s": 21.27,
+          "cached_tokens": 0,
+          "prompt_tokens": 942,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        },
+        {
+          "done": 24,
+          "n": 24,
+          "tokens": 9600,
+          "total_tok_s": 459.4,
+          "decode_tok_s": 461.3,
+          "ttft_p50_s": 1.673,
+          "ttft_p95_s": 2.391,
+          "wall_s": 20.9,
+          "cached_tokens": 0,
+          "prompt_tokens": 942,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        }
+      ]
+    },
+    "32": {
+      "total_tok_s": 458.4,
+      "decode_tok_s": 460.0,
+      "ttft_p50_s": 2.47,
+      "ttft_p95_s": 3.67,
+      "errors": 0,
+      "runs": [
+        {
+          "done": 32,
+          "n": 32,
+          "tokens": 12800,
+          "total_tok_s": 478.7,
+          "decode_tok_s": 480.4,
+          "ttft_p50_s": 2.407,
+          "ttft_p95_s": 3.568,
+          "wall_s": 26.74,
+          "cached_tokens": 0,
+          "prompt_tokens": 1244,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        },
+        {
+          "done": 32,
+          "n": 32,
+          "tokens": 12800,
+          "total_tok_s": 438.1,
+          "decode_tok_s": 439.7,
+          "ttft_p50_s": 2.534,
+          "ttft_p95_s": 3.772,
+          "wall_s": 29.22,
+          "cached_tokens": 0,
+          "prompt_tokens": 1244,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        }
+      ]
+    },
+    "48": {
+      "total_tok_s": 426.1,
+      "decode_tok_s": 427.7,
+      "ttft_p50_s": 3.667,
+      "ttft_p95_s": 7.218,
+      "errors": 0,
+      "runs": [
+        {
+          "done": 48,
+          "n": 48,
+          "tokens": 18417,
+          "total_tok_s": 419.1,
+          "decode_tok_s": 420.1,
+          "ttft_p50_s": 3.313,
+          "ttft_p95_s": 7.721,
+          "wall_s": 43.95,
+          "cached_tokens": 0,
+          "prompt_tokens": 299,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        },
+        {
+          "done": 48,
+          "n": 48,
+          "tokens": 18510,
+          "total_tok_s": 433.0,
+          "decode_tok_s": 435.3,
+          "ttft_p50_s": 4.021,
+          "ttft_p95_s": 6.714,
+          "wall_s": 42.75,
+          "cached_tokens": 0,
+          "prompt_tokens": 298,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        }
+      ]
+    }
+  },
+  "prefill": {
+    "solo": {
+      "4000": {
+        "ok": true,
+        "prompt_tokens": 10989,
+        "ttft_s": 7.517,
+        "prefill_tok_s": 1461.8,
+        "err": null
+      },
+      "16000": {
+        "ok": true,
+        "prompt_tokens": 44655,
+        "ttft_s": 28.771,
+        "prefill_tok_s": 1552.1,
+        "err": null
+      }
+    },
+    "under_4_decoders_16k": {
+      "ok": true,
+      "prompt_tokens": 41991,
+      "ttft_s": 32.077,
+      "prefill_tok_s": 1309.1,
+      "decoders_ok": 4,
+      "err": null
+    }
+  },
+  "shared_prefix_burst": {
+    "done": 8,
+    "n": 8,
+    "tokens": 1024,
+    "total_tok_s": 37.3,
+    "decode_tok_s": 76.1,
+    "ttft_p50_s": 24.82,
+    "ttft_p95_s": 25.05,
+    "wall_s": 27.46,
+    "cached_tokens": 0,
+    "prompt_tokens": 36302,
+    "cache_hit_pct": 0.0,
+    "errors": [],
+    "prime_ttft_s": 2.84
+  },
+  "status": {
+    "version": "0.7.4",
+    "model": "qwen4-35b-a3b",
+    "ctx": 1048576,
+    "slots": 48,
+    "kv_bits": 4,
+    "kv_kb_per_token": 8.75,
+    "cache_budget_gib": 35.05,
+    "decoding": 0,
+    "prefilling": 0,
+    "waiting": 0,
+    "idle": 16,
+    "draft": "mtp",
+    "dflash2": null,
+    "prefix_cache": {
+      "ram_entries": 16,
+      "ram_gib": 1.963,
+      "disk_entries": 52,
+      "disk_gib": 7.911,
+      "disk_pending": 0,
+      "async_disk": true,
+      "ram_hits": 0,
+      "ram_clones": 0,
+      "disk_hits": 0,
+      "disk_saves": 52,
+      "disk_dropped": 0,
+      "misses": 295,
+      "saved_tokens": 0
+    }
+  }
+}

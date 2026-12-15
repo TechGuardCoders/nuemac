@@ -24,6 +24,11 @@ GROUP = 64
 K_BITS = 8
 V_BITS = 8                # Set to 4 by install(v_bits=4) for K8V4 mode
 USE_KERNEL = os.environ.get("NUEMAC_QSA8_KERNEL", "1") != "0"
+USE_PAGED_KV = os.environ.get("NUEMAC_PAGED_KV", "1") != "0"
+PAGE_SIZE = 256           # Paged KV block size (power of 2 for shift/mask)
+PAGE_SHIFT = 8
+PAGE_MASK = PAGE_SIZE - 1
+GROW_PAGES = 64           # Grow paged pool in 16,384-token chunks (~14 MiB/layer in K8V4)
 KERNEL_CFG = dict(chunk=256, sg=4, rt=2)
 KV_STEP = 4096            # single-sequence growth past the reserved length
 ROW_SLACK = 1024          # spare keys a row gets in the batch pool on joining or growing
@@ -553,6 +558,466 @@ def _classes():
             out._layout(rows, priv_caps)
             return out
 
+    class _PagedRaggedQ8KV:
+        """O(1) join/leave paged K/V pool per layer with zero-copy shared-prefix refcounting.
+
+        Every physical page holds `PAGE_SIZE = 256` tokens in `[pool_pages * 256, H, ...]`.
+        - Shared prefixes (`0 .. sl_aligned - 1`, aligned to 256 tokens) share the exact same
+          physical page IDs across all matching lanes via `refcounts` + `shared_registry`.
+        - `filter(keep)` (lane exit) is O(1) with ZERO GPU allocation, ZERO copy, and ZERO `mx.eval`.
+        - `extend(other)` (lane join) copies ONLY the joining lane's private pages (and reuses
+          already-resident shared prefix pages zero-copy!), never touching existing lanes.
+        - `qsa8.attend` / `qsa8.attend_verify` already accept arbitrary physical row indices `at[B, S]`,
+          so page-table mapping `(pt[b, tok >> 8] << 8) + (tok & 255)` works with zero kernel changes.
+        """
+
+        def __init__(self, v_bits=None):
+            self.v_bits = V_BITS if v_bits is None else int(v_bits)
+            self.kp = self.vp = None
+            self.pool_pages = 0
+            self.free_pages = []          # LIFO stack of free physical page IDs
+            self.refcounts = []           # physical page ID -> active lane refcount
+            self.shared_registry = {}     # (pid, sl_aligned) -> list[int] of shared page IDs
+            self.page_tables = []         # lane b -> list[int] of physical page IDs
+            self.lens = []                # lane b -> total token count
+            self.shared_pid = []          # lane b -> pid or None
+            self.shared_len = []          # lane b -> aligned shared token count (multiple of PAGE_SIZE)
+            self._idx = 0
+            self._right_padding = None
+            self._pt_dev = None           # cached [B, max_pages] int32 device page table
+
+        @property
+        def left_padding(self):
+            return mx.array([self._idx - n for n in self.lens], dtype=mx.int32)
+
+        @property
+        def offset(self):
+            return mx.array(self.lens, dtype=mx.int32)
+
+        @property
+        def keys(self):
+            return self.kp
+
+        @property
+        def values(self):
+            return self.vp
+
+        def pads(self):
+            return [self._idx - n for n in self.lens]
+
+        def size(self):
+            return self._idx
+
+        def empty(self):
+            return self.kp is None
+
+        @property
+        def batch_size(self):
+            return len(self.lens)
+
+        def is_single_row(self):
+            return len(self.lens) == 1
+
+        def is_trimmable(self):
+            return True
+
+        @property
+        def nbytes(self):
+            if self.kp is None:
+                return 0
+            return sum(p.nbytes for p in self.kp + self.vp)
+
+        def make_mask(self, N, return_array=False, **kwargs):
+            return C.create_causal_mask(N, offset=self._idx, left_padding=self.left_padding, **kwargs)
+
+        def prepare(self, *, left_padding=None, lengths=None, right_padding=None):
+            if (left_padding is not None and max(left_padding) > 0) or (right_padding is not None
+                                                                         and max(right_padding) > 0):
+                raise NotImplementedError("paged 8-bit batch: padded prefill is not supported")
+
+        def finalize(self):
+            pass
+
+        @property
+        def state(self):
+            raise NotImplementedError("paged 8-bit batch has no flat state; extract rows instead")
+
+        def _init_pool(self, k_ref, v_ref, num_pages):
+            num_pages = max(num_pages, GROW_PAGES)
+            rows = num_pages * PAGE_SIZE
+            self.kp = tuple(mx.zeros((rows, *p.shape[1:]), p.dtype) for p in k_ref)
+            self.vp = tuple(mx.zeros((rows, *p.shape[1:]), p.dtype) for p in v_ref)
+            self.pool_pages = num_pages
+            self.refcounts = [0] * num_pages
+            self.free_pages = list(range(num_pages - 1, -1, -1))
+
+        def _ensure_free_pages(self, need):
+            if len(self.free_pages) >= need:
+                return
+            add = max(GROW_PAGES, ((need - len(self.free_pages) + GROW_PAGES - 1) // GROW_PAGES) * GROW_PAGES)
+            old_pages = self.pool_pages
+            new_pages = old_pages + add
+            old_rows = old_pages * PAGE_SIZE
+            new_rows = new_pages * PAGE_SIZE
+
+            def grow(parts):
+                out = []
+                for p in parts:
+                    nb = mx.zeros((new_rows, *p.shape[1:]), p.dtype)
+                    if old_rows > 0:
+                        nb[:old_rows] = p
+                    out.append(nb)
+                return tuple(out)
+
+            self.kp, self.vp = grow(self.kp), grow(self.vp)
+            mx.eval(self.kp, self.vp)
+            self.refcounts.extend([0] * add)
+            self.free_pages.extend(range(new_pages - 1, old_pages - 1, -1))
+            self.pool_pages = new_pages
+
+        def _alloc_pages(self, n):
+            if n <= 0:
+                return []
+            self._ensure_free_pages(n)
+            pages = [self.free_pages.pop() for _ in range(n)]
+            for p in pages:
+                self.refcounts[p] = 1
+            return pages
+
+        def _release_page(self, p):
+            self.refcounts[p] -= 1
+            if self.refcounts[p] == 0:
+                self.free_pages.append(p)
+                return True
+            return False
+
+        def _release_lane_pages(self, b):
+            pid, sl = self.shared_pid[b], self.shared_len[b]
+            n_sh = sl >> PAGE_SHIFT
+            sh_freed = False
+            for idx, p in enumerate(self.page_tables[b]):
+                freed = self._release_page(p)
+                if freed and idx < n_sh:
+                    sh_freed = True
+            if sh_freed and pid is not None and sl > 0:
+                self.shared_registry.pop((pid, sl), None)
+
+        def _write_rows_to_pages(self, pages, src_kp, src_vp, n_tokens):
+            """Copy `n_tokens` contiguous rows (`[n_tokens, H, ...]`) into physical `pages`."""
+            if n_tokens <= 0 or not pages:
+                return
+            for pi, p in enumerate(pages):
+                s0 = pi * PAGE_SIZE
+                if s0 >= n_tokens:
+                    break
+                s1 = min(s0 + PAGE_SIZE, n_tokens)
+                cnt = s1 - s0
+                d0 = p * PAGE_SIZE
+                for dst_t, src_t in zip(self.kp, src_kp):
+                    dst_t[d0: d0 + cnt] = src_t[s0:s1]
+                for dst_t, src_t in zip(self.vp, src_vp):
+                    dst_t[d0: d0 + cnt] = src_t[s0:s1]
+
+        def _page_table_dev(self):
+            if self._pt_dev is None:
+                B = len(self.page_tables)
+                max_p = max((len(pt) for pt in self.page_tables), default=0)
+                if B == 0 or max_p == 0:
+                    self._pt_dev = mx.zeros((B, 0), dtype=mx.int32)
+                else:
+                    padded = [pt + [0] * (max_p - len(pt)) for pt in self.page_tables]
+                    self._pt_dev = mx.array(padded, dtype=mx.int32)
+            return self._pt_dev
+
+        def map_tokens(self, tokens):
+            """Map row-relative token indices [B, S] to physical pool rows [B, S]."""
+            pt = self._page_table_dev()
+            if pt.shape[1] == 0:
+                return mx.zeros_like(tokens)
+            B = tokens.shape[0]
+            p_idx = mx.minimum(tokens >> PAGE_SHIFT, pt.shape[1] - 1)
+            p_off = tokens & PAGE_MASK
+            b_idx = mx.arange(B, dtype=mx.int32)[:, None]
+            return (pt[b_idx, p_idx] << PAGE_SHIFT) + p_off
+
+        def tail_pool_rows(self, prev_lens, W):
+            """Physical pool rows [B, W] for the W newly appended block tokens."""
+            tok_idx = mx.array(prev_lens, dtype=mx.int32)[:, None] + mx.arange(W, dtype=mx.int32)[None, :]
+            return self.map_tokens(tok_idx)
+
+        def update_and_fetch(self, keys, values):
+            """Append L keys to every lane's private pages (keys [B, H, L, D])."""
+            B, H, L, _ = keys.shape
+            if self.kp is None:
+                qk = mx.quantize(keys, group_size=GROUP, bits=K_BITS)
+                qv = mx.quantize(values, group_size=GROUP, bits=self.v_bits)
+                k_ref = tuple(q.transpose(0, 2, 1, 3).reshape(B * L, H, -1) for q in qk)
+                v_ref = tuple(q.transpose(0, 2, 1, 3).reshape(B * L, H, -1) for q in qv)
+                self._init_pool(k_ref, v_ref, max(GROW_PAGES, B * 2))
+            else:
+                qk = mx.quantize(keys, group_size=GROUP, bits=K_BITS)
+                qv = mx.quantize(values, group_size=GROUP, bits=self.v_bits)
+
+            # Ensure every lane has private page capacity for prev_len + L
+            need_total = 0
+            per_lane_need = []
+            for b in range(B):
+                req_pages = (self.lens[b] + L + PAGE_SIZE - 1) // PAGE_SIZE
+                add_p = max(0, req_pages - len(self.page_tables[b]))
+                per_lane_need.append(add_p)
+                need_total += add_p
+            if need_total > 0:
+                self._ensure_free_pages(need_total)
+                for b, add_p in enumerate(per_lane_need):
+                    if add_p > 0:
+                        self.page_tables[b].extend(self._alloc_pages(add_p))
+                self._pt_dev = None
+
+            tok_idx = mx.array(self.lens, dtype=mx.int32)[:, None] + mx.arange(L, dtype=mx.int32)[None, :]
+            at = self.map_tokens(tok_idx).reshape(-1)
+            for pool, q in zip(self.kp, qk):
+                pool[at] = q.transpose(0, 2, 1, 3).reshape(B * L, H, -1)
+            for pool, q in zip(self.vp, qv):
+                pool[at] = q.transpose(0, 2, 1, 3).reshape(B * L, H, -1)
+            self.lens = [n + L for n in self.lens]
+            self._idx = max(self.lens) if self.lens else 0
+            return None, None
+
+        def gather(self, tokens):
+            """Dequantized K and V [B, H, S, D] at row-relative token indices tokens [B, S]."""
+            B, S = tokens.shape
+            at = self.map_tokens(tokens).reshape(-1)
+
+            def one(parts, deq_fn):
+                g = tuple(mx.take(p, at, axis=0) for p in parts)
+                return deq_fn(g).reshape(B, S, g[0].shape[1], -1).transpose(0, 2, 1, 3)
+
+            return one(self.kp, _deq_k), one(self.vp, _deq_v)
+
+        def filter(self, batch_indices):
+            """O(1) lane removal: returns freed pages to free_pages with ZERO GPU copy."""
+            keep = batch_indices.tolist() if isinstance(batch_indices, mx.array) else list(batch_indices)
+            keep_set = set(keep)
+            for b in range(len(self.lens)):
+                if b not in keep_set:
+                    self._release_lane_pages(b)
+            self.page_tables = [self.page_tables[b] for b in keep]
+            self.lens = [self.lens[b] for b in keep]
+            self.shared_pid = [self.shared_pid[b] for b in keep]
+            self.shared_len = [self.shared_len[b] for b in keep]
+            self._idx = max(self.lens) if self.lens else 0
+            self._pt_dev = None
+            if not self.lens:
+                self.kp = self.vp = None
+                self.pool_pages = 0
+                self.free_pages = []
+                self.refcounts = []
+                self.shared_registry = {}
+
+        def extend(self, other):
+            """Append lanes from `other` copying ONLY the joining lanes' unshared pages."""
+            if not other.lens:
+                return
+            if self.kp is None:
+                self.kp, self.vp = other.kp, other.vp
+                self.pool_pages = other.pool_pages
+                self.free_pages = list(other.free_pages)
+                self.refcounts = list(other.refcounts)
+                self.shared_registry = {k: list(v) for k, v in other.shared_registry.items()}
+                self.page_tables = [list(pt) for pt in other.page_tables]
+                self.lens = list(other.lens)
+                self.shared_pid = list(other.shared_pid)
+                self.shared_len = list(other.shared_len)
+                self._idx = other._idx
+                self._pt_dev = None
+                return
+
+            # Copy each lane from `other` into our pool (reusing resident shared prefixes zero-copy!)
+            for ob in range(len(other.lens)):
+                n = other.lens[ob]
+                pid = other.shared_pid[ob]
+                sl = other.shared_len[ob]
+                n_sh = sl >> PAGE_SHIFT
+                opt = other.page_tables[ob]
+                new_pt = []
+
+                if pid is not None and sl > 0 and (pid, sl) in self.shared_registry:
+                    # Zero-copy reuse of already-resident shared prefix pages!
+                    sh_pages = self.shared_registry[(pid, sl)]
+                    for p in sh_pages:
+                        self.refcounts[p] += 1
+                    new_pt.extend(sh_pages)
+                elif pid is not None and sl > 0:
+                    sh_pages = self._alloc_pages(n_sh)
+                    for dst_p, src_p in zip(sh_pages, opt[:n_sh]):
+                        d0, s0 = dst_p * PAGE_SIZE, src_p * PAGE_SIZE
+                        for dt, st in zip(self.kp, other.kp):
+                            dt[d0: d0 + PAGE_SIZE] = st[s0: s0 + PAGE_SIZE]
+                        for dt, st in zip(self.vp, other.vp):
+                            dt[d0: d0 + PAGE_SIZE] = st[s0: s0 + PAGE_SIZE]
+                    self.shared_registry[(pid, sl)] = list(sh_pages)
+                    new_pt.extend(sh_pages)
+
+                priv_src_pages = opt[n_sh:]
+                priv_tokens = max(0, n - sl)
+                n_priv = (priv_tokens + PAGE_SIZE - 1) // PAGE_SIZE
+                if n_priv > 0:
+                    priv_dst = self._alloc_pages(n_priv)
+                    for pi in range(n_priv):
+                        cnt = min(PAGE_SIZE, priv_tokens - pi * PAGE_SIZE)
+                        d0, s0 = priv_dst[pi] * PAGE_SIZE, priv_src_pages[pi] * PAGE_SIZE
+                        for dt, st in zip(self.kp, other.kp):
+                            dt[d0: d0 + cnt] = st[s0: s0 + cnt]
+                        for dt, st in zip(self.vp, other.vp):
+                            dt[d0: d0 + cnt] = st[s0: s0 + cnt]
+                    new_pt.extend(priv_dst)
+
+                self.page_tables.append(new_pt)
+                self.lens.append(n)
+                self.shared_pid.append(pid)
+                self.shared_len.append(sl)
+
+            mx.eval(self.kp, self.vp)
+            self._idx = max(self.lens) if self.lens else 0
+            self._pt_dev = None
+
+        def extract_parts(self, idx):
+            n = self.lens[idx]
+            pid = (self.shared_pid[idx], self.shared_len[idx]) if (self.shared_pid[idx] is not None and self.shared_len[idx] > 0) else None
+            if n == 0 or self.kp is None:
+                return None, None, 0, None
+            pt = self.page_tables[idx]
+            toks = mx.arange(n, dtype=mx.int32)
+            p_arr = mx.array(pt, dtype=mx.int32)
+            at = (p_arr[toks >> PAGE_SHIFT] << PAGE_SHIFT) + (toks & PAGE_MASK)
+
+            def one(parts):
+                return tuple(mx.contiguous(mx.take(p, at, axis=0).transpose(1, 0, 2)[None]) for p in parts)
+
+            return one(self.kp), one(self.vp), n, pid
+
+        def trim(self, n):
+            n = min(n, min(self.lens) if self.lens else 0)
+            self.trim_per_row([n] * len(self.lens))
+            return n
+
+        def trim_per_row(self, drops):
+            """O(1) per-lane rollback, reclaiming freed trailing private pages cleanly."""
+            changed_pt = False
+            for b, d in enumerate(drops):
+                d = int(d)
+                if d <= 0:
+                    continue
+                new_len = max(0, self.lens[b] - d)
+                self.lens[b] = new_len
+                if new_len < self.shared_len[b]:
+                    # CoW-detach any remaining shared pages so future writes never mutate another lane
+                    keep_p = (new_len + PAGE_SIZE - 1) // PAGE_SIZE
+                    old_pid, old_sl = self.shared_pid[b], self.shared_len[b]
+                    old_sh_n = old_sl >> PAGE_SHIFT
+                    new_pt = []
+                    for idx, p in enumerate(self.page_tables[b]):
+                        if idx < keep_p:
+                            if self.refcounts[p] > 1:
+                                np_id = self._alloc_pages(1)[0]
+                                d0, s0 = np_id * PAGE_SIZE, p * PAGE_SIZE
+                                for t in self.kp:
+                                    t[d0: d0 + PAGE_SIZE] = t[s0: s0 + PAGE_SIZE]
+                                for t in self.vp:
+                                    t[d0: d0 + PAGE_SIZE] = t[s0: s0 + PAGE_SIZE]
+                                self._release_page(p)
+                                new_pt.append(np_id)
+                            else:
+                                new_pt.append(p)
+                        else:
+                            freed = self._release_page(p)
+                            if freed and idx < old_sh_n and old_pid is not None:
+                                self.shared_registry.pop((old_pid, old_sl), None)
+                    self.page_tables[b] = new_pt
+                    self.shared_pid[b] = None
+                    self.shared_len[b] = 0
+                    changed_pt = True
+                else:
+                    min_keep = max(self.shared_len[b] >> PAGE_SHIFT, (new_len + PAGE_SIZE - 1) // PAGE_SIZE)
+                    while len(self.page_tables[b]) > min_keep:
+                        p = self.page_tables[b].pop()
+                        self._release_page(p)
+                        changed_pt = True
+            self._idx = max(self.lens) if self.lens else 0
+            if changed_pt:
+                self._pt_dev = None
+
+        @classmethod
+        def from_singles(cls, caches):
+            vb = caches[0].v_bits if caches else V_BITS
+            out = cls(v_bits=vb)
+            sample = None
+            for c in caches:
+                if c.keys is not None and int(c.offset) > 0:
+                    sample = (
+                        tuple(p[0, :, :1].transpose(1, 0, 2) for p in c.keys),
+                        tuple(p[0, :, :1].transpose(1, 0, 2) for p in c.values),
+                    )
+                    break
+            if sample is None:
+                out.page_tables = [[] for _ in caches]
+                out.lens = [0] * len(caches)
+                out.shared_pid = [None] * len(caches)
+                out.shared_len = [0] * len(caches)
+                return out
+
+            # Pre-count unique shared pages + private pages across all joining lanes
+            seen_sh = {}
+            total_pages = 0
+            specs = []
+            for c in caches:
+                n = int(c.offset)
+                spid = getattr(c, "_shared_pid", None)
+                if spid is not None and 0 < spid[1] <= n:
+                    sl = (int(spid[1]) // PAGE_SIZE) * PAGE_SIZE
+                    pid = spid[0] if sl > 0 else None
+                else:
+                    pid, sl = None, 0
+                n_sh = sl >> PAGE_SHIFT
+                if pid is not None and (pid, sl) not in seen_sh:
+                    seen_sh[(pid, sl)] = True
+                    total_pages += n_sh
+                n_priv = ((n - sl) + PAGE_SIZE - 1) // PAGE_SIZE if n > sl else 0
+                total_pages += n_priv + 1  # +1 spare decode page per lane
+                specs.append((c, n, pid, sl, n_sh, n_priv))
+
+            out._init_pool(sample[0], sample[1], total_pages)
+            for c, n, pid, sl, n_sh, n_priv in specs:
+                pt = []
+                if pid is not None and n_sh > 0:
+                    skey = (pid, sl)
+                    if skey not in out.shared_registry:
+                        sh_pages = out._alloc_pages(n_sh)
+                        skp = tuple(p[0, :, :sl].transpose(1, 0, 2) for p in c.keys)
+                        svp = tuple(p[0, :, :sl].transpose(1, 0, 2) for p in c.values)
+                        out._write_rows_to_pages(sh_pages, skp, svp, sl)
+                        out.shared_registry[skey] = list(sh_pages)
+                        pt.extend(sh_pages)
+                    else:
+                        sh_pages = out.shared_registry[skey]
+                        for p in sh_pages:
+                            out.refcounts[p] += 1
+                        pt.extend(sh_pages)
+                if n > sl:
+                    priv_pages = out._alloc_pages(n_priv)
+                    pkp = tuple(p[0, :, sl:n].transpose(1, 0, 2) for p in c.keys)
+                    pvp = tuple(p[0, :, sl:n].transpose(1, 0, 2) for p in c.values)
+                    out._write_rows_to_pages(priv_pages, pkp, pvp, n - sl)
+                    pt.extend(priv_pages)
+                out.page_tables.append(pt)
+                out.lens.append(n)
+                out.shared_pid.append(pid)
+                out.shared_len.append(sl)
+
+            mx.eval(out.kp, out.vp)
+            out._idx = max(out.lens) if out.lens else 0
+            return out
+
     class _Q8Batch(L.BatchQSAKVCache):
         """Batched QSA cache over a ragged K8V8/K8V4 shared-prefix pool + compacted rolling-tail indexer.
 
@@ -563,7 +1028,8 @@ def _classes():
         def __init__(self, left_padding=(), v_bits=None):
             super().__init__(list(left_padding))
             self.v_bits = V_BITS if v_bits is None else int(v_bits)
-            self.kv_cache = _RaggedQ8KV(v_bits=self.v_bits)
+            kv_cls = _PagedRaggedQ8KV if USE_PAGED_KV else _RaggedQ8KV
+            self.kv_cache = kv_cls(v_bits=self.v_bits)
             self._ix_tail_k = None       # [B, BATCH_TAIL_CAP, 128] bf16
             self._ix_tail_p = None       # [B, BATCH_TAIL_CAP] or [3, B, BATCH_TAIL_CAP] int32
             self._ix_tail_start = []     # absolute start pos of lane b's tail buffer
@@ -620,6 +1086,55 @@ def _classes():
                 p2 = positions[0] if positions.ndim == 3 else positions
                 self._ix_tail_p[b_idx, t_idx] = p2
             self._ix_lens = [n + W for n in self._ix_lens]
+
+        def append_and_pool_prefill(self, raw_keys, positions, ratio, k_layernorm, apply_rope):
+            """Append W > 8 prefill indexer keys [B, W, D], pool all completed blocks, and keep <= 19-tok tail."""
+            B, W, D = raw_keys.shape
+            self._ix_ratio = ratio
+            self._ensure_tail(B, D, positions.ndim, raw_keys.dtype)
+            new_lens = [n + W for n in self._ix_lens]
+            max_blk = max((n // ratio for n in new_lens), default=0)
+            if max_blk > 0:
+                self._ensure_bank(B, max_blk, D, raw_keys.dtype)
+            for b in range(B):
+                ts = self._ix_tail_start[b]
+                old_len = self._ix_lens[b]
+                local_off = old_len - ts
+                rk_old = self._ix_tail_k[b: b + 1, :local_off, :] if local_off > 0 else mx.zeros((1, 0, D), dtype=raw_keys.dtype)
+                rk_all = mx.concatenate([rk_old, raw_keys[b: b + 1]], axis=1)
+                if self._ix_tail_p.ndim == 3:
+                    p3 = positions if positions.ndim == 3 else mx.broadcast_to(positions[None], (3, B, W))
+                    rp_old = self._ix_tail_p[:, b: b + 1, :local_off] if local_off > 0 else mx.zeros((3, 1, 0), dtype=mx.int32)
+                    rp_all = mx.concatenate([rp_old, p3[:, b: b + 1, :]], axis=-1)
+                else:
+                    p2 = positions[0] if positions.ndim == 3 else positions
+                    rp_old = self._ix_tail_p[b: b + 1, :local_off] if local_off > 0 else mx.zeros((1, 0), dtype=mx.int32)
+                    rp_all = mx.concatenate([rp_old, p2[b: b + 1, :]], axis=-1)
+                p0 = self._ix_pooled[b]
+                p1 = new_lens[b] // ratio
+                if p1 > p0:
+                    t0, t1 = p0 * ratio - ts, p1 * ratio - ts
+                    pooled_b = _pool_blocks(rk_all[:, t0:t1, :], rp_all[..., t0:t1], ratio, k_layernorm, apply_rope)
+                    self._ix_bank[b: b + 1, p0:p1, :] = pooled_b.astype(self._ix_bank.dtype)
+                    self._ix_pooled[b] = p1
+                keep_start = max(ts, (p1 - TAIL_KEEP_BLOCKS) * ratio)
+                drop = max(0, keep_start - ts)
+                rem = int(rk_all.shape[1]) - drop
+                if rem > BATCH_TAIL_CAP:
+                    extra = rem - BATCH_TAIL_CAP
+                    drop += extra
+                    keep_start += extra
+                    rem = BATCH_TAIL_CAP
+                if rem > 0:
+                    self._ix_tail_k[b, :rem] = rk_all[0, drop: drop + rem]
+                    if self._ix_tail_p.ndim == 3:
+                        self._ix_tail_p[:, b, :rem] = rp_all[:, 0, drop: drop + rem]
+                    else:
+                        self._ix_tail_p[b, :rem] = rp_all[0, drop: drop + rem]
+                self._ix_tail_start[b] = keep_start
+                self._ix_lens[b] = new_lens[b]
+            self.index_offset = max(self._ix_lens) if self._ix_lens else 0
+            return self._ix_bank, max_blk
 
         def update_pooled_bank_ragged(self, visible_lens, ratio, k_layernorm, apply_rope):
             """Incrementally pool newly completed `ratio`-token blocks from rolling tail and compact."""
@@ -757,7 +1272,8 @@ def _classes():
                     raise TypeError(f"Q8Batch cannot merge {type(c).__name__}")
             vb = rows[0].v_bits if rows else V_BITS
             out = cls(v_bits=vb)
-            out.kv_cache = _RaggedQ8KV.from_singles(rows)
+            kv_cls = _PagedRaggedQ8KV if USE_PAGED_KV else _RaggedQ8KV
+            out.kv_cache = kv_cls.from_singles(rows)
             B = len(rows)
             sample = next((r for r in rows if r._tail_k is not None or r._pooled_index_keys is not None), None)
             if sample is None:
@@ -814,7 +1330,7 @@ def _classes():
             out.index_offset = max(lens) if lens else 0
             return out
 
-    return _Q8Cache, _Q8Batch, _RaggedQ8KV
+    return _Q8Cache, _Q8Batch, (_PagedRaggedQ8KV if USE_PAGED_KV else _RaggedQ8KV)
 
 
 def classes():
@@ -1012,13 +1528,33 @@ def _prefill_sparse_q8(queries, cache, index_queries, pooled_keys, query_start, 
     return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=1)
 
 
+_NATIVE_QSA_TOPK = None
+
+
+def _get_native_qsa_topk():
+    global _NATIVE_QSA_TOPK
+    if _NATIVE_QSA_TOPK is None:
+        try:
+            from omlx.custom_kernels.sparse_index import fast as sf
+
+            _NATIVE_QSA_TOPK = sf.qsa_topk_indices if sf.is_native_available() else False
+        except Exception:  # noqa: BLE001
+            _NATIVE_QSA_TOPK = False
+    return _NATIVE_QSA_TOPK or None
+
+
 def _select_batch(iq, bank, needed, visible, ratio, topk):
-    """oMLX's batched_causal_block_selection for one query a row, with block scores from qsa8 kernel."""
+    """oMLX's batched_causal_block_selection for one query a row, with block scores from qsa8 kernel
+    and native Metal qsa_topk_indices when available (bit-exact, pre-sorted, 1.28-1.33x faster at B=16..32)."""
     from nuekernels import qsa8
 
     complete = visible // ratio
     scores = qsa8.index_scores(iq, bank, needed, complete)
-    chosen = mx.sort(mx.argpartition(scores, kth=-topk, axis=-1)[..., -topk:].astype(mx.int32), axis=-1)
+    nat_topk = _get_native_qsa_topk()
+    if nat_topk is not None and topk == 512 and needed >= 512 and scores.dtype == mx.float32:
+        chosen = nat_topk(scores[None], 512)[0]
+    else:
+        chosen = mx.sort(mx.argpartition(scores, kth=-topk, axis=-1)[..., -topk:].astype(mx.int32), axis=-1)
     B = chosen.shape[0]
     tokens = (chosen[..., None] * ratio + mx.arange(ratio, dtype=mx.int32)).reshape(B, topk * ratio)
     tail = complete[:, None] * ratio + mx.arange(ratio - 1, dtype=mx.int32)
@@ -1027,22 +1563,66 @@ def _select_batch(iq, bank, needed, visible, ratio, topk):
 
 
 def _batch(self, x, cache, position_ids):
-    """Q8Batch decode (length == 1) and batched speculative verify (length == W > 1)."""
+    """Q8Batch decode (length == 1), batched speculative verify (2 <= length <= 8),
+    and equal-width packed multi-request prefill (length > 8)."""
     from mlx_vlm.models.qwen4_exp import qsa_fast as q
 
     batch, length, _ = x.shape
     ix = self.indexer
     ratio = ix.compress_ratio
+    budget = ix.token_budget
     kv = cache.kv_cache
     prev_lens = list(kv.lens)
     iq_raw, raw_keys = _indexer_inputs(self, x, False)
     positions = position_ids if position_ids is not None else ix._default_position_ids(batch, cache.offset, length)
     rot_pos = positions if positions.ndim == 3 else mx.broadcast_to(positions[None], (3, batch, length))
-    cache.append_indexer_ragged(raw_keys, positions)
+    if length <= 8:
+        cache.append_indexer_ragged(raw_keys, positions)
     iq = ix._apply_rope(ix.q_layernorm(iq_raw).transpose(0, 2, 1, 3), positions)
     queries, _, _, gate, _ = self._prepare_projected_qkv(self.q_proj(x), self.k_proj(x), self.v_proj(x), cache,
                                                          rot_pos, None, None)
     lens = kv.lens
+
+    if length > 8:
+        # Equal-width packed multi-request prefill: linear/MoE/GDN/QKV ran ONCE across all B lanes!
+        bank, _ = cache.append_and_pool_prefill(raw_keys, positions, ratio, ix.k_layernorm, ix._apply_rope)
+        iq_t = iq.transpose(0, 2, 1, 3)  # [B, length, n_heads, ix_dim]
+        lane_outs = []
+        for b in range(batch):
+            past_b = prev_lens[b]
+            len_b = lens[b]
+            q_b = queries[b: b + 1]  # [1, HQ, length, 256]
+            kp_b, vp_b, _, _ = kv.extract_parts(b)
+            cap_b = int(kp_b[0].shape[2])
+            dense = min(length, max(0, budget + ratio - 1 - past_b))
+            if length - dense == 1:
+                dense -= 1
+            parts_b = []
+            if dense > 0:
+                dn = past_b + dense
+                k_d = _deq_k(tuple(p[..., :dn, :] for p in kp_b)).astype(q_b.dtype)
+                v_d = _deq_v(tuple(p[..., :dn, :] for p in vp_b)).astype(q_b.dtype)
+                parts_b.append(mx.fast.scaled_dot_product_attention(
+                    q_b[:, :, :dense], k_d, v_d, scale=self.scale, mask="causal"
+                ).transpose(0, 2, 1, 3))
+            if dense < length:
+                po_b = cache._ix_pooled[b]
+                pk_b = bank[b: b + 1, :po_b, :] if (bank is not None and po_b > 0) else mx.zeros((1, 0, ix.head_dim), dtype=q_b.dtype)
+
+                class _TmpCache:
+                    keys = kp_b
+                    values = vp_b
+                    capacity = cap_b
+
+                parts_b.append(_prefill_sparse_q8(
+                    q_b[:, :, dense:], _TmpCache(), iq_t[b: b + 1, dense:], pk_b,
+                    past_b + dense, len_b,
+                    num_kv_heads=self.num_key_value_heads, indexer_head_dim=ix.head_dim,
+                    compress_ratio=ratio, token_budget=budget, scale=self.scale,
+                ))
+            lane_outs.append(parts_b[0] if len(parts_b) == 1 else mx.concatenate(parts_b, axis=1))
+        out = mx.concatenate(lane_outs, axis=0).reshape(batch, length, -1)
+        return self.o_proj(out * mx.sigmoid(gate))
 
     if length == 1:
         # Always pool newly completed blocks so rolling tail stays compact!

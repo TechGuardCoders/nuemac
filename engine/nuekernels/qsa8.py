@@ -17,6 +17,8 @@ head_stride cap). Dequantization is MLX's: w = scale * code + bias, in float.
 Built on MLX (mx.fast.metal_kernel, the affine quantization format) and on oMLX's Qwen4 QSA port, whose token
 selection and batched block selection these kernels reproduce; test_qsa8.py checks them against both.
 """
+import os
+
 import mlx.core as mx
 
 D = 256                      # head dim these kernels are written for (32 lanes x 8 dims)
@@ -649,6 +651,144 @@ _PREFILL_SPARSE = r"""
 """
 
 
+# 2-block (8-token) cooperative sparse GQA-8 prefill kernel:
+# Steps 2 blocks (8 tokens) per outer iteration, halving threadgroup_barrier count (512 vs 1024 at K_BLK=512)
+# and doubling memory-level parallelism (all 8 simdgroups load both K and V into 8 KB TG memory).
+_PREFILL_SPARSE_2BLK = r"""
+    uint sg = simdgroup_index_in_threadgroup;      // 0..7 (query head within GQA-8 group)
+    uint lane = thread_index_in_simdgroup;         // 0..31 (8 dims/lane -> 256 dims)
+    uint h = threadgroup_position_in_grid.y;       // 0..H-1
+    uint t = threadgroup_position_in_grid.z;       // 0..T_q-1
+
+    int H = params[0], CAP = params[1], T_Q = params[2], K_BLK = params[3];
+    int RATIO = params[4], Q_OFF = params[5], HQ = params[6];
+    if (t >= (uint)T_Q) return;
+
+    const uint hq = h * 8u + sg;
+    const float sc = fparams[0];                   // scale * log2(e)
+
+    float qv[8];
+    size_t qo = (((size_t)hq * (size_t)T_Q + (size_t)t) * 256u) + (size_t)lane * 8u;
+    for (int i = 0; i < 8; ++i) qv[i] = float(q[qo + i]) * sc;
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float o[8];
+    for (int i = 0; i < 8; ++i) o[i] = 0.0f;
+
+    const int q_pos = Q_OFF + (int)t;
+    const int visible = q_pos + 1;
+    const int complete = visible / RATIO;
+    const int n_blks = min(K_BLK, complete);
+    const int tail_start = complete * RATIO;
+    const int tail_len = visible - tail_start;     // 0..3
+
+    // 8 KB threadgroup cache for 2 blocks (8 keys + 8 values)
+    threadgroup bfloat16_t sk[8][256];
+    threadgroup bfloat16_t sv[8][256];
+
+    const uint g = lane >> 3;
+    const size_t h_base = (size_t)h * (size_t)CAP;
+    const device int* blks_t = blocks + (size_t)t * (size_t)K_BLK;
+
+    // 1. Attend selected complete blocks 2 at a time (8 tokens/iter)
+    int bi = 0;
+    for (; bi + 1 < n_blks; bi += 2) {
+        const int b_id = (sg < 4u) ? blks_t[bi] : blks_t[bi + 1];
+        const int r_in_blk = (int)(sg & 3u);
+        const size_t src = h_base + (size_t)(b_id * RATIO + r_in_blk);
+
+        uint2 kc = ((const device uint2*)(kq + src * 64u))[lane];
+        float ksc = float(ks[src * 4u + g]), kbi = float(kb[src * 4u + g]);
+        float vsc = float(vs[src * 4u + g]), vbi = float(vb[src * 4u + g]);
+        for (int i = 0; i < 4; ++i) {
+            sk[sg][lane * 8u + i]      = bfloat16_t(ksc * float((kc.x >> (8 * i)) & 0xffu) + kbi);
+            sk[sg][lane * 8u + 4u + i] = bfloat16_t(ksc * float((kc.y >> (8 * i)) & 0xffu) + kbi);
+        }
+        if (VBITS == 8) {
+            uint2 vc = ((const device uint2*)(vq + src * 64u))[lane];
+            for (int i = 0; i < 4; ++i) {
+                sv[sg][lane * 8u + i]      = bfloat16_t(vsc * float((vc.x >> (8 * i)) & 0xffu) + vbi);
+                sv[sg][lane * 8u + 4u + i] = bfloat16_t(vsc * float((vc.y >> (8 * i)) & 0xffu) + vbi);
+            }
+        } else {
+            uint vc = vq[src * 32u + lane];
+            for (int i = 0; i < 8; ++i) {
+                sv[sg][lane * 8u + i] = bfloat16_t(vsc * float((vc >> (4 * i)) & 0xfu) + vbi);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int r = 0; r < 8; ++r) {
+            float d = 0.0f;
+            for (int i = 0; i < 8; ++i) d = fma(qv[i], float(sk[r][lane * 8u + i]), d);
+            float s = simd_sum(d);
+            if (s > m) {
+                float corr = fast::exp2(m - s);
+                l *= corr;
+                for (int i = 0; i < 8; ++i) o[i] *= corr;
+                m = s;
+            }
+            float p = fast::exp2(s - m);
+            l += p;
+            for (int i = 0; i < 8; ++i) o[i] = fma(p, float(sv[r][lane * 8u + i]), o[i]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Odd trailing complete block (if n_blks is odd) + 0..3 trailing visible tokens in ONE pass!
+    const int rem_blk = (bi < n_blks) ? 1 : 0;
+    const int rem_rows = rem_blk * 4 + tail_len;
+    if (rem_rows > 0) {
+        if ((int)sg < rem_rows) {
+            int row_abs = (rem_blk && sg < 4u)
+                ? (blks_t[bi] * RATIO + (int)sg)
+                : (tail_start + (int)sg - rem_blk * 4);
+            const size_t src = h_base + (size_t)row_abs;
+            uint2 kc = ((const device uint2*)(kq + src * 64u))[lane];
+            float ksc = float(ks[src * 4u + g]), kbi = float(kb[src * 4u + g]);
+            float vsc = float(vs[src * 4u + g]), vbi = float(vb[src * 4u + g]);
+            for (int i = 0; i < 4; ++i) {
+                sk[sg][lane * 8u + i]      = bfloat16_t(ksc * float((kc.x >> (8 * i)) & 0xffu) + kbi);
+                sk[sg][lane * 8u + 4u + i] = bfloat16_t(ksc * float((kc.y >> (8 * i)) & 0xffu) + kbi);
+            }
+            if (VBITS == 8) {
+                uint2 vc = ((const device uint2*)(vq + src * 64u))[lane];
+                for (int i = 0; i < 4; ++i) {
+                    sv[sg][lane * 8u + i]      = bfloat16_t(vsc * float((vc.x >> (8 * i)) & 0xffu) + vbi);
+                    sv[sg][lane * 8u + 4u + i] = bfloat16_t(vsc * float((vc.y >> (8 * i)) & 0xffu) + vbi);
+                }
+            } else {
+                uint vc = vq[src * 32u + lane];
+                for (int i = 0; i < 8; ++i) {
+                    sv[sg][lane * 8u + i] = bfloat16_t(vsc * float((vc >> (4 * i)) & 0xfu) + vbi);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int r = 0; r < rem_rows; ++r) {
+            float d = 0.0f;
+            for (int i = 0; i < 8; ++i) d = fma(qv[i], float(sk[r][lane * 8u + i]), d);
+            float s = simd_sum(d);
+            if (s > m) {
+                float corr = fast::exp2(m - s);
+                l *= corr;
+                for (int i = 0; i < 8; ++i) o[i] *= corr;
+                m = s;
+            }
+            float p = fast::exp2(s - m);
+            l += p;
+            for (int i = 0; i < 8; ++i) o[i] = fma(p, float(sv[r][lane * 8u + i]), o[i]);
+        }
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    size_t oo = (((size_t)t * (size_t)HQ + (size_t)hq) * 256u) + (size_t)lane * 8u;
+    for (int i = 0; i < 8; ++i) out[oo + i] = bfloat16_t(o[i] * inv_l);
+"""
+
+
 def prefill_sparse_attend(q, kparts, vparts, selected_blocks, q_offset, H, kv_cap, scale, *, ratio=4):
     """Direct 8-bit sparse GQA-8 prefill attention over Q8Cache without dequantizing the full cache.
 
@@ -674,7 +814,10 @@ def prefill_sparse_attend(q, kparts, vparts, selected_blocks, q_offset, H, kv_ca
     K_blk = int(blks.shape[1])
     params = mx.array([H, kv_cap, T_q, K_blk, ratio, int(q_offset), HQ], dtype=mx.int32)
     fparams = mx.array([scale * 1.4426950408889634], dtype=mx.float32)
-    k = _k(f"nuemac_qsa8_prefill_sparse_gqa8_v{vbits}", _PREFILL_SPARSE,
+    use_2blk = os.environ.get("NUEMAC_PREFILL_SPARSE_2BLK", "1") != "0"
+    src = _PREFILL_SPARSE_2BLK if use_2blk else _PREFILL_SPARSE
+    kname = f"nuemac_qsa8_prefill_sparse2_gqa8_v{vbits}" if use_2blk else f"nuemac_qsa8_prefill_sparse_gqa8_v{vbits}"
+    k = _k(kname, src,
            ["q", "kq", "ks", "kb", "vq", "vs", "vb", "blocks", "params", "fparams"], ["out"])
     out, = k(inputs=[mx.contiguous(q), *kparts, *vparts, mx.contiguous(blks), params, fparams],
              template=[("VBITS", vbits)],

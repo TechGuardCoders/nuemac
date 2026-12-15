@@ -1,0 +1,479 @@
+{
+  "label": "w3_oq4e_dflash2v2",
+  "timestamp": "2026-12-15T12:18:50-0500",
+  "qa": {
+    "passed": 12,
+    "total": 12,
+    "details": [
+      {
+        "q": "What is the capital of Australia? Answer with one ",
+        "expected": "canberra",
+        "ok": true,
+        "got": "Canberra",
+        "err": null
+      },
+      {
+        "q": "What is 17 * 23? Answer with the number only.",
+        "expected": "391",
+        "ok": true,
+        "got": "391",
+        "err": null
+      },
+      {
+        "q": "A train leaves at 3:40 pm and the trip takes 2 hou",
+        "expected": "6:15",
+        "ok": true,
+        "got": "**6:15 pm**",
+        "err": null
+      },
+      {
+        "q": "Which planet is known as the Red Planet? One word.",
+        "expected": "mars",
+        "ok": true,
+        "got": "Mars",
+        "err": null
+      },
+      {
+        "q": "What is the chemical symbol for sodium?",
+        "expected": "na",
+        "ok": true,
+        "got": "The chemical symbol for sodium is **Na**.\n\nIt comes from the Latin word for sodi",
+        "err": null
+      },
+      {
+        "q": "If a shirt costs 40 dollars and is discounted 25 p",
+        "expected": "30",
+        "ok": true,
+        "got": "30",
+        "err": null
+      },
+      {
+        "q": "Who wrote the play Romeo and Juliet? Last name onl",
+        "expected": "shakespeare",
+        "ok": true,
+        "got": "Shakespeare",
+        "err": null
+      },
+      {
+        "q": "What is the square root of 144? Number only.",
+        "expected": "12",
+        "ok": true,
+        "got": "12",
+        "err": null
+      },
+      {
+        "q": "In Python, what does len([1, 2, 3, 4]) return? Num",
+        "expected": "4",
+        "ok": true,
+        "got": "4",
+        "err": null
+      },
+      {
+        "q": "What port does HTTPS use by default? Number only.",
+        "expected": "443",
+        "ok": true,
+        "got": "443",
+        "err": null
+      },
+      {
+        "q": "Sam has 3 boxes with 12 apples each. He gives away",
+        "expected": "27",
+        "ok": true,
+        "got": "27",
+        "err": null
+      },
+      {
+        "q": "What is the largest ocean on Earth? Two words.",
+        "expected": "pacific",
+        "ok": true,
+        "got": "**Pacific Ocean**",
+        "err": null
+      }
+    ]
+  },
+  "batch_sweep": {
+    "1": {
+      "total_tok_s": 105.8,
+      "decode_tok_s": 108.3,
+      "ttft_p50_s": 0.087,
+      "ttft_p95_s": 0.087,
+      "errors": 0,
+      "runs": [
+        {
+          "done": 1,
+          "n": 1,
+          "tokens": 400,
+          "total_tok_s": 105.0,
+          "decode_tok_s": 107.5,
+          "ttft_p50_s": 0.089,
+          "ttft_p95_s": 0.089,
+          "wall_s": 3.81,
+          "cached_tokens": 0,
+          "prompt_tokens": 41,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        },
+        {
+          "done": 1,
+          "n": 1,
+          "tokens": 400,
+          "total_tok_s": 106.6,
+          "decode_tok_s": 109.1,
+          "ttft_p50_s": 0.086,
+          "ttft_p95_s": 0.086,
+          "wall_s": 3.75,
+          "cached_tokens": 0,
+          "prompt_tokens": 41,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        }
+      ]
+    },
+    "4": {
+      "total_tok_s": 224.1,
+      "decode_tok_s": 227.1,
+      "ttft_p50_s": 0.331,
+      "ttft_p95_s": 0.583,
+      "errors": 0,
+      "runs": [
+        {
+          "done": 4,
+          "n": 4,
+          "tokens": 1600,
+          "total_tok_s": 219.5,
+          "decode_tok_s": 222.6,
+          "ttft_p50_s": 0.347,
+          "ttft_p95_s": 0.6,
+          "wall_s": 7.29,
+          "cached_tokens": 0,
+          "prompt_tokens": 168,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        },
+        {
+          "done": 4,
+          "n": 4,
+          "tokens": 1600,
+          "total_tok_s": 228.7,
+          "decode_tok_s": 231.7,
+          "ttft_p50_s": 0.315,
+          "ttft_p95_s": 0.567,
+          "wall_s": 7.0,
+          "cached_tokens": 0,
+          "prompt_tokens": 168,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        }
+      ]
+    },
+    "8": {
+      "total_tok_s": 304.5,
+      "decode_tok_s": 307.4,
+      "ttft_p50_s": 0.626,
+      "ttft_p95_s": 1.185,
+      "errors": 0,
+      "runs": [
+        {
+          "done": 8,
+          "n": 8,
+          "tokens": 3200,
+          "total_tok_s": 303.6,
+          "decode_tok_s": 306.5,
+          "ttft_p50_s": 0.637,
+          "ttft_p95_s": 1.21,
+          "wall_s": 10.54,
+          "cached_tokens": 0,
+          "prompt_tokens": 327,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        },
+        {
+          "done": 8,
+          "n": 8,
+          "tokens": 3200,
+          "total_tok_s": 305.4,
+          "decode_tok_s": 308.2,
+          "ttft_p50_s": 0.615,
+          "ttft_p95_s": 1.16,
+          "wall_s": 10.48,
+          "cached_tokens": 0,
+          "prompt_tokens": 327,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        }
+      ]
+    },
+    "16": {
+      "total_tok_s": 374.2,
+      "decode_tok_s": 376.4,
+      "ttft_p50_s": 1.151,
+      "ttft_p95_s": 2.444,
+      "errors": 0,
+      "runs": [
+        {
+          "done": 16,
+          "n": 16,
+          "tokens": 6400,
+          "total_tok_s": 370.7,
+          "decode_tok_s": 372.8,
+          "ttft_p50_s": 1.152,
+          "ttft_p95_s": 2.401,
+          "wall_s": 17.27,
+          "cached_tokens": 0,
+          "prompt_tokens": 631,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        },
+        {
+          "done": 16,
+          "n": 16,
+          "tokens": 6400,
+          "total_tok_s": 377.7,
+          "decode_tok_s": 380.0,
+          "ttft_p50_s": 1.15,
+          "ttft_p95_s": 2.488,
+          "wall_s": 16.95,
+          "cached_tokens": 0,
+          "prompt_tokens": 631,
+          "cache_hit_pct": 0.0,
+          "errors": []
+        }
+      ]
+    }
+  },
+  "prefill": {
+    "solo": {
+      "4000": {
+        "ok": true,
+        "prompt_tokens": 10989,
+        "ttft_s": 6.736,
+        "prefill_tok_s": 1631.4,
+        "err": null
+      },
+      "16000": {
+        "ok": true,
+        "prompt_tokens": 44655,
+        "ttft_s": 27.669,
+        "prefill_tok_s": 1613.9,
+        "err": null
+      }
+    },
+    "under_4_decoders_16k": {
+      "ok": true,
+      "prompt_tokens": 41991,
+      "ttft_s": 31.176,
+      "prefill_tok_s": 1346.9,
+      "decoders_ok": 4,
+      "err": null
+    }
+  },
+  "shared_prefix_burst": {
+    "done": 8,
+    "n": 8,
+    "tokens": 1024,
+    "total_tok_s": 126.1,
+    "decode_tok_s": 133.2,
+    "ttft_p50_s": 2.961,
+    "ttft_p95_s": 5.582,
+    "wall_s": 8.12,
+    "cached_tokens": 32768,
+    "prompt_tokens": 36302,
+    "cache_hit_pct": 90.3,
+    "errors": [],
+    "prime_ttft_s": 2.759
+  },
+  "solo_code": {
+    "median_decode_tok_s": 120.5,
+    "runs": [
+      {
+        "ok": true,
+        "comp": 256,
+        "ttft_s": 0.108,
+        "decode_tok_s": 127.7
+      },
+      {
+        "ok": true,
+        "comp": 256,
+        "ttft_s": 0.096,
+        "decode_tok_s": 114.8
+      },
+      {
+        "ok": true,
+        "comp": 256,
+        "ttft_s": 0.099,
+        "decode_tok_s": 124.9
+      },
+      {
+        "ok": true,
+        "comp": 256,
+        "ttft_s": 0.096,
+        "decode_tok_s": 118.8
+      },
+      {
+        "ok": true,
+        "comp": 256,
+        "ttft_s": 0.096,
+        "decode_tok_s": 120.5
+      }
+    ]
+  },
+  "status": {
+    "version": "0.7.4",
+    "model": "qwen4-35b-a3b",
+    "ctx": 1048576,
+    "slots": 16,
+    "kv_bits": 4,
+    "kv_kb_per_token": 8.75,
+    "cache_budget_gib": 34.49,
+    "decoding": 0,
+    "prefilling": 0,
+    "waiting": 0,
+    "idle": 16,
+    "draft": "dflash2",
+    "dflash2": {
+      "1": {
+        "steps": 2225,
+        "k_gt_0_share": 0.0715,
+        "mean_rows_per_lane": 1.27,
+        "mean_tokens_per_lane_per_cycle": 1.188,
+        "mean_step_ms": 10.87,
+        "effective_tok_s": 109.3
+      },
+      "2": {
+        "steps": 117,
+        "k_gt_0_share": 0.1453,
+        "mean_rows_per_lane": 1.49,
+        "mean_tokens_per_lane_per_cycle": 1.231,
+        "mean_step_ms": 16.74,
+        "effective_tok_s": 147.1
+      },
+      "3": {
+        "steps": 87,
+        "k_gt_0_share": 0.1149,
+        "mean_rows_per_lane": 1.46,
+        "mean_tokens_per_lane_per_cycle": 1.234,
+        "mean_step_ms": 19.96,
+        "effective_tok_s": 185.5
+      },
+      "4": {
+        "steps": 962,
+        "k_gt_0_share": 0.0593,
+        "mean_rows_per_lane": 1.22,
+        "mean_tokens_per_lane_per_cycle": 1.124,
+        "mean_step_ms": 18.52,
+        "effective_tok_s": 242.7
+      },
+      "5": {
+        "steps": 64,
+        "k_gt_0_share": 0.0781,
+        "mean_rows_per_lane": 1.23,
+        "mean_tokens_per_lane_per_cycle": 1.122,
+        "mean_step_ms": 24.24,
+        "effective_tok_s": 231.4
+      },
+      "6": {
+        "steps": 73,
+        "k_gt_0_share": 0.1233,
+        "mean_rows_per_lane": 1.47,
+        "mean_tokens_per_lane_per_cycle": 1.221,
+        "mean_step_ms": 29.1,
+        "effective_tok_s": 251.9
+      },
+      "7": {
+        "steps": 32,
+        "k_gt_0_share": 0.2188,
+        "mean_rows_per_lane": 1.72,
+        "mean_tokens_per_lane_per_cycle": 1.312,
+        "mean_step_ms": 37.46,
+        "effective_tok_s": 245.3
+      },
+      "8": {
+        "steps": 736,
+        "k_gt_0_share": 0.0054,
+        "mean_rows_per_lane": 1.01,
+        "mean_tokens_per_lane_per_cycle": 1.006,
+        "mean_step_ms": 23.37,
+        "effective_tok_s": 344.3
+      },
+      "9": {
+        "steps": 5,
+        "k_gt_0_share": 0.4,
+        "mean_rows_per_lane": 2.0,
+        "mean_tokens_per_lane_per_cycle": 1.667,
+        "mean_step_ms": 54.15,
+        "effective_tok_s": 277.0
+      },
+      "10": {
+        "steps": 9,
+        "k_gt_0_share": 0.4444,
+        "mean_rows_per_lane": 1.89,
+        "mean_tokens_per_lane_per_cycle": 1.5,
+        "mean_step_ms": 52.4,
+        "effective_tok_s": 286.3
+      },
+      "11": {
+        "steps": 6,
+        "k_gt_0_share": 0.3333,
+        "mean_rows_per_lane": 1.5,
+        "mean_tokens_per_lane_per_cycle": 1.379,
+        "mean_step_ms": 56.25,
+        "effective_tok_s": 269.6
+      },
+      "12": {
+        "steps": 4,
+        "k_gt_0_share": 0.5,
+        "mean_rows_per_lane": 1.75,
+        "mean_tokens_per_lane_per_cycle": 1.583,
+        "mean_step_ms": 61.21,
+        "effective_tok_s": 310.4
+      },
+      "13": {
+        "steps": 8,
+        "k_gt_0_share": 0.5,
+        "mean_rows_per_lane": 1.88,
+        "mean_tokens_per_lane_per_cycle": 1.577,
+        "mean_step_ms": 63.99,
+        "effective_tok_s": 320.4
+      },
+      "14": {
+        "steps": 7,
+        "k_gt_0_share": 0.5714,
+        "mean_rows_per_lane": 2.43,
+        "mean_tokens_per_lane_per_cycle": 1.806,
+        "mean_step_ms": 83.98,
+        "effective_tok_s": 301.1
+      },
+      "15": {
+        "steps": 12,
+        "k_gt_0_share": 0.25,
+        "mean_rows_per_lane": 1.5,
+        "mean_tokens_per_lane_per_cycle": 1.294,
+        "mean_step_ms": 56.99,
+        "effective_tok_s": 340.7
+      },
+      "16": {
+        "steps": 708,
+        "k_gt_0_share": 0.0042,
+        "mean_rows_per_lane": 1.01,
+        "mean_tokens_per_lane_per_cycle": 1.006,
+        "mean_step_ms": 36.87,
+        "effective_tok_s": 436.6
+      }
+    },
+    "prefix_cache": {
+      "ram_entries": 16,
+      "ram_gib": 3.774,
+      "disk_entries": 47,
+      "disk_gib": 7.667,
+      "disk_pending": 0,
+      "async_disk": true,
+      "ram_hits": 8,
+      "ram_clones": 8,
+      "disk_hits": 0,
+      "disk_saves": 47,
+      "disk_dropped": 0,
+      "misses": 84,
+      "saved_tokens": 32768
+    }
+  }
+}
