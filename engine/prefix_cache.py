@@ -140,12 +140,13 @@ class PrefixCache:
     """Two-tier (GPU RAM + NVMe SSD) longest-prefix checkpoint cache."""
 
     def __init__(self, family, model, model_sig, *, disk_dir="", max_disk_gb=0.0,
-                 max_ram_entries=32, min_tokens=MIN_TOKENS):
+                 max_ram_entries=32, min_tokens=MIN_TOKENS, peer_client=None):
         self.family = family
         self.model = model
         self.model_sig = str(model_sig)
         self.max_ram_entries = max(0, int(max_ram_entries))
         self.min_tokens = max(64, int(min_tokens))
+        self.peer_client = peer_client
 
         self.can_clone = callable(getattr(family, "clone_cache", None))
         self.can_disk = (
@@ -256,6 +257,16 @@ class PrefixCache:
         """
         tier, ln, h, entry = match
         key = (ln, h)
+        if tier == "ram":
+            if entry.cache is None:
+                # Tight-memory eviction race: entry was spilled between peek_longest() and claim().
+                self.ram.pop(key, None)
+                self._rebuild_lengths()
+                de_entry = self.disk.get(key)
+                if de_entry is not None and de_entry.path.is_file():
+                    tier, entry = "disk", de_entry
+                else:
+                    return None
         if tier == "ram":
             entry.last_used = time.monotonic()
             entry.hits += 1
@@ -478,6 +489,47 @@ class PrefixCache:
         if victims:
             self._rebuild_lengths()
 
+    def get_disk_slab_path(self, length, key_hash):
+        """Return the local NVMe safetensors path for a cached slab, or None if absent."""
+        with self._disk_lock:
+            entry = self.disk.get((int(length), str(key_hash)))
+        if entry is not None and entry.path.is_file():
+            return entry.path
+        return None
+
+    def try_fetch_from_peer(self, ids, *, stride=4096):
+        """Advisory peer pull on local miss: probe aligned prefix lengths from longest down."""
+        if self.peer_client is None or not self.can_disk:
+            return None
+        n_req = len(ids)
+        if n_req <= self.min_tokens:
+            return None
+        step = max(self.min_tokens, int(stride) if stride and stride > 0 else 4096)
+        # Candidate probe lengths: exact prompt-1 aligned + stride multiples (cap 3 probes)
+        cands = []
+        top = ((n_req - 1) // step) * step
+        while top >= self.min_tokens and len(cands) < 3:
+            cands.append(top)
+            top -= step
+        if not cands:
+            return None
+        hashes = _prefix_hashes(ids, cands)
+        for ln in cands:
+            h = hashes[ln]
+            dest = self.disk_dir / f"{ln}_{h}.safetensors"
+            if self.peer_client.fetch_slab(ln, h, dest):
+                try:
+                    st = dest.stat()
+                    entry = DiskEntry(ln, h, dest, st.st_size, last_used=st.st_mtime)
+                    with self._disk_lock:
+                        self.disk[(ln, h)] = entry
+                        self._lengths.add(ln)
+                    self._enforce_disk_quota()
+                    return ("disk", ln, h, entry)
+                except OSError:
+                    return None
+        return None
+
     def telemetry(self):
         with self._disk_lock:
             disk_entries = len(self.disk)
@@ -491,5 +543,6 @@ class PrefixCache:
             "disk_gib": round(disk_b / 2**30, 3),
             "disk_pending": pending,
             "async_disk": bool(self._write_q is not None),
+            "peer_kv": dict(self.peer_client.stats) if self.peer_client is not None else None,
             **stats_copy,
         }

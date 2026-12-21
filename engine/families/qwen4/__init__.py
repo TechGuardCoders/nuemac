@@ -20,7 +20,10 @@ log = logging.getLogger("nuemac.qwen4")
 
 NAME = "qwen4"
 MODEL_TYPES = frozenset({"qwen4_moe"})
-TESTED_OMLX = ("0.8.5", "0.8.6rc2", "0.8.6")
+TESTED_OMLX = ("0.8.5", "0.8.6rc2", "0.8.6", "0.8.7")
+PASS_IMAGE_IDS = True
+
+_VISION = {"mode": "lazy", "path": None, "processor": None, "config": None, "bits": 0}
 # Prompt reading (engine):
 # - PREFILL_CHUNK: chunk width while other requests are decoding. 1024 (vs 256) avoids 4x redundant MoE weight reads
 #   on 64 GB Studios while keeping decode inter-token jitter bounded. Override via --prefill-chunk or NUEMAC_PREFILL_CHUNK.
@@ -62,12 +65,12 @@ class TextModel:
         self.dflash2 = dflash2  # DFlash2DraftModel when loaded
 
     def model(self, ids, cache, input_embeddings=None, need_logits=True):
-        if ids is None:
-            raise ValueError("qwen4: image input is not supported yet")
+        if ids is None and input_embeddings is None:
+            raise ValueError("qwen4: either ids or input_embeddings is required")
         if not need_logits:
             # Skip the 248K-vocab lm_head projection on intermediate prefill chunks
-            return self.lm.model(ids, cache=cache)[:, -1:, :]
-        return self.lm(ids, cache=cache, logits_to_keep=1).logits
+            return self.lm.model(ids, inputs_embeds=input_embeddings, cache=cache)[:, -1:, :]
+        return self.lm(ids, inputs_embeds=input_embeddings, cache=cache, logits_to_keep=1).logits
 
     @staticmethod
     def logits_from_hidden(h):
@@ -115,6 +118,19 @@ class Tokenizer:
     EFFORTS = {"none": "off", "minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh",
                "max": "xhigh", "off": "off"}
 
+    @staticmethod
+    def _norm_image_messages(messages):
+        """Normalize OpenAI `image_url`/`input_image` parts to `{"type": "image"}` for Qwen4's chat template."""
+        out = []
+        for m in messages:
+            c = m.get("content") if isinstance(m, dict) else None
+            if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") in ("image_url", "input_image") for p in c):
+                nc = [{"type": "image"} if (isinstance(p, dict) and p.get("type") in ("image_url", "input_image")) else p for p in c]
+                m = dict(m)
+                m["content"] = nc
+            out.append(m)
+        return out
+
     def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=False, **kwargs):
         effort = kwargs.pop("reasoning_effort", None)
         thinking = kwargs.pop("enable_thinking", None)
@@ -126,7 +142,8 @@ class Tokenizer:
             kwargs["reasoning_effort"] = effort
         elif thinking is not None:
             kwargs["enable_thinking"] = bool(thinking)
-        out = self.processor.apply_chat_template(messages, tools=tools, add_generation_prompt=add_generation_prompt,
+        msgs = self._norm_image_messages(messages)
+        out = self.processor.apply_chat_template(msgs, tools=tools, add_generation_prompt=add_generation_prompt,
                                                  tokenize=tokenize, **kwargs)
         if not tokenize:
             self.local.opens_think = str(out).rstrip().endswith("<think>")
@@ -203,8 +220,22 @@ def load(model_path, options):
     fast = options.get("kernel_patches", True)
     lm = model.language_model
     vision = getattr(model, "vision_tower", None)
-    if vision is not None:                    # text only: don't read the vision tower's weights
-        model.vision_tower = None
+    vis_mode = str(options.get("vision") or "lazy").strip().lower()
+    vis_shard = Path(model_path) / "nuemac_vision.safetensors"
+    has_vis_cfg = getattr(model.config, "vision_config", None) is not None
+    _VISION["mode"] = vis_mode
+    _VISION["path"] = str(vis_shard) if vis_shard.exists() else None
+    _VISION["processor"] = processor
+    _VISION["config"] = model.config
+    _VISION["bits"] = int(options.get("vision_bits", 0) or 0)
+    if vision is not None:
+        if vis_mode == "on" and not vis_shard.exists():
+            mx.eval(vision.parameters())
+        else:
+            # Lazy / off: keep 0.00 GiB of vision weights resident until an image request arrives
+            model.vision_tower = None
+    if vis_mode != "off" and has_vis_cfg and vis_shard.exists():
+        log.info("qwen4: vision %s ready (%s, 0.00 GiB steady-state)", vis_mode, vis_shard.name)
     mtp = getattr(model, "mtp", None)
     mx.eval(lm.parameters(), mtp.parameters() if mtp is not None else [])
     if options.get("requant"):
@@ -825,3 +856,94 @@ class OutputParser:
 
 def output_parser(tok, model_path):
     return OutputParser(tok, opens_think=getattr(tok.local, "opens_think", False))
+
+
+# -- lazy on-demand vision (`--vision lazy`: 0.00 GiB GPU RAM during text-only serving) ---------------------------
+def vision_ready(model):
+    if _VISION["mode"] == "off":
+        return False
+    cfg = getattr(model, "config", None) or _VISION["config"]
+    if getattr(cfg, "vision_config", None) is None:
+        return False
+    if _VISION["path"] and Path(_VISION["path"]).exists():
+        return True
+    return getattr(model, "vision_tower", None) is not None
+
+
+def image_token_id(model):
+    cfg = getattr(model, "config", None) or _VISION["config"]
+    return int(getattr(cfg, "image_token_id", 248056) or 248056)
+
+
+def _vision_tower(model):
+    vt = getattr(model, "vision_tower", None)
+    if vt is not None:
+        return vt
+    from mlx_vlm.models.qwen4_exp.qwen4_exp import VisionModel
+
+    cfg = getattr(model, "config", None) or _VISION["config"]
+    vc = cfg.vision_config
+    vt = VisionModel(vc)
+    w = mx.load(_VISION["path"])
+    renamed = {}
+    for k, v in w.items():
+        nk = k.replace("model.visual.", "").replace("vision_tower.", "")
+        if nk == "patch_embed.proj.weight":
+            if v.ndim == 2:
+                v = v.reshape(-1, vc.in_channels, vc.temporal_patch_size, vc.patch_size, vc.patch_size)
+            if v.ndim == 5 and v.shape[1] == 3:
+                v = v.transpose(0, 2, 3, 4, 1)
+        renamed[nk] = v
+    vt.load_weights(list(renamed.items()), strict=True)
+    mx.eval(vt.parameters())
+    model.vision_tower = vt
+    return vt
+
+
+def release_vision(model):
+    if _VISION["mode"] == "lazy" and getattr(model, "vision_tower", None) is not None:
+        model.vision_tower = None
+        mx.clear_cache()
+
+
+def prepare_image(data, max_tokens):
+    """Image bytes -> (pixel_values [P, C], merged_grid (1, H_m, W_m)) on CPU thread."""
+    import io
+    import math
+    from PIL import Image, ImageOps
+
+    im = Image.open(io.BytesIO(data))
+    im = ImageOps.exif_transpose(im).convert("RGB")
+    proc = _VISION["processor"]
+    img_proc = getattr(proc, "image_processor", None)
+    cfg = _VISION["config"]
+    vc = cfg.vision_config
+    merge = int(getattr(vc, "spatial_merge_size", 2) or 2)
+    patch = int(getattr(vc, "patch_size", 16) or 16)
+    cell = patch * merge
+    if max_tokens:
+        w, h = im.size
+        toks = max(1, math.ceil(w / cell)) * max(1, math.ceil(h / cell))
+        if toks > max_tokens:
+            s = math.sqrt(max_tokens / toks)
+            im = im.resize((max(cell, int(w * s)), max(cell, int(h * s))), Image.LANCZOS)
+    out = img_proc(images=im, return_tensors="np")
+    pv = out["pixel_values"]
+    thw = [int(x) for x in out["image_grid_thw"][0].tolist()]
+    return pv, (thw[0], thw[1] // merge, thw[2] // merge)
+
+
+def encode_image(model, pixels, grid):
+    """Encode image patches into `[count, hidden]` language-space embeddings (EngineThread)."""
+    cfg = getattr(model, "config", None) or _VISION["config"]
+    merge = int(getattr(cfg.vision_config, "spatial_merge_size", 2) or 2)
+    vt = _vision_tower(model)
+    dtype = vt.patch_embed.proj.weight.dtype
+    grid_thw = mx.array([[grid[0], grid[1] * merge, grid[2] * merge]], dtype=mx.int64)
+    res = vt(mx.array(pixels).astype(dtype), grid_thw)
+    feats = res[0] if isinstance(res, tuple) else res
+    return feats
+
+
+def embed_tokens(model, ids):
+    return model.lm.model.embed_tokens(ids)

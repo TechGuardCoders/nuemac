@@ -39,7 +39,10 @@ from mlx_lm.sample_utils import make_sampler  # noqa: E402
 
 from families import ContextFull, for_model  # noqa: E402
 from nuekernels.sample import Sampler, available as sample_kernel_ok, sample_step  # noqa: E402
-from prefix_cache import PrefixCache  # noqa: E402
+from kv_peer_sync import PeerKVClient, compute_crc32_file, parse_slab_key
+from prefix_cache import PrefixCache
+from spec_policy import MarginalSpecController
+from startup_parity import check_or_record_parity, hardware_signature, verify_wired_limit  # noqa: E402
 
 PROFILE = os.environ.get("NUEMAC_PROFILE") == "1"
 
@@ -273,11 +276,19 @@ class Engine:
         pc_gb = float(options.get("prefix_cache_gb", 0.0) or 0.0)
         self.prefix_stride = max(0, int(options.get("prefix_checkpoint_stride", 4096)))
         pc_sig = f"{os.path.realpath(model_path)}:kv{getattr(self.model, 'kv_bits', 16)}:{self.family.NAME}"
+        peer_url = (options.get("peer_cache_url") or "").strip()
+        peer_client = PeerKVClient(peer_url, MODEL_ID, api_key=API_KEY) if peer_url else None
         self.prefix_cache = PrefixCache(
             self.family, self.model, pc_sig,
             disk_dir=pc_dir, max_disk_gb=pc_gb,
             max_ram_entries=(max(self.keep, 2) if (pc_dir or self.keep >= 2) else (0 if small else max(self.keep, 8))),
+            peer_client=peer_client,
         )
+        self.spec_policy = MarginalSpecController(max_k=max(1, int(options.get("mtp_depth", 1))))
+        self.startup_parity = {"signature": hardware_signature(MODEL_ID, model_path), "warnings": []}
+        self.startup_parity["warnings"] = verify_wired_limit(self.startup_parity["signature"])
+        for w in self.startup_parity["warnings"]:
+            log.warning("startup hardware check: %s", w)
         # DFlash2 batched speculation (1..slots lanes): takes priority in "auto" when the draft checkpoint is loaded
         self.dflash2 = None
         if draft in ("auto", "dflash2") and hasattr(self.family, "dflash2_runner"):
@@ -438,6 +449,8 @@ class Engine:
             cand = self._peek_reusable(req) if req.cache_prompt else None
             cand_n = self._reuse_len(req, cand)[0] if cand is not None else 0
             pc_match = pc.peek_longest(req.ids) if (req.cache_prompt and pc is not None) else None
+            if pc_match is None and req.cache_prompt and pc is not None and pc.peer_client is not None:
+                pc_match = pc.try_fetch_from_peer(req.ids, stride=self.prefix_stride)
             pc_n = pc_match[1] if pc_match is not None else 0
             use_pc = pc_match is not None and pc_n > cand_n
             if use_pc:
@@ -491,7 +504,12 @@ class Engine:
 
         def _run_model():
             if req.images and any(t < 0 for t in part):
-                return self.model.model(None, req.cache, input_embeddings=self._image_embeds(req, part))
+                emb = self._image_embeds(req, part)
+                if getattr(self.family, "PASS_IMAGE_IDS", False):
+                    img_tok = self.family.image_token_id(self.model)
+                    clean_ids = mx.array([img_tok if t < 0 else t for t in part], dtype=mx.int32)[None]
+                    return self.model.model(clean_ids, req.cache, input_embeddings=emb, need_logits=need_logits)
+                return self.model.model(None, req.cache, input_embeddings=emb)
             if not need_logits:
                 try:
                     return self.model.model(mx.array(part)[None], req.cache, need_logits=False)
@@ -611,9 +629,10 @@ class Engine:
             h = self.model.model(ids, batch_cache, need_logits=any_done)
             mx.eval(h)
         finally:
+            extract = getattr(self.group, "_extract_detached", None)
             for b, r in enumerate(grp):
                 if r.cache is None:
-                    r.cache = [c.extract(b) for c in batch_cache]
+                    r.cache = [extract(c, b) if extract is not None else c.extract(b) for c in batch_cache]
         del batch_cache
         if not self.prefill_pool:
             mx.clear_cache()
@@ -695,7 +714,7 @@ class Engine:
                     img.pixels = None
                     log.info("image %dx%d blocks (%d tokens) encoded in %.2f s", img.grid[2], img.grid[1],
                              img.count, time.time() - t0)
-                off = s + i - img.start
+                off = sum(1 for t in req.tokens[img.start:] if t == pid) + sum(1 for t in part[:i] if t == pid)
                 pieces.append(img.feats[off:off + j - i][None].astype(emb.dtype))
             i = j
         return pieces[0] if len(pieces) == 1 else mx.concatenate(pieces, axis=1)
@@ -800,6 +819,9 @@ class Engine:
             md.drafts = []
         room = min(r.max_tokens - len(r.out) - 3, r.max_len - len(r.tokens) - 3)
         d = md.drafts[:max(0, room)]
+        if d and getattr(self, "spec_policy", None) is not None:
+            w_cap = self.spec_policy.decide(id(r), active_lanes=max(1, len(self.decoding)), max_cap=len(d))
+            d = d[:w_cap]
         self._use_decoder(None)
         tok0 = r.y.item()
         t0 = time.perf_counter()
@@ -811,8 +833,11 @@ class Engine:
         while m < len(d) and d[m] == s[m]:
             m += 1
         md.commit(r.cache, d, m, s[m])
+        t2 = time.perf_counter()
         md.secs[0] += t1 - t0
-        md.secs[1] += time.perf_counter() - t1
+        md.secs[1] += t2 - t1
+        if getattr(self, "spec_policy", None) is not None:
+            self.spec_policy.observe_round(id(r), len(d), m, (t2 - t0) * 1000.0)
         emitted = [tok0] + d[:m]
         r.tokens.extend(emitted)
         md.at = len(r.tokens)
@@ -989,6 +1014,8 @@ class Engine:
                 "draft_accepted": req.drafter.stats[2] if req.drafter else 0}
 
     def _finish(self, req, finish):
+        if getattr(self, "spec_policy", None) is not None:
+            self.spec_policy.release_lane(id(req))
         if req.drafter is not None and getattr(req.drafter, "is_dflash2", False) and req.drafter.stats[0]:
             st = req.drafter.stats
             tpc = (st[0] + st[2]) / max(st[0], 1)
@@ -1081,7 +1108,7 @@ class Engine:
                     packed = None
                     if (os.environ.get("NUEMAC_PACKED_PREFILL", "1") != "0"
                             and len(self.prefilling) >= 2 and self.group is not None
-                            and self.family.NAME == "qwen4"):
+                            and self.family.NAME in ("qwen4", "mistral5")):
                         elig = [r for r in self.prefilling
                                 if not r.images and not r.cancelled and r.cache is not None
                                 and len(r.tokens) <= 32768 and len(r.todo) >= 16
@@ -1270,7 +1297,8 @@ def expand_images(ids, msgs):
         out.extend(ids[last:p])
         pid = image_stand_in(hashlib.sha256(data).hexdigest(), k)
         images[pid] = PromptImage(pixels, grid, len(out))
-        out.extend([pid] * images[pid].count)
+        span = fam.image_span(ENGINE.model, pid, grid) if hasattr(fam, "image_span") else [pid] * images[pid].count
+        out.extend(span)
         last = p + 1
     out.extend(ids[last:])
     return out, images
@@ -1361,8 +1389,37 @@ class Handler(BaseHTTPRequestHandler):
                 "idle": len(ENGINE.idle),
                 "draft": "dflash2" if ENGINE.dflash2 is not None else ("mtp" if ENGINE.mtp else ("copy" if ENGINE.draft else "off")),
                 "dflash2": ENGINE.dflash2.ctrl.telemetry() if ENGINE.dflash2 is not None else None,
+                "spec_policy": ENGINE.spec_policy.snapshot() if getattr(ENGINE, "spec_policy", None) is not None else None,
+                "startup_parity": getattr(ENGINE, "startup_parity", None),
                 "prefix_cache": pc.telemetry() if pc is not None else None,
             })
+        if self.path.startswith("/v1/nuemac/kv-slab/"):
+            pc = getattr(ENGINE, "prefix_cache", None)
+            raw_key = self.path[len("/v1/nuemac/kv-slab/"):].split("?", 1)[0]
+            parsed = parse_slab_key(raw_key)
+            if pc is None or parsed is None:
+                return self._json(404, {"error": {"message": "invalid or unavailable kv-slab"}})
+            slab_path = pc.get_disk_slab_path(*parsed)
+            if slab_path is None:
+                return self._json(404, {"error": {"message": "kv-slab not found"}})
+            try:
+                crc = compute_crc32_file(slab_path)
+                sz = slab_path.stat().st_size
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(sz))
+                self.send_header("X-Nuemac-CRC32", crc)
+                self.send_header("X-Nuemac-Model-ID", MODEL_ID)
+                self.end_headers()
+                with open(slab_path, "rb") as fp:
+                    while True:
+                        chunk = fp.read(1 << 20)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                return None
+            except OSError:
+                return self._json(500, {"error": {"message": "failed reading kv-slab"}})
         if self.path.rstrip("/") in ("/v1/models", "/models"):
             return self._json(200, {"object": "list", "data": [
                 {"id": MODEL_ID, "object": "model", "owned_by": "local",
@@ -1587,6 +1644,8 @@ def main():
                     help="maximum NVMe disk quota in GiB for --prefix-cache-dir (default 32)")
     ap.add_argument("--prefix-checkpoint-stride", type=int, default=4096,
                     help="save mid-prefill shared prefix checkpoints every N tokens (0 = end-of-prompt/reply only)")
+    ap.add_argument("--peer-cache-url", default="",
+                    help="advisory URL of a paired Nuemac node for CRC-32 warm KV slab handoff (e.g. http://peer-host:8450)")
     ap.add_argument("--mem-headroom-gb", type=float, default=-1,
                     help="memory to leave macOS and other apps; the engine plans its own use within RAM minus this "
                          "(and the GPU limit). -1 = 3 GiB")
@@ -1637,6 +1696,7 @@ def main():
                            "keep_caches": a.keep_caches, "reply_reserve": a.reply_reserve,
                            "prefix_cache_dir": a.prefix_cache_dir, "prefix_cache_gb": a.prefix_cache_gb,
                            "prefix_checkpoint_stride": a.prefix_checkpoint_stride,
+                           "peer_cache_url": a.peer_cache_url,
                            "headroom_gb": a.mem_headroom_gb,
                            "prefill_chunk_alone": a.prefill_chunk_alone, "prefill_pool_gb": a.prefill_pool_gb,
                            "vision_bits": a.vision_bits, "vision": a.vision, "kv_bits": a.kv_bits,
