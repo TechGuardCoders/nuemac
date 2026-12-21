@@ -311,10 +311,20 @@ class Engine:
         if headroom < 0:
             headroom = 3.0
         plan = min(self.limit, mem - int(headroom * 2**30))
+        # Models occupying >= 72% of the GPU memory plan (e.g. 47.4 GiB Mistral 5 on 58.6 GiB Studio) run in
+        # tight-weight-fill mode even on 64 GB Macs: cap MLX buffer pool, enable eager cache clears, keep
+        # a generous Metal prefill workspace reserve, and cap in-RAM idle/prefix caches (relying on fast NVMe).
+        self._tight_weights = bool(plan > 0 and weights >= int(0.72 * plan))
+        if self._tight_weights and not small:
+            self._eager_clear_cache = True
+            mx.set_cache_limit(128 * 2**20)
+            if keep_opt < 0:
+                self.keep = min(self.keep, 2)
+                self.prefix_cache.max_ram_entries = min(self.prefix_cache.max_ram_entries, 2)
         # what prefill workspaces, a lazily loaded vision tower and MLX's buffer pool need on top of the caches
         reserve = float(options.get("reserve_gb", -1))
         if reserve < 0:
-            reserve = 0.8 if small else 1.5
+            reserve = 0.8 if small else (5.0 if self._tight_weights else 1.5)
         # Account for DFlash2 draft KV (~10 MiB/slot) and batched verify scratch (~0.5 GiB)
         dflash_reserve = (self.slots * 10 * 2**20 + 512 * 2**20) if self.dflash2 is not None else 0
         self.budget = plan - weights - int(reserve * 2**30) - self.prefill_pool - dflash_reserve
@@ -351,11 +361,11 @@ class Engine:
 
     def _in_use(self):
         pc = getattr(self, "prefix_cache", None)
-        # Active decoding lanes sharing a prefix in RaggedQ8KV store that prefix ONCE, not N times!
+        # Active decoding lanes sharing a prefix in RaggedQ8KV (qwen4) store that prefix ONCE, not N times!
         seen_shared = set()
         dec_bytes = 0
         per_tok_kv = 0
-        if self.decoding and hasattr(self.family, "_per_token"):
+        if self.decoding and getattr(self.family, "NAME", "") == "qwen4" and hasattr(self.family, "_per_token"):
             try:
                 per_tok_kv = self.family._per_token(self.model)[0]
             except Exception:  # noqa: BLE001
@@ -500,7 +510,10 @@ class Engine:
         t = time.time()
         if self.prefill_pool:
             mx.set_cache_limit(self.prefill_pool)
-        part = req.todo[: self.chunk if self.decoding else self.chunk_alone]
+        step = self.chunk if self.decoding else self.chunk_alone
+        if getattr(self, "_tight_weights", False) and len(req.tokens) >= 49152:
+            step = min(step, 256)
+        part = req.todo[:step]
         rem_after = len(req.todo) - len(part)
         need_logits = (rem_after == 0)
         want_cap = self.dflash2 is not None and rem_after < self.dflash2.draft.window
@@ -553,7 +566,11 @@ class Engine:
         if (pc is not None and stride > 0 and req.cache_prompt and req.todo and not req.cancelled
                 and pc.can_clone and (len(req.tokens) // stride > prev_len // stride)):
             ck_bytes = self._bytes(band_for(len(req.tokens), self.ctx))
-            if self._in_use() + ck_bytes <= self.budget:
+            tight_w = getattr(self, "_tight_weights", False)
+            if tight_w and len(req.tokens) > 4096:
+                if pc.can_disk and len(req.tokens) <= 16384:
+                    pc.save_disk(req.tokens, req.cache)
+            elif self._in_use() + ck_bytes <= self.budget:
                 pc.put_ram(req.tokens, req.cache, band_for(len(req.tokens), self.ctx), ck_bytes,
                            clone=True, also_save_disk=(pc.can_disk and len(req.tokens) <= 16384))
         dt = time.time() - t
@@ -594,7 +611,8 @@ class Engine:
             pc = getattr(self, "prefix_cache", None)
             if pc is not None and req.cache_prompt and len(req.tokens) >= pc.min_tokens and pc.can_clone:
                 ck_bytes = self._bytes(band_for(len(req.tokens), self.ctx))
-                if len(req.tokens) <= 16384 and self._in_use() + ck_bytes <= self.budget:
+                ram_tok_cap = 4096 if getattr(self, "_tight_weights", False) else 16384
+                if len(req.tokens) <= ram_tok_cap and self._in_use() + ck_bytes <= self.budget:
                     pc.put_ram(req.tokens, req.cache, band_for(len(req.tokens), self.ctx), ck_bytes,
                                clone=True, draft_kv_snap=dkv_snap, also_save_disk=pc.can_disk)
                 elif pc.can_disk and (len(req.tokens) - req.reused) >= pc.min_tokens:
@@ -1111,6 +1129,7 @@ class Engine:
                 if self.prefilling and (not self.decoding or self.decode_credit <= 0):
                     packed = None
                     if (os.environ.get("NUEMAC_PACKED_PREFILL", "1") != "0"
+                            and not getattr(self, "_tight_weights", False)
                             and len(self.prefilling) >= 2 and self.group is not None
                             and self.family.NAME in ("qwen4", "mistral5")):
                         elig = [r for r in self.prefilling
@@ -1653,6 +1672,9 @@ def main():
     ap.add_argument("--mem-headroom-gb", type=float, default=-1,
                     help="memory to leave macOS and other apps; the engine plans its own use within RAM minus this "
                          "(and the GPU limit). -1 = 3 GiB")
+    ap.add_argument("--reserve-gb", type=float, default=-1,
+                    help="GPU workspace reserve held outside KV cache budget for prefill/vision/Metal scratch "
+                         "(-1 = auto: 0.8 on <=24 GB, 5.0 when weights >= 72%% of plan, else 1.5)")
     ap.add_argument("--reply-reserve", type=int, default=8192,
                     help="reply tokens a request's cache starts with; it grows past this as the reply runs on")
     ap.add_argument("--draft", default="auto", choices=("auto", "dflash2", "mtp", "copy", "off"),
@@ -1701,7 +1723,7 @@ def main():
                            "prefix_cache_dir": a.prefix_cache_dir, "prefix_cache_gb": a.prefix_cache_gb,
                            "prefix_checkpoint_stride": a.prefix_checkpoint_stride,
                            "peer_cache_url": a.peer_cache_url,
-                           "headroom_gb": a.mem_headroom_gb,
+                           "headroom_gb": a.mem_headroom_gb, "reserve_gb": a.reserve_gb,
                            "prefill_chunk_alone": a.prefill_chunk_alone, "prefill_pool_gb": a.prefill_pool_gb,
                            "vision_bits": a.vision_bits, "vision": a.vision, "kv_bits": a.kv_bits,
                            "ple": "" if a.ple == "auto" else a.ple})

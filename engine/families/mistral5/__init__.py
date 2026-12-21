@@ -25,7 +25,7 @@ TESTED_OMLX = ("0.8.7",)
 
 PREFILL_POOL_GB = 0.0
 PREFILL_CHUNK = 512
-PREFILL_CHUNK_ALONE = 1024
+PREFILL_CHUNK_ALONE = 512
 
 _VISION = {"mode": "lazy", "path": None, "config": None, "raw_vision_cfg": None}
 
@@ -156,21 +156,26 @@ def _install_memory_guard():
             pw = max(int(pool_width), 1)
             if pw < 8192:
                 return _orig_max_rows(pw)
-            rows = (1 << 23) // pw  # <= 8M score elements (~32 MB fp32)
-            return max(32, min(128, (rows // 32) * 32))
+            rows = (1 << 22) // pw  # <= 4M score elements (~16 MB fp32)
+            return max(16, min(64, (rows // 16) * 16))
 
         sparse_mqa.max_rows_per_call = _bounded_max_rows
 
     _orig_call = sparse_mqa.MistralSparseMQAAttention.__call__
 
     def _guarded_call(self, x, mask=None, cache=None, shared_topk_idx=None):
+        if x.shape[1] >= 64:
+            # Flush & release upstream GDP + 512-expert MoE scratch BEFORE DSA indexer allocates scores
+            mx.eval(x)
         out, topk_idx = _orig_call(self, x, mask=mask, cache=cache, shared_topk_idx=shared_topk_idx)
         if x.shape[1] >= 64 and cache is not None:
             kv = cache[0] if (self.indexer is not None and hasattr(cache, "caches")) else cache
             off = getattr(kv, "_idx", getattr(kv, "offset", 0))
             off_int = int(mx.max(off).item()) if isinstance(off, mx.array) else int(off)
-            if off_int >= 8192:
+            if off_int >= 4096:
                 mx.eval(out)
+                if off_int >= 16384:
+                    mx.clear_cache()
         return out, topk_idx
 
     sparse_mqa.MistralSparseMQAAttention.__call__ = _guarded_call
