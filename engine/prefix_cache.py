@@ -93,13 +93,13 @@ def _write_safetensors_host(path, host_tensors, meta):
 
 
 def _prefix_hashes(ids, lengths):
-    """Compute SHA-256 hex prefixes (24 chars) for every sorted length in `lengths` in one linear pass."""
+    """Compute SHA-256 hex prefixes (24 chars) for every length in `lengths` in one linear pass."""
     if not lengths:
         return {}
     h = hashlib.sha256()
     out = {}
     pos = 0
-    for target in lengths:
+    for target in sorted(set(lengths)):
         if target <= pos:
             continue
         chunk = ids[pos:target]
@@ -513,9 +513,11 @@ class PrefixCache:
             top -= step
         if not cands:
             return None
-        hashes = _prefix_hashes(ids, cands)
+        hashes = _prefix_hashes(ids, sorted(cands))
         for ln in cands:
-            h = hashes[ln]
+            h = hashes.get(ln)
+            if not h:
+                continue
             dest = self.disk_dir / f"{ln}_{h}.safetensors"
             if self.peer_client.fetch_slab(ln, h, dest):
                 try:

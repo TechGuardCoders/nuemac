@@ -450,7 +450,11 @@ class Engine:
             cand_n = self._reuse_len(req, cand)[0] if cand is not None else 0
             pc_match = pc.peek_longest(req.ids) if (req.cache_prompt and pc is not None) else None
             if pc_match is None and req.cache_prompt and pc is not None and pc.peer_client is not None:
-                pc_match = pc.try_fetch_from_peer(req.ids, stride=self.prefix_stride)
+                try:
+                    pc_match = pc.try_fetch_from_peer(req.ids, stride=self.prefix_stride)
+                except Exception as exc:
+                    log.warning("peer prefix cache fetch failed (advisory): %s", exc)
+                    pc_match = None
             pc_n = pc_match[1] if pc_match is not None else 0
             use_pc = pc_match is not None and pc_n > cand_n
             if use_pc:

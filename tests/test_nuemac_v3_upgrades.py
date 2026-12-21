@@ -126,5 +126,49 @@ class TestStartupParity(unittest.TestCase):
         self.assertEqual(w, [])
 
 
+class TestPeerPrefixHashRegression(unittest.TestCase):
+    def test_prefix_hashes_unsorted_and_multi_checkpoint_miss(self):
+        from prefix_cache import PrefixCache, _prefix_hashes
+
+        ids = list(range(5000))
+        asc = _prefix_hashes(ids, [2048, 3072, 4096])
+        desc = _prefix_hashes(ids, [4096, 3072, 2048])
+        self.assertEqual(asc, desc)
+        self.assertEqual(set(desc.keys()), {2048, 3072, 4096})
+
+        class _DummyFamily:
+            def serialize_cache(self, cache):
+                return {}, {}
+
+            def deserialize_cache(self, model, tensors, meta, max_len):
+                return None
+
+        class _StubPeer:
+            def __init__(self, hit_len=None):
+                self.hit_len = hit_len
+                self.probed = []
+
+            def fetch_slab(self, length, key_hash, dest):
+                self.probed.append(length)
+                if self.hit_len == length:
+                    dest.write_bytes(b"SLAB")
+                    return True
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            peer_miss = _StubPeer(hit_len=None)
+            pc = PrefixCache(_DummyFamily(), None, "sig", disk_dir=td, max_disk_gb=1.0, peer_client=peer_miss)
+            self.assertIsNone(pc.try_fetch_from_peer(ids, stride=1024))
+            self.assertEqual(peer_miss.probed, [4096, 3072, 2048])
+
+            peer_hit2 = _StubPeer(hit_len=3072)
+            pc2 = PrefixCache(_DummyFamily(), None, "sig", disk_dir=td, max_disk_gb=1.0, peer_client=peer_hit2)
+            res = pc2.try_fetch_from_peer(ids, stride=1024)
+            self.assertIsNotNone(res)
+            self.assertEqual(res[0], "disk")
+            self.assertEqual(res[1], 3072)
+            self.assertEqual(peer_hit2.probed, [4096, 3072])
+
+
 if __name__ == "__main__":
     unittest.main()
