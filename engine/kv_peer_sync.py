@@ -137,5 +137,5 @@ class PeerKVClient:
             tmp_path.unlink(missing_ok=True)
             self.stats["peer_errors"] += 1
             self._down_until = time.monotonic() + self.cooldown_s
-            log.debug("peer kv: advisory pull failed (%s); backing off %.0fs", e, self.cooldown_s)
+            log.warning("peer kv: advisory pull from %s failed (%s); backing off %.0fs", self.peer_url, e, self.cooldown_s)
             return False
