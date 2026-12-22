@@ -355,10 +355,10 @@
     $("#leg-weights").textContent = `${fmtMem(weights)} GiB`;
     $("#leg-kv").textContent = `${fmtMem(kv)} GiB`;
     $("#leg-state").textContent = state ? `${fmtMem(state)} GiB` : "—";
-    $("#leg-free").textContent = `${fmtMem(free)} GiB`;
+    $("#leg-free").textContent = "—";
 
     const bar = $("#mem-bar");
-    bar.setAttribute("aria-label", `${fmtMem(weights)} GiB weights, ${fmtMem(kv)} GiB KV, ${fmtMem(state)} GiB state, ${fmtMem(free)} GiB free of ${mac.ram} GB`);
+    bar.setAttribute("aria-label", `${fmtMem(weights)} GiB weights, ${fmtMem(kv)} GiB KV, ${fmtMem(state)} GiB state of ${mac.ram} GB`);
 
     laneHost.innerHTML = "";
     mac.lanes.forEach((n) => {
