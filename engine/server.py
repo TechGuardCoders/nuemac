@@ -637,6 +637,9 @@ class Engine:
         if self.prefill_pool:
             mx.set_cache_limit(self.prefill_pool)
         chunk_cap = min(self.chunk if self.decoding else self.chunk_alone, 2048)
+        tight_cap = int(getattr(self.family, "TIGHT_PACKED_PREFILL_CAP", 0) or 0)
+        if getattr(self, "_tight_weights", False) and tight_cap > 0:
+            chunk_cap = min(chunk_cap, tight_cap)
         # Shrink group if needed so W >= 16 (keeps q8kv._batch strictly in prefill branch, never verify <= 8)
         while len(grp) > 2 and (chunk_cap // len(grp)) < 16:
             grp = grp[:-1]
@@ -1129,9 +1132,10 @@ class Engine:
                 if self.prefilling and (not self.decoding or self.decode_credit <= 0):
                     packed = None
                     if (os.environ.get("NUEMAC_PACKED_PREFILL", "1") != "0"
-                            and not getattr(self, "_tight_weights", False)
+                            and (not getattr(self, "_tight_weights", False)
+                                 or int(getattr(self.family, "TIGHT_PACKED_PREFILL_CAP", 0) or 0) > 0)
                             and len(self.prefilling) >= 2 and self.group is not None
-                            and self.family.NAME in ("qwen4", "mistral5")):
+                            and self.family.NAME in ("qwen4", "mistral5", "nemotron_h")):
                         elig = [r for r in self.prefilling
                                 if not r.images and not r.cancelled and r.cache is not None
                                 and len(r.tokens) <= 32768 and len(r.todo) >= 16
@@ -1501,6 +1505,8 @@ class Handler(BaseHTTPRequestHandler):
         kwargs = dict(body.get("chat_template_kwargs") or {})
         if body.get("reasoning_effort") and "reasoning_effort" not in kwargs:
             kwargs["reasoning_effort"] = body["reasoning_effort"]
+        if "enable_thinking" in body and "enable_thinking" not in kwargs:
+            kwargs["enable_thinking"] = body["enable_thinking"]
         msgs = canonical_messages(body.get("messages") or [])
         tools = body.get("tools") or None
         text = ENGINE.tok.apply_chat_template(msgs, tools=tools, add_generation_prompt=True,
