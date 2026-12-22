@@ -2254,3 +2254,16 @@ section[id],
   .sim-metric { border-right: 0; border-bottom: 1px solid var(--line); }
   .sim-metric:last-child { border-bottom: 0; }
 }
+
+/* 16 GB model switch inside the device card: Cascade v3 (main) or Inkling 2 Mini (vision). */
+.device-build-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 12px;
+}
+.device-build-toggle .device-build-btn[aria-pressed="true"] {
+  background: rgba(45, 255, 106, 0.12);
+  border-color: var(--green);
+  color: var(--green);
+}

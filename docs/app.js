@@ -97,9 +97,9 @@
 
   /* Hero tier */
   const HUDS = {
-    m4: { speed: "27.1", speedLabel: "tok/s solo decode", agents: "4", agentsLabel: "agents · 39.0 tok/s", ctx: "96K", ctxLabel: "context · images", reg: "16 GB · Inkling" },
-    pro: { speed: "42.5", speedLabel: "tok/s solo decode", agents: "8", agentsLabel: "agents · 71.5 tok/s", ctx: "256K", ctxLabel: "context · 0.44 s TTFT", reg: "24 GB · Inkling 256K" },
-    studio: { speed: "131", speedLabel: "tok/s solo decode", agents: "32", agentsLabel: "agents · 456 tok/s", ctx: "1M", ctxLabel: "native context", reg: "64 GB · Qwen4" },
+    m4: { speed: "36.3–38.0", speedLabel: "tok/s solo · Cascade v3", agents: "6", agentsLabel: "agents · 84.2 tok/s", ctx: "128K", ctxLabel: "context · 16 GB main", reg: "16 GB · Cascade v3" },
+    pro: { speed: "47.6", speedLabel: "tok/s solo decode", agents: "8–12", agentsLabel: "agents · 97.1–99.6 tok/s", ctx: "256K", ctxLabel: "context · 0.40 s TTFT", reg: "24 GB · Inkling 256K" },
+    studio: { speed: "137.0", speedLabel: "tok/s solo decode", agents: "32", agentsLabel: "agents · 475.1 tok/s", ctx: "1M", ctxLabel: "native context", reg: "64 GB · Qwen4" },
   };
   function setHeroTier(key) {
     const hud = HUDS[key];
@@ -136,50 +136,50 @@
 
   /* Measured records */
   const RECORDS = {
-    solo: {
-      value: "131.0", unit: "tokens per second",
-      title: "Qwen4-35B-A3B, one user",
-      machine: "Mac Studio M4 Max · 64 GB · 40-core GPU",
-      desc: "Default MTP decode on the oQ4e checkpoint, K8V4 cache, oMLX 0.8.5. Opt-in DFlash2 on code reaches 270.2 tok/s at one stream.",
-      pills: ["1,048,576 ctx", "KL 0.00168", "12/12 QA"],
-      href: "https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-08-qwen4-studio-turbo/README.md",
-      source: "Studio Turbo report ↗",
+    cascadev3: {
+      value: "36.3–38.0", unit: "tokens per second, solo decode",
+      title: "Nemotron-Cascade-3-30B-A3B, the main 16 GB model",
+      machine: "Mac mini M4 · 16 GB · 10-core GPU · Nuemac v3",
+      desc: "36.3–38.0 tok/s solo decode (+35% vs Inkling). 73.9 / 84.2 tok/s aggregate at 4 / 6 slots, TTFT p95 530 ms. 128K context, text-only. 1.46 s cold NVMe restore (31.2×). 71K cold needle PASS (13.24 GiB peak).",
+      pills: ["128K ctx", "6 slots", "1.46 s cold NVMe"],
+      href: "https://github.com/TechGuardCoders/nuemac/blob/feat/nuemac-v3/README.md",
+      source: "Nuemac v3 source ↗",
     },
-    code: {
-      value: "270.2", unit: "tokens per second",
-      title: "DFlash2 on code, one stream",
-      machine: "Mac Studio M4 Max · 64 GB · opt-in --draft dflash2",
-      desc: "Greedy code decode with the draft model. 1.77× the 131.0 tok/s MTP baseline at one stream. At 8–32 agents, plain batching stays the default.",
-      pills: ["1.77× solo code", "265.4 tok/s at 4", "opt-in"],
-      href: "https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-08-qwen4-dflash2/README.md",
-      source: "DFlash2 report ↗",
+    solo: {
+      value: "137.0", unit: "tokens per second",
+      title: "Qwen4-35B-A3B, one user",
+      machine: "Mac Studio M4 Max · 64 GB · 40-core GPU · Turbo v2 (0.8.0)",
+      desc: "137.0 tok/s solo decode on the oQ4e checkpoint, K8V4 cache, oMLX 0.8.6rc2. 152.4 tok/s on code. Opt-in DFlash2 v2 peaks at 208.1 tok/s.",
+      pills: ["152.4 code", "208.1 peak DFlash2 v2", "0.08 s TTFT p95"],
+      href: "https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-15-qwen4-studio-turbo-v2/README.md",
+      source: "Studio Turbo v2 report ↗",
     },
     fleet: {
-      value: "456.1", unit: "tokens per second, aggregate",
+      value: "475.1", unit: "tokens per second, aggregate",
       title: "Thirty-two agents, one Studio",
-      machine: "Mac Studio M4 Max · 64 GB · 32 slots",
-      desc: "400-token replies, median of two runs. 14.3 tok/s average per agent. Burst TTFT p95 is 5.64 s. Unique live GPU KV stays near 2.55M tokens.",
-      pills: ["32 slots", "2.55M KV", "5.64 s TTFT p95"],
-      href: "https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-08-qwen4-studio-turbo/README.md",
-      source: "Studio Turbo report ↗",
+      machine: "Mac Studio M4 Max · 64 GB · 32 slots · Turbo v2 (0.8.0)",
+      desc: "475.1 tok/s aggregate across 32 agents, 14.8 tok/s per agent. Burst TTFT p95 is 3.65 s. Live GPU KV pool is 35.05 GiB (~4.00M unique tokens).",
+      pills: ["32 slots", "14.8 tok/s/agent", "3.65 s burst TTFT p95", "~4.00M KV"],
+      href: "https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-15-qwen4-studio-turbo-v2/README.md",
+      source: "Studio Turbo v2 report ↗",
     },
     ttft: {
-      value: "0.095", unit: "seconds to the next turn",
-      title: "Prefix cache, six agents",
-      machine: "Mac Studio M4 Max · 4.5K context · turn 2",
-      desc: "Turn 2 starts in 0.095 s p50 (0.104 s max) with a 99.6% cache hit, against 6.35 s when the prompt is read again. That is 66.8×.",
-      pills: ["99.6% hit", "66.8×", "0.90 s cold NVMe"],
-      href: "https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-08-qwen4-studio-turbo/README.md",
-      source: "Studio Turbo report ↗",
+      value: "1,612", unit: "tokens per second, cold prefill",
+      title: "Cold prefill on the Studio",
+      machine: "Mac Studio M4 Max · 64 GB · Turbo v2 (0.8.0)",
+      desc: "1,612 tok/s cold prefill, 1,350 tok/s under 4 active decoders. Cold-restart NVMe prefix restore takes 0.55 s.",
+      pills: ["1,350 tok/s under load", "0.55 s cold NVMe", "35.05 GiB KV pool"],
+      href: "https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-15-qwen4-studio-turbo-v2/README.md",
+      source: "Studio Turbo v2 report ↗",
     },
     mini: {
-      value: "27.1", unit: "tokens per second",
-      title: "Inkling 2 Mini, Tech Guard quant",
-      machine: "Mac mini M4 · 16 GB · 10-core GPU",
-      desc: "The 16 GB default since 0.7.1. 94.2% next-token agreement with the full model, 96K context, images, four users at 39.0 tok/s total on the Turbo sweep.",
-      pills: ["94.2% match", "96K ctx", "12/12 QA"],
-      href: "https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-08-inkling2-turbo/README.md",
-      source: "Inkling Turbo report ↗",
+      value: "27.3", unit: "tokens per second",
+      title: "Inkling 2 Mini, the 16 GB vision option",
+      machine: "Mac mini M4 · 16 GB · 10-core GPU · Turbo v2 (0.8.0)",
+      desc: "Secondary 16 GB option for text and images. 27.3 tok/s solo, 47.1 tok/s at 4 slots, 206.8 tok/s 32K prefill. On 24 GB: 47.6 tok/s solo, 97.1–98.2 at 8 slots, 99.6 at 12 slots.",
+      pills: ["96K ctx", "images", "94.2% match"],
+      href: "https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-15-inkling2-turbo-v2/README.md",
+      source: "Inkling Turbo v2 report ↗",
     },
   };
 
@@ -207,6 +207,25 @@
 
   /* Console */
   const MACS = {
+    cascade: {
+      ram: 16,
+      weights: 12.29,
+      kv: 0.81,
+      state: 0,
+      lanes: [1, 4, 6],
+      cap: 6,
+      dflash: false,
+      model: "nemotron-cascade-3-30b-tg",
+      ctx: "128K",
+      ctxSub: "Nuemac v3 · main 16 GB · text-only",
+      wired: "16 GB Mac · wired limit 14.5 GB · oMLX 0.8.7",
+      runs: {
+        1: { agg: "36.3–38.0", per: "36.3–38.0", ttft: "1.46s", ttftSub: "cold NVMe restore (31.2×)" },
+        4: { agg: 73.9, per: "—", ttft: "530ms", ttftSub: "TTFT p95" },
+        6: { agg: 84.2, per: "—", ttft: "530ms", ttftSub: "TTFT p95 · 89.3–98.7 raw peak" },
+      },
+      cmd: "# From feat/nuemac-v3 (oMLX 0.8.7, models/nemotron-cascade-3-30b-tg.conf)\ncurl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/feat/nuemac-v3/install.sh \\\n  | bash -s -- --model nemotron-cascade-3-30b-tg\n# Or switch after install: nuemac use nemotron-cascade-3-30b-tg\n# sudo sysctl iogpu.wired_limit_mb=14500",
+    },
     m4: {
       ram: 16,
       weights: 10.4,
@@ -217,65 +236,69 @@
       dflash: false,
       model: "inkling-2-mini-tg",
       ctx: "96K",
-      ctxSub: "Tech Guard quant · images",
+      ctxSub: "Turbo v2 · vision + text",
       wired: "16 GB Mac · wired limit 14.5 GB",
       runs: {
-        1: { agg: 26.4, per: 26.4, ttft: "—", ttftSub: "solo Turbo sweep" },
-        2: { agg: 34.1, per: 17.1, ttft: "—", ttftSub: "+15% vs 0.7.4" },
-        4: { agg: 39.0, per: 9.8, ttft: "—", ttftSub: "+10% vs 0.7.4" },
+        1: { agg: 27.3, per: 27.3, ttft: "0.91s", ttftSub: "multi-turn Turn 2 (15.5×)" },
+        2: { agg: 35.6, per: "—", ttft: "2.08s", ttftSub: "TTFT p95 (+4.3% vs v1)" },
+        4: { agg: 47.1, per: "—", ttft: "2.27s", ttftSub: "burst TTFT p95 (+21% vs v1)" },
       },
-      cmd: "curl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/main/install.sh | bash\n# installer picks inkling-2-mini-tg on 16 GB\n# sudo sysctl iogpu.wired_limit_mb=14500",
+      cmd: "curl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/main/install.sh | bash\n# main install.sh still defaults to inkling-2-mini-tg on 16 GB\n# sudo sysctl iogpu.wired_limit_mb=14500",
     },
     pro: {
       ram: 24,
       weights: 11.5,
       kv: 8.7,
       state: 0,
-      lanes: [1, 2, 4, 8],
-      cap: 8,
+      lanes: [1, 2, 4, 8, 12],
+      cap: 12,
       dflash: false,
       model: "inkling-2-mini-oq3e",
       ctx: "256K",
-      ctxSub: "0.44 s next-turn TTFT",
+      ctxSub: "0.40 s multi-turn · 0.63 s NVMe",
       wired: "24 GB · wired limit 19.3 GB",
       runs: {
-        1: { agg: 42.5, per: 42.5, ttft: "—", ttftSub: "solo decode" },
-        2: { agg: 55.1, per: 27.6, ttft: "—", ttftSub: "+17% vs 0.7.4" },
-        4: { agg: 63.2, per: 15.8, ttft: "2.23s", ttftSub: "4-agent burst · 26.8×" },
-        8: { agg: 71.5, per: 8.9, ttft: "0.44s", ttftSub: "next turn · 22.2×" },
+        1: { agg: 47.6, per: 47.6, ttft: "0.40s", ttftSub: "multi-turn Turn 2 (18.4×) · 372.3 tok/s 32K prefill" },
+        2: { agg: 66.9, per: "—", ttft: "0.87s", ttftSub: "TTFT p95 (+21.3% vs v1)" },
+        4: { agg: 83.9, per: "—", ttft: "1.32s", ttftSub: "TTFT p95 (1.50 s shared burst)" },
+        8: { agg: "97.1–98.2", per: "—", ttft: "1.99–2.12s", ttftSub: "8-agent TTFT p95 (3.2×)" },
+        12: { agg: 99.6, per: "—", ttft: "2.86s", ttftSub: "12-slot TTFT p95 (+39% vs v1@8)" },
       },
-      cmd: "nuemac use inkling-2-mini-oq3e\n# 24 GB through 48 GB · 256K · up to 8 slots\n# sudo sysctl iogpu.wired_limit_mb=19300",
+      cmd: "nuemac use inkling-2-mini-oq3e\n# 24 GB through 48 GB · 256K · up to 8–12 slots\n# sudo sysctl iogpu.wired_limit_mb=19300",
     },
     studio: {
       ram: 64,
-      weights: 32,
-      kv: 23.13,
-      stateAt: (n) => +((60 / 1024) * n).toFixed(2),
-      kvBudget: 23.13,
+      weights: 20.04,
+      kv: 35.05,
+      state: 0,
       lanes: [1, 4, 8, 16, 24, 32],
       cap: 32,
       dflash: true,
       model: "qwen4-35b-a3b",
       ctx: "1M",
-      ctxSub: "native max position",
-      wired: "64 GB · wired limit 60 GB",
+      ctxSub: "native max · --ple mmap",
+      wired: "64 GB · wired limit 60 GB · oMLX 0.8.6rc2",
       runs: {
-        1: { agg: 131.0, per: 131.0, dflash: 270.2, ttft: "0.09s", ttftSub: "one agent" },
-        4: { agg: 251.8, per: 63.0, dflash: 265.4, ttft: "0.59s", ttftSub: "4 agents together" },
-        8: { agg: 345.0, per: 43.1, ttft: "1.29s", ttftSub: "8 agents together" },
-        16: { agg: 413.4, per: 25.8, ttft: "2.76s", ttftSub: "16 agents together" },
-        24: { agg: 433.8, per: 18.1, ttft: "4.19s", ttftSub: "24 agents together" },
-        32: { agg: 456.1, per: 14.3, ttft: "5.64s", ttftSub: "32 agents together" },
+        1: { agg: 137.0, per: 137.0, dflash: 208.1, ttft: "0.08s", ttftSub: "152.4 code · 208.1 peak DFlash2 v2" },
+        4: { agg: 250.5, per: 62.6, dflash: 308.5, ttft: "0.50s", ttftSub: "270.4 / 308.5 eff. code DFlash2 v2" },
+        8: { agg: 342.8, per: 42.9, ttft: "0.90s", ttftSub: "8 agents together" },
+        16: { agg: 424.9, per: 26.6, ttft: "1.67s", ttftSub: "16 agents together" },
+        24: { agg: 456.2, per: 19.0, ttft: "2.48s", ttftSub: "24 agents together" },
+        32: { agg: 475.1, per: 14.8, ttft: "3.65s", ttftSub: "32 agents together" },
       },
       cmd: `cd engine
 ~/.nuemac/venv/bin/python -I server.py \\
   --model ~/.nuemac/models/Qwen4-35B-A3B-oQ4e-mtp \\
   --alias qwen4-35b-a3b --port 8080 \\
   --ctx 1048576 --slots 32 --kv-bits 4 \\
+  --ple mmap \\
   --prefix-cache-dir ~/.nuemac/prefix-cache \\
-  --prefix-cache-gb 32 --expect-omlx 0.8.5`,
+  --prefix-cache-gb 32 --expect-omlx 0.8.6rc2`,
     },
   };
+
+  const fmtRate = (v) => (typeof v === "number" ? v.toFixed(1) : String(v));
+  const fmtMem = (v) => (Number.isInteger(v * 10) ? v.toFixed(1) : v.toFixed(2));
 
   const laneHost = $("#lane-steps");
   const padHost = $("#pad-matrix");
@@ -303,14 +326,14 @@
 
     $("#lane-readout").textContent = `${lane} / ${mac.cap}`;
     $("#console-model").textContent = mac.model;
-    $("#kpi-agg").textContent = agg.toFixed(1);
+    $("#kpi-agg").textContent = fmtRate(agg);
     const draftNote = dflash && mac.dflash && !run.dflash;
     $("#kpi-agg-sub").textContent = usingDraft
       ? `tok/s · DFlash2 · ${lane} stream${lane > 1 ? "s" : ""}`
       : draftNote
         ? "tok/s · plain batching · DFlash2 is measured at 1–4 streams"
         : `tok/s across ${lane} agent${lane > 1 ? "s" : ""}`;
-    $("#kpi-per").textContent = (usingDraft ? agg / lane : run.per).toFixed(1);
+    $("#kpi-per").textContent = usingDraft && typeof agg === "number" ? (agg / lane).toFixed(1) : fmtRate(run.per);
     $("#kpi-ttft").textContent = run.ttft;
     $("#kpi-ttft-sub").textContent = run.ttftSub;
     $("#kpi-ctx").textContent = mac.ctx;
@@ -329,13 +352,13 @@
     grow("#seg-kv", kv);
     grow("#seg-state", state);
     grow("#seg-free", free);
-    $("#leg-weights").textContent = `${weights.toFixed(1)} GB`;
-    $("#leg-kv").textContent = `${kv.toFixed(1)} GB`;
-    $("#leg-state").textContent = state ? `${state.toFixed(1)} GB` : "—";
-    $("#leg-free").textContent = `${free.toFixed(1)} GB`;
+    $("#leg-weights").textContent = `${fmtMem(weights)} GiB`;
+    $("#leg-kv").textContent = `${fmtMem(kv)} GiB`;
+    $("#leg-state").textContent = state ? `${fmtMem(state)} GiB` : "—";
+    $("#leg-free").textContent = `${fmtMem(free)} GiB`;
 
     const bar = $("#mem-bar");
-    bar.setAttribute("aria-label", `${weights.toFixed(1)} GB weights, ${kv.toFixed(1)} GB KV, ${state.toFixed(1)} GB state, ${free.toFixed(1)} GB free of ${mac.ram} GB`);
+    bar.setAttribute("aria-label", `${fmtMem(weights)} GiB weights, ${fmtMem(kv)} GiB KV, ${fmtMem(state)} GiB state, ${fmtMem(free)} GiB free of ${mac.ram} GB`);
 
     laneHost.innerHTML = "";
     mac.lanes.forEach((n) => {
@@ -363,7 +386,7 @@
     if (!mac.dflash) dflash = false;
 
     const rate = $("#sim-rate");
-    if (rate) rate.textContent = `${agg.toFixed(agg >= 100 ? 0 : 1)} tok/s`;
+    if (rate) rate.textContent = `${fmtRate(agg)} tok/s`;
   }
 
   $$("[data-mac]").forEach((button) => {
@@ -396,15 +419,15 @@
     },
     prefix: {
       title: "Store the shared prompt once.",
-      copy: "System prompts, tool schemas, and repo prefixes live in one GPU slab. Thirty-two Studio lanes sharing 6K tokens use 518.8 MiB instead of 1,720.3 MiB. Idle conversations spill to .safetensors on NVMe and restore after a cold start in 0.90 s.",
-      stat: "3.3×",
-      note: "smaller KV<br>32 agents, one prefix",
+      copy: "System prompts, tool schemas, and repo prefixes live in one GPU slab, and shared prefixes are stored once. Turbo v2 keeps a 35.05 GiB live GPU KV pool on the Studio (~4.00M unique tokens, 5M–7M+ with shared prefixes). Idle conversations spill to NVMe and restore after a cold restart in 0.55 s.",
+      stat: "0.55 s",
+      note: "cold NVMe restore<br>64 GB Studio, Turbo v2",
     },
     draft: {
       title: "Check several tokens in one pass.",
-      copy: "On the 64 GB Studio, --draft dflash2 proposes tokens and the target keeps the matching prefix. Code at one stream goes from 131.0 to 270.2 tok/s. From 8 agents up, the default stays plain batching, because the draft step costs more than it returns.",
-      stat: "270.2",
-      note: "tok/s solo code<br>opt-in, 1 stream",
+      copy: "On the 64 GB Studio, --draft dflash2 proposes tokens and the target keeps the matching prefix. Turbo v2 (0.8.0) decodes at 137.0 tok/s solo and 152.4 tok/s on code, and peaks at 208.1 tok/s with DFlash2 v2 (270.4 / 308.5 effective on code at N=4).",
+      stat: "208.1",
+      note: "tok/s peak DFlash2 v2<br>opt-in, 1 stream",
     },
   };
   const storyTabs = $$("[data-scene]");
@@ -439,6 +462,7 @@
         { label: "llama.cpp", value: 690, text: "690 s" },
       ]},
     ],
+    // Historical comparison, 23 Nov 2026 · Nuemac 0.7.0 (vs mlx-serve).
     mlx: [
       { name: "Decode, one request", sub: "tok/s · mlx-serve leads", rows: [
         { label: "mlx-serve", value: 47.7, text: "47.7" },
@@ -455,10 +479,10 @@
     ],
     studio: [
       { name: "Aggregate decode", sub: "tok/s · one 64 GB Studio", rows: [
-        { label: "32 agents", value: 456.1, text: "456.1", us: true },
-        { label: "16 agents", value: 413.4, text: "413.4", us: true },
-        { label: "8 agents", value: 345.0, text: "345.0" },
-        { label: "1 agent", value: 131.0, text: "131.0", dim: true },
+        { label: "32 agents", value: 475.1, text: "475.1", us: true },
+        { label: "16 agents", value: 424.9, text: "424.9", us: true },
+        { label: "8 agents", value: 342.8, text: "342.8" },
+        { label: "1 agent", value: 137.0, text: "137.0", dim: true },
       ]},
     ],
   };
@@ -608,11 +632,20 @@
   const AGENTS = "https://github.com/TechGuardCoders/nuemac/blob/main/AGENTS.md";
   const TURBO_RECIPE = "https://github.com/TechGuardCoders/nuemac/blob/main/docs/recipes/qwen4-35b-a3b.md";
   const BUILDS = {
+    cascade: {
+      key: "nemotron-cascade-3-30b-tg",
+      name: "Nuemac v3 (main 16 GB)",
+      headline: "Nemotron-Cascade-3-30B-A3B · 128K",
+      facts: "Main model for 16 GB Macs (Nuemac v3, feat/nuemac-v3). Text-only hybrid Mamba-2 + NoPE Attention + 128-expert MoE, 128K context, up to 6 concurrent slots, native enable_thinking=False, Qwen3-Coder XML tool calling (3/3). Measured on 16 GB M4 Mac mini (10-core GPU): 36.3–38.0 tok/s solo (+35% vs Inkling), 73.9 / 84.2 tok/s at 4 / 6 slots (530 ms TTFT p95), 1.46 s cold NVMe restore (31.2×).",
+      wired: "Requires sudo sysctl iogpu.wired_limit_mb=14500 and oMLX 0.8.7. Note: main install.sh still defaults to inkling-2-mini-tg until feat/nuemac-v3 merges.",
+      command: "# From feat/nuemac-v3 (oMLX 0.8.7, models/nemotron-cascade-3-30b-tg.conf)\ncurl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/feat/nuemac-v3/install.sh \\\n  | bash -s -- --model nemotron-cascade-3-30b-tg\n# Or switch after install: nuemac use nemotron-cascade-3-30b-tg",
+      agentFlag: "--model nemotron-cascade-3-30b-tg",
+    },
     tg: {
       key: "inkling-2-mini-tg",
-      name: "Tech Guard quant",
-      headline: "Inkling 2 Mini · 96K",
-      facts: "The package for under 24 GB, on any chip. Model id inkling-2-mini. Images, streaming, tools, up to 4 requests. Measured at 27.1 tok/s solo on the base Mac mini M4, 10-core GPU. An 8-core GPU reads a long prompt slower.",
+      name: "Inkling 2 Mini (vision option · Turbo v2)",
+      headline: "Inkling 2 Mini · 96K + images",
+      facts: "Secondary 16 GB option when you need image input. Model id inkling-2-mini. Text and images, streaming, tools, up to 4 requests. Measured on 16 GB M4 Mac mini (Turbo v2, 0.8.0): 27.3 tok/s solo, 47.1 tok/s at 4 requests, 206.8 tok/s 32K prefill, 94.2% agreement. Currently the bare default of main install.sh.",
       wired: "The installer asks for sudo sysctl iogpu.wired_limit_mb=14500.",
       command: "curl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/main/install.sh \\\n  | bash -s -- --model inkling-2-mini-tg",
       agentFlag: "--yes --model inkling-2-mini-tg",
@@ -621,7 +654,7 @@
       key: "inkling-2-mini-oq3e",
       name: "256K build",
       headline: "Inkling 2 Mini · 256K",
-      facts: "The package from 24 GB through 48 GB, on any chip. Up to 8 requests. Measured on the Mac mini M4 Pro, 24 GB, 16-core GPU: 42.5 tok/s solo, 71.5 tok/s at 8 agents, 0.44 s next-turn start.",
+      facts: "The package from 24 GB through 48 GB, on any chip. Turbo v2 (0.8.0). Up to 8–12 requests. Measured on the Mac mini M4 Pro, 24 GB, 16-core GPU: 47.6 tok/s solo, 97.1–98.2 tok/s at 8 slots, 99.6 tok/s at 12 slots, 0.40 s multi-turn start.",
       wired: "The installer asks for sudo sysctl iogpu.wired_limit_mb=19300.",
       command: "curl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/main/install.sh \\\n  | bash -s -- --model inkling-2-mini-oq3e",
       agentFlag: "--yes --model inkling-2-mini-oq3e",
@@ -630,7 +663,7 @@
       key: "qwen4-35b-a3b-oq4e",
       name: "Nuemac Turbo",
       headline: "Qwen4-35B-A3B · 1M",
-      facts: "The package at 64 GB and above, on any chip. Manual setup. The standard installer stops on this model. Measured on the Mac Studio M4 Max, 40-core GPU, 64 GB: 131.0 tok/s solo, 270.2 tok/s with opt-in DFlash2, 456.1 tok/s at 32 agents. A laptop will not hold the Studio’s sustained speed.",
+      facts: "The package at 64 GB and above, on any chip. Manual setup. The standard installer stops on this model. Measured on the Mac Studio M4 Max, 40-core GPU, 64 GB (Turbo v2, 0.8.0): 137.0 tok/s solo, 208.1 tok/s peak with opt-in DFlash2 v2, 475.1 tok/s at 32 agents. A laptop will not hold the Studio’s sustained speed.",
       wired: "A person runs sudo sysctl iogpu.wired_limit_mb=60000. That limit resets at reboot unless a boot job is installed.",
       command: [
         "# Weights and the oMLX 0.8.5 venv come first. Open the Turbo recipe.",
@@ -640,7 +673,8 @@
         "~/.nuemac/venv/bin/python -I server.py \\",
         "  --model ~/.nuemac/models/Qwen4-35B-A3B-oQ4e-mtp \\",
         "  --alias qwen4-35b-a3b --port 8080 --ctx 1048576 --slots 32 --kv-bits 4 \\",
-        "  --prefix-cache-dir ~/.nuemac/prefix-cache --prefix-cache-gb 32 --expect-omlx 0.8.5",
+        "  --ple mmap \\",
+        "  --prefix-cache-dir ~/.nuemac/prefix-cache --prefix-cache-gb 32 --expect-omlx 0.8.6rc2",
       ].join("\n"),
       agentFlag: null,
     },
@@ -667,7 +701,7 @@
       ["imac-m4-32", "iMac 24-inch (M4, 2024) · 32 GB", false, "Same 256K package as every other 32 GB M4."],
     ]],
     ["M4 Pro", "oq", [
-      ["mini-m4pro-24", "Mac mini (M4 Pro, 2024) · 24 GB", true, "This is the 256K bench machine: 16-core GPU, 42.5 tok/s solo."],
+      ["mini-m4pro-24", "Mac mini (M4 Pro, 2024) · 24 GB", true, "This is the 256K bench machine: 16-core GPU, 47.6 tok/s solo (Turbo v2)."],
       ["mini-m4pro-48", "Mac mini (M4 Pro, 2024) · 48 GB", false, "Same 256K package. The published sweep was the 24 GB mini."],
       ["mini-m4pro-64", "Mac mini (M4 Pro, 2024) · 64 GB", false, "64 GB, so this is Qwen4, same as every other 64 GB Mac. The published speeds were measured on the M4 Max Studio."],
       ["mbp14-m4pro-24", "MacBook Pro 14-inch (M4 Pro, 2024) · 24 GB", false, "Same 256K package as the measured M4 Pro mini."],
@@ -812,10 +846,11 @@
     const gb = memoryGb(label);
     if (gb >= 64) return "turbo";
     if (gb >= 24) return "oq";
-    return "tg";
+    return "cascade";
   }
 
   const TIER_GROUP = {
+    cascade: "16 GB · Cascade v3 (main) / Inkling",
     tg: "16 GB · Inkling",
     oq: "24 GB · Inkling 256K",
     turbo: "64 GB · Qwen4",
@@ -824,7 +859,7 @@
   const deviceList = DEVICES.flatMap(([, , rows]) => rows.map(([id, label, measured, note]) => {
     const build = tierFor(label);
     return { id, group: TIER_GROUP[build], label, measured, note, build };
-  })).sort((a, b) => ["tg", "oq", "turbo"].indexOf(a.build) - ["tg", "oq", "turbo"].indexOf(b.build));
+  })).sort((a, b) => ["cascade", "oq", "turbo"].indexOf(a.build) - ["cascade", "oq", "turbo"].indexOf(b.build));
 
   const deviceSearch = $("#device-search");
   const deviceSelect = $("#device-select");
@@ -848,6 +883,16 @@
         "The line sudo sysctl iogpu.wired_limit_mb=60000 still needs a person.",
       ].join("\n");
     }
+    if (build.key === "nemotron-cascade-3-30b-tg") {
+      return [
+        `Install Nuemac v3 with model ${build.key} on ${where}.`,
+        `Follow ${AGENTS}.`,
+        "Run: curl -fsSL https://raw.githubusercontent.com/TechGuardCoders/nuemac/feat/nuemac-v3/install.sh | bash -s -- --yes --model nemotron-cascade-3-30b-tg",
+        "Or after install: nuemac use nemotron-cascade-3-30b-tg",
+        "The bare main install.sh still defaults to inkling-2-mini-tg until feat/nuemac-v3 merges.",
+        `${build.wired} That sudo line still needs a person.`,
+      ].join("\n");
+    }
     const measuredLine = device.measured
       ? "This is a measured configuration."
       : "The package follows RAM, on any chip. After install, run nuemac bench. The published speeds were taken on the bench machine for this tier.";
@@ -860,8 +905,22 @@
     ].join("\n");
   }
 
+  let smallMacBuild = "cascade";
+
+  function smallMacToggle(device) {
+    if (device.build !== "cascade") return "";
+    // 16 GB model switch: Nemotron-Cascade-3-30B-A3B (main, Nuemac v3) or Inkling 2 Mini (secondary, vision).
+    const option = (key, label) => `<button class="mac-pill device-build-btn" type="button" data-build="${key}" aria-pressed="${String(smallMacBuild === key)}">${label}</button>`;
+    return `<div class="device-build-toggle" role="group" aria-label="16 GB model: Nemotron-Cascade-3-30B (main) or Inkling 2 Mini (vision)">`
+      + option("cascade", "Nemotron-Cascade-3-30B (Main · v3)")
+      + option("tg", "Inkling 2 Mini (Vision · Turbo v2)")
+      + `</div>`;
+  }
+
   function renderDevice(device) {
-    const build = BUILDS[device.build];
+    // On 16/18 GB the card defaults to Cascade (main) and can switch to the secondary Inkling 2 Mini.
+    const buildKey = device.build === "cascade" ? smallMacBuild : device.build;
+    const build = BUILDS[buildKey];
     const badge = device.measured ? "Measured" : "Supported";
     const recipe = build.key === "qwen4-35b-a3b-oq4e"
       ? `<a href="recipes/qwen4-35b-a3b.md">Open the Turbo recipe</a>`
@@ -876,6 +935,7 @@
     deviceCard.innerHTML = `
       <div class="device-kicker">${esc(device.group)} <span class="ribbon-badge${device.measured ? " green" : ""}">${badge}</span></div>
       <h3>${esc(device.label)}</h3>
+      ${smallMacToggle(device)}
       <p class="device-model">${esc(build.key)} · ${esc(build.headline)}</p>
       <p>${esc(build.facts)}</p>
       <p>${esc(olderNote)} ${esc(build.wired)}</p>
@@ -891,7 +951,8 @@
   function paintDevices(preferredId) {
     const query = (deviceSearch.value || "").trim().toLowerCase();
     const visible = deviceList.filter((device) => {
-      const hay = `${device.group} ${device.label} ${BUILDS[device.build].key}`.toLowerCase();
+      const alt = device.build === "cascade" ? ` ${BUILDS.tg.key} inkling` : "";
+      const hay = `${device.group} ${device.label} ${BUILDS[device.build].key}${alt}`.toLowerCase();
       return query.split(/\s+/).every((part) => hay.includes(part));
     });
     deviceSelect.replaceChildren();
@@ -923,6 +984,16 @@
   if (deviceSelect && deviceCard) {
     paintDevices("mini-m4-16");
     deviceSelect.addEventListener("change", () => paintDevices(deviceSelect.value));
+    deviceCard.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-build]");
+      if (!button) return;
+      smallMacBuild = button.dataset.build;
+      const device = deviceList.find((d) => d.id === deviceSelect.value);
+      if (!device) return;
+      renderDevice(device);
+      const again = deviceCard.querySelector(`[data-build="${smallMacBuild}"]`);
+      if (again) again.focus();
+    });
     deviceSearch.addEventListener("input", () => paintDevices(deviceSelect.value));
   }
 
