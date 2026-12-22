@@ -5,15 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#050606">
 <title>Nuemac — Return of the Mac</title>
-<meta name="description" content="Nuemac is private inference for the Mac you already own. Inkling 2 Mini on 16 GB and 24 GB Apple Silicon, and Nuemac Turbo on a 64 GB Mac Studio: 131 tok/s solo, 270 tok/s with DFlash2, 32 agents at 456 tok/s, 1M context. Loopback only.">
+<meta name="description" content="Nuemac is private inference for the Mac you already own. Nemotron-Cascade-3-30B-A3B, the main 16 GB model (Nuemac v3: 36.3–38.0 tok/s solo, 128K context, 6 slots at 84.2 tok/s), with Inkling 2 Mini alongside for images. 24 GB Inkling (Turbo v2: 47.6 solo, 97.1–98.2 at 8 slots). 64 GB Mac Studio Qwen4 (Turbo v2: 137.0 solo, 208.1 peak DFlash2 v2, 475.1 at 32 agents, 1M context). Loopback only.">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Nuemac — Return of the Mac">
-<meta property="og:description" content="Private Apple Silicon inference. 27.1 tok/s on a 16 GB Mac mini. 131 tok/s solo and 456 tok/s at 32 agents on a 64 GB Mac Studio. Nothing leaves the machine.">
+<meta property="og:description" content="Private Apple Silicon inference. Nemotron-Cascade-3-30B-A3B on a 16 GB Mac mini: 36.3–38.0 tok/s solo, 128K context. On a 64 GB Mac Studio, 137.0 tok/s solo and 475.1 tok/s at 32 agents. Nothing leaves the machine.">
 <meta property="og:url" content="https://nuemac.dev/">
 <meta property="og:image" content="https://techguardcoders.github.io/nuemac/assets/infographic-turbo.png">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Nuemac — Return of the Mac">
-<meta name="twitter:description" content="Private inference on the Mac you already own. Measured on named hardware. Loopback only.">
+<meta name="twitter:description" content="Private inference on the Mac you already own. Nemotron-Cascade-3-30B-A3B on 16 GB, measured on named hardware. Loopback only.">
 <meta name="twitter:image" content="https://techguardcoders.github.io/nuemac/assets/infographic-turbo.png">
 <link rel="canonical" href="https://nuemac.dev/">
 <link rel="icon" href="assets/tg-monogram.png">
@@ -136,8 +136,8 @@
           <span class="reg-mark reg-br" id="hero-reg">64 GB · Qwen4</span>
         </div>
         <div class="hero-stage-hud">
-          <div class="hud-cell"><b id="hud-speed">131</b><span id="hud-speed-label">tok/s solo decode</span></div>
-          <div class="hud-cell"><b class="is-green" id="hud-agents">32</b><span id="hud-agents-label">agents · 456 tok/s</span></div>
+          <div class="hud-cell"><b id="hud-speed">137.0</b><span id="hud-speed-label">tok/s solo decode</span></div>
+          <div class="hud-cell"><b class="is-green" id="hud-agents">32</b><span id="hud-agents-label">agents · 475.1 tok/s</span></div>
           <div class="hud-cell"><b id="hud-ctx">1M</b><span id="hud-ctx-label">native context</span></div>
         </div>
       </div>
@@ -160,9 +160,9 @@
       </div>
       <a class="dock-callout" href="#devices">
         <div>
-          <div class="kicker">Nuemac Turbo</div>
-          <strong>64 GB · Qwen4 <span aria-hidden="true">→</span></strong>
-          <p>131 tok/s solo. 270 with DFlash2. 32 agents at 456 tok/s. 1M context.</p>
+          <div class="kicker">Nuemac v3 · Turbo v2</div>
+          <strong>16 GB · Nemotron-Cascade-3-30B-A3B <span aria-hidden="true">→</span></strong>
+          <p>36.3–38.0 tok/s solo on 16 GB, 128K context. 64 GB Qwen4 Turbo v2: 137.0 tok/s solo, 208.1 with DFlash2 v2, 32 agents at 475.1 tok/s, 1M context.</p>
         </div>
       </a>
     </div>
@@ -171,16 +171,16 @@
   <section class="tier-ribbon" aria-label="Hardware tiers">
     <div class="wrap tier-ribbon-inner">
       <div class="ribbon-item">
-        <div><small>16 GB</small><strong>Inkling · 96K</strong></div>
-        <span class="ribbon-badge">27.1 tok/s</span>
+        <div><small>16 GB</small><strong>Cascade-3-30B · 128K</strong></div>
+        <span class="ribbon-badge">36.3–38.0 tok/s</span>
       </div>
       <div class="ribbon-item">
         <div><small>24 GB</small><strong>Inkling · 256K</strong></div>
-        <span class="ribbon-badge">71.5 tok/s</span>
+        <span class="ribbon-badge">97.1–98.2 tok/s</span>
       </div>
       <div class="ribbon-item">
         <div><small>64 GB</small><strong>Qwen4 · 1M context</strong></div>
-        <span class="ribbon-badge green">456 tok/s</span>
+        <span class="ribbon-badge green">475.1 tok/s</span>
       </div>
       <div class="ribbon-item">
         <div><small>Every tier</small><strong>Loopback · $0 / token</strong></div>
@@ -196,7 +196,7 @@
           <div class="chapter-tag">Supported devices</div>
           <h2>Pick the Mac.<br>Get its package.</h2>
         </div>
-        <p class="chapter-lead">The package follows RAM, on any chip. Under 24 GB gets Inkling. 24 GB through 48 GB gets the larger Inkling, with 256K context. 64 GB and above gets Qwen4. A 16 GB M4 mini and a 16 GB M4 Air install the same build. So do a 64 GB M4 Pro mini and a 64 GB M4 Max Studio.</p>
+        <p class="chapter-lead">The package follows RAM, on any chip. Under 24 GB gets Nemotron-Cascade-3-30B-A3B, the main model (Nuemac v3, 128K context, 6 slots, text-only), with Inkling 2 Mini (96K, text + images) available alongside it. 24 GB through 48 GB gets Inkling 256K (Turbo v2). 64 GB and above gets Qwen4 (Turbo v2). A 16 GB M4 mini and a 16 GB M4 Air get the same build. So do a 64 GB M4 Pro mini and a 64 GB M4 Max Studio.</p>
       </div>
       <div class="device-picker">
         <div class="device-controls">
@@ -208,7 +208,7 @@
         </div>
         <article class="device-card" id="device-card" aria-live="polite"></article>
       </div>
-      <p class="device-footnote">Under 16 GB is not supported, including the MacBook Neo with A18 Pro. iPads run iPadOS, which Nuemac does not. 18 GB uses the 16 GB Inkling. 32, 36, and 48 GB use the 24 GB Inkling. 64 GB and above uses Qwen4. Speeds were measured on a 16 GB M4 mini, a 24 GB M4 Pro mini, and a 64 GB M4 Max Studio. Run <span class="mono">nuemac bench</span> on yours.</p>
+      <p class="device-footnote">Under 16 GB is not supported, including the MacBook Neo with A18 Pro. iPads run iPadOS, which Nuemac does not. 16 and 18 GB default to Nemotron-Cascade-3-30B-A3B (Nuemac v3); switch the card to Inkling 2 Mini when you need images. 32, 36, and 48 GB use the 24 GB Inkling. 64 GB and above uses Qwen4. Speeds were measured on a 16 GB M4 mini, a 24 GB M4 Pro mini, and a 64 GB M4 Max Studio. Run <span class="mono">nuemac bench</span> on yours. Note: the bare <span class="mono">main</span> <span class="mono">install.sh</span> still defaults to <span class="mono">inkling-2-mini-tg</span> on 16 GB until <span class="mono">feat/nuemac-v3</span> merges. For Cascade, pass <span class="mono">--model nemotron-cascade-3-30b-tg</span> to the <span class="mono">feat/nuemac-v3</span> installer, or run <span class="mono">nuemac use nemotron-cascade-3-30b-tg</span> after install.</p>
     </div>
   </section>
 
@@ -225,30 +225,30 @@
       <div class="record-stage">
         <div class="record-top">
           <span>Recorded performance</span>
-          <a class="record-source" id="record-source" href="https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-08-qwen4-studio-turbo/README.md">Studio Turbo report ↗</a>
+          <a class="record-source" id="record-source" href="https://github.com/TechGuardCoders/nuemac/blob/feat/nuemac-v3/README.md">Nuemac v3 source ↗</a>
         </div>
-        <div class="record-body" id="record-panel" role="tabpanel" aria-labelledby="record-solo">
+        <div class="record-body" id="record-panel" role="tabpanel" aria-labelledby="record-cascadev3">
           <div class="record-value-box">
-            <span class="record-number" id="record-value">131.0</span>
-            <span class="record-unit" id="record-unit">tokens per second</span>
+            <span class="record-number" id="record-value">36.3–38.0</span>
+            <span class="record-unit" id="record-unit">tokens per second, solo decode</span>
           </div>
           <div class="record-details">
-            <h3 id="record-title">Qwen4-35B-A3B, one user</h3>
-            <p class="record-hardware" id="record-machine">Mac Studio M4 Max · 64 GB · 40-core GPU</p>
-            <p class="record-desc" id="record-desc">Default MTP decode on the oQ4e checkpoint, K8V4 cache, oMLX 0.8.5. Opt-in DFlash2 on code reaches 270.2 tok/s at one stream.</p>
+            <h3 id="record-title">Nemotron-Cascade-3-30B-A3B, the main 16 GB model</h3>
+            <p class="record-hardware" id="record-machine">Mac mini M4 · 16 GB · 10-core GPU · Nuemac v3</p>
+            <p class="record-desc" id="record-desc">36.3–38.0 tok/s solo decode (+35% vs Inkling). 73.9 / 84.2 tok/s aggregate at 4 / 6 slots, TTFT p95 530 ms. 128K context, text-only. 1.46 s cold NVMe restore (31.2×). 71K cold needle PASS (13.24 GiB peak).</p>
             <div class="record-pills" id="record-pills">
-              <span class="record-pill">1,048,576 ctx</span>
-              <span class="record-pill">KL 0.00168</span>
-              <span class="record-pill">12/12 QA</span>
+              <span class="record-pill">128K ctx</span>
+              <span class="record-pill">6 slots</span>
+              <span class="record-pill">1.46 s cold NVMe</span>
             </div>
           </div>
         </div>
         <div class="record-tabs" role="tablist" aria-label="Recorded runs">
-          <button class="record-tab" id="record-solo" type="button" role="tab" data-record="solo" aria-selected="true" aria-controls="record-panel"><span class="rt-label">Solo decode</span><strong>131<small>tok/s</small></strong><em>Qwen4 · Mac Studio 64 GB</em></button>
-          <button class="record-tab" id="record-code" type="button" role="tab" data-record="code" aria-selected="false" tabindex="-1" aria-controls="record-panel"><span class="rt-label">DFlash2 code</span><strong>270<small>tok/s</small></strong><em>One stream · opt-in draft</em></button>
-          <button class="record-tab" id="record-fleet" type="button" role="tab" data-record="fleet" aria-selected="false" tabindex="-1" aria-controls="record-panel"><span class="rt-label">32 agents</span><strong>456<small>tok/s</small></strong><em>Aggregate · one Studio</em></button>
-          <button class="record-tab" id="record-ttft" type="button" role="tab" data-record="ttft" aria-selected="false" tabindex="-1" aria-controls="record-panel"><span class="rt-label">Next turn</span><strong>0.095<small>s</small></strong><em>6 agents · prefix cache</em></button>
-          <button class="record-tab" id="record-mini" type="button" role="tab" data-record="mini" aria-selected="false" tabindex="-1" aria-controls="record-panel"><span class="rt-label">16 GB mini</span><strong>27.1<small>tok/s</small></strong><em>Inkling 2 Mini · TG quant</em></button>
+          <button class="record-tab" id="record-cascadev3" type="button" role="tab" data-record="cascadev3" aria-selected="true" aria-controls="record-panel"><span class="rt-label">16 GB main · v3</span><strong>36.3–38.0<small>tok/s</small></strong><em>Nemotron-Cascade-3-30B-A3B · Mac mini 16 GB</em></button>
+          <button class="record-tab" id="record-solo" type="button" role="tab" data-record="solo" aria-selected="false" tabindex="-1" aria-controls="record-panel"><span class="rt-label">Studio solo</span><strong>137.0<small>tok/s</small></strong><em>Qwen4 · Mac Studio 64 GB · Turbo v2</em></button>
+          <button class="record-tab" id="record-fleet" type="button" role="tab" data-record="fleet" aria-selected="false" tabindex="-1" aria-controls="record-panel"><span class="rt-label">32 agents</span><strong>475.1<small>tok/s</small></strong><em>Aggregate · one Studio</em></button>
+          <button class="record-tab" id="record-ttft" type="button" role="tab" data-record="ttft" aria-selected="false" tabindex="-1" aria-controls="record-panel"><span class="rt-label">Cold prefill</span><strong>1,612<small>tok/s</small></strong><em>Studio · 0.55 s cold NVMe</em></button>
+          <button class="record-tab" id="record-mini" type="button" role="tab" data-record="mini" aria-selected="false" tabindex="-1" aria-controls="record-panel"><span class="rt-label">Inkling · Turbo v2</span><strong>27.3<small>tok/s</small></strong><em>Inkling 2 Mini · 16 GB vision option</em></button>
         </div>
       </div>
       <div class="record-foot">
@@ -265,12 +265,13 @@
           <div class="chapter-tag">Studio console</div>
           <h2>One Mac.<br>A floor of agents.</h2>
         </div>
-        <p class="chapter-lead">Pick the Mac and the lane count. The pads, the memory bar, and the command follow the published Turbo sweeps. This is a readout of those runs, not a live server.</p>
+        <p class="chapter-lead">Pick the Mac and the lane count. The pads, the memory bar, and the command follow the published Nuemac v3 and Turbo v2 sweeps. This is a readout of those runs, not a live server.</p>
       </div>
 
       <div class="console-shell">
         <div class="console-topbar">
           <div class="mac-selector" role="tablist" aria-label="Mac">
+            <button class="mac-pill" type="button" role="tab" data-mac="cascade" aria-selected="false">16 GB <span class="mp-chip">Cascade v3</span></button>
             <button class="mac-pill" type="button" role="tab" data-mac="m4" aria-selected="false">16 GB <span class="mp-chip">Inkling</span></button>
             <button class="mac-pill" type="button" role="tab" data-mac="pro" aria-selected="false">24 GB <span class="mp-chip">Inkling 256K</span></button>
             <button class="mac-pill" type="button" role="tab" data-mac="studio" aria-selected="true">64 GB <span class="mp-chip">Qwen4</span></button>
@@ -296,10 +297,10 @@
                 <i class="mem-seg free" id="seg-free"></i>
               </div>
               <div class="mem-legend">
-                <span><i style="background:#d8deda"></i> Weights <b id="leg-weights">32 GB</b></span>
-                <span><i style="background:#2dff6a"></i> KV pool <b id="leg-kv">23.1 GB</b></span>
-                <span><i style="background:#5a6661"></i> GDN state <b id="leg-state">1.9 GB</b></span>
-                <span><i style="background:#14181a;border:1px solid #3a4440"></i> Free <b id="leg-free">7 GB</b></span>
+                <span><i style="background:#d8deda"></i> Weights <b id="leg-weights">20.04 GiB</b></span>
+                <span><i style="background:#2dff6a"></i> KV pool <b id="leg-kv">35.05 GiB</b></span>
+                <span><i style="background:#5a6661"></i> GDN state <b id="leg-state">—</b></span>
+                <span><i style="background:#14181a;border:1px solid #3a4440"></i> Free <b id="leg-free">—</b></span>
               </div>
             </div>
           </div>
@@ -307,17 +308,17 @@
             <div class="console-kpis">
               <div class="ckpi highlight">
                 <span class="ckpi-label">Aggregate decode</span>
-                <span class="ckpi-val" id="kpi-agg">456.1</span>
+                <span class="ckpi-val" id="kpi-agg">475.1</span>
                 <span class="ckpi-sub" id="kpi-agg-sub">tok/s across 32 agents</span>
               </div>
               <div class="ckpi">
                 <span class="ckpi-label">Per agent</span>
-                <span class="ckpi-val" id="kpi-per">14.3</span>
+                <span class="ckpi-val" id="kpi-per">14.8</span>
                 <span class="ckpi-sub">tok/s average</span>
               </div>
               <div class="ckpi">
                 <span class="ckpi-label">Burst TTFT p95</span>
-                <span class="ckpi-val" id="kpi-ttft">5.64s</span>
+                <span class="ckpi-val" id="kpi-ttft">3.65s</span>
                 <span class="ckpi-sub" id="kpi-ttft-sub">32 agents starting together</span>
               </div>
               <div class="ckpi">
@@ -335,9 +336,9 @@
       </div>
 
       <div class="console-compat">
-        <article class="compat-card"><div class="tag">16 GB</div><h3>Text and images</h3><p>Inkling 2 Mini, Tech Guard quant. 96K context. Vision tower loads per image, then drops, so long text keeps its speed.</p></article>
-        <article class="compat-card"><div class="tag">24 GB</div><h3>Eight lanes, 256K</h3><p>The larger Inkling. 0.44 s to the next turn. A shared-prefix burst of four agents starts in 2.23 s instead of 59.9 s.</p></article>
-        <article class="compat-card"><div class="tag">64 GB</div><h3>Thirty-two lanes, 1M</h3><p>Qwen4-35B-A3B. A 520,452-token needle passes at 47.88 GiB peak, with 10.7 GiB still free.</p></article>
+        <article class="compat-card"><div class="tag">16 GB</div><h3>Cascade-3-30B, 128K</h3><p>Nemotron-Cascade-3-30B-A3B, the main 16 GB model (Nuemac v3). 128K context, 6 slots, 8 custom Metal kernels, text-only. Inkling 2 Mini (96K, text and images) stays available as the vision option.</p></article>
+        <article class="compat-card"><div class="tag">24 GB</div><h3>8–12 lanes, 256K</h3><p>The larger Inkling, Turbo v2. Up to 8–12 slots. 0.40 s multi-turn start, 1.50 s 4-agent burst, 0.63 s cold NVMe restore.</p></article>
+        <article class="compat-card"><div class="tag">64 GB</div><h3>Thirty-two lanes, 1M</h3><p>Qwen4-35B-A3B, Turbo v2. 32 lanes, 1M context, 35.05 GiB live GPU KV pool (~4.00M unique tokens). 216K two-hop and 520K needle recall PASS.</p></article>
       </div>
     </div>
   </section>
@@ -384,13 +385,30 @@
 
       <div class="manifesto-hero" style="margin-top:28px">
         <div class="manifesto-stat"><s>32 GB</s><span class="g">16 GB</span></div>
-        <p>The Inkling 2 Mini card asks for 32 GB. Nuemac runs the Tech Guard quant on a base <strong>16 GB Mac mini</strong> with a <strong>96K</strong> context, images, and four users at once. <strong>94.2%</strong> next-token agreement with the full model. <strong>12/12</strong> known-answer questions.</p>
+        <p>Nuemac v3 runs <strong>Nemotron-Cascade-3-30B-A3B</strong>, a 30B-A3B MoE, on a base <strong>16 GB Mac mini</strong> with a <strong>128K</strong> context and up to <strong>6</strong> slots, at <strong>36.3–38.0 tok/s</strong> solo (<strong>+35%</strong> vs Inkling). Inkling 2 Mini stays available on 16 GB for images, at <strong>94.2%</strong> next-token agreement with the full model.</p>
       </div>
       <div class="cards-grid-2">
         <article class="tech-card"><div class="card-idx">Kernel</div><h3>A kernel for this layout</h3><p>Plain MLX ops read the 8-bit cache at about 23 GB/s. The split-K Metal kernel written for Inkling’s bias and sink reads it at about 84 GB/s. At 96K that is 20 ms a token instead of 73.</p></article>
         <article class="tech-card"><div class="card-idx">Prefix</div><h3>The next turn is already warm</h3><p>Agents resend the whole conversation. Nuemac keeps it. On the Studio, six agents on a 4.5K context start the next turn in <strong>0.095 s</strong> instead of 6.35 s. Idle prefixes spill to NVMe and come back after a restart.</p></article>
         <article class="tech-card"><div class="card-idx">Quality</div><h3>Speed after the answers hold</h3><p>Twelve known-answer questions, a planted fact, KL against BF16, and an A/B for every kernel change. A kernel that won alone and lost on short prompts only switches on above 12K tokens. The misses are published next to the wins.</p></article>
         <article class="tech-card"><div class="card-idx">Privacy</div><h3>Private because it cannot leave</h3><p>The server binds <code>127.0.0.1</code>. Weights download once, at install. No account, no telemetry, no per-token bill. The Mac on the desk is the API.</p></article>
+      </div>
+
+      <div class="chapter-head" style="margin-top:40px">
+        <div>
+          <div class="chapter-tag">Nuemac v3</div>
+          <h2>Seven engine<br>changes.</h2>
+        </div>
+        <p class="chapter-lead">What Nuemac v3 adds under the hood, from <span class="mono">feat/nuemac-v3</span>. Each one is described as the source describes it.</p>
+      </div>
+      <div class="cards-grid-2 engine-v3-grid">
+        <article class="tech-card"><div class="card-idx">Model family</div><h3>Mistral 5 family</h3><p>An engine adapter for <code>mistral_large5</code> (NemoChonk) over oMLX 0.8.7. DecodeBatch with 12-slot support, a non-NAX DSA long-context scratch guard (100K–256K safe), depth-3 Lightning MTP with exact GDP recurrent-state rollback, and lazy vision. No benchmark has been published for this family yet.</p></article>
+        <article class="tech-card"><div class="card-idx">Vision</div><h3>Lazy vision</h3><p>For Qwen4 and Mistral 5, 0.00 GiB of vision weights stay resident during text-only serving. The vision tower loads on demand, only when an image request arrives.</p></article>
+        <article class="tech-card"><div class="card-idx">Speculation</div><h3>MarginalSpecController</h3><p>A marginal speculation policy: a per-lane adaptive speculation width controller that adjusts draft depth from the observed round acceptance and the number of active lanes.</p></article>
+        <article class="tech-card"><div class="card-idx">Peer cache</div><h3>CRC-32 peer KV sync</h3><p>CRC-32 verified peer KV prefix sync. With <code>--peer-cache-url</code>, the server pulls prefix slabs from a peer as advice and checks their CRC-32 integrity before a slab is admitted.</p></article>
+        <article class="tech-card"><div class="card-idx">Startup</div><h3>Startup parity self-check</h3><p>At server startup, Nuemac verifies the hardware signature and the GPU wired-memory limit, and exposes the result in health and telemetry.</p></article>
+        <article class="tech-card"><div class="card-idx">Runtime</div><h3>oMLX 0.8.7 compatibility</h3><p>Inkling 2 Mini runs on oMLX 0.8.6 and 0.8.7 (positional call shim, cache prewarm, <code>mx.take</code> detach). Cascade and Mistral 5 target oMLX 0.8.7.</p></article>
+        <article class="tech-card"><div class="card-idx">Memory</div><h3>Tight-weight-fill guard</h3><p>Engages automatically when model weights reach or exceed 72% of the GPU memory plan. It caps the MLX buffer pool, clears caches eagerly, and bounds prefill and RAM caps to prevent a Metal out-of-memory error.</p></article>
       </div>
     </div>
   </section>
@@ -414,7 +432,7 @@
         <div class="bench-summary">
           <div>
             <h3>Inkling 2 Mini on a 16 GB M4 Mac mini</h3>
-            <p>96K context on every build. <span class="mono">nuemac bench --depth 32768</span>. Server timings, 21 Nov 2026. Nuemac column is 0.4.0 on the oQ2.5e weights; the Tech Guard quant that ships today scores 27.1 tok/s and 94.2% agreement.</p>
+            <p>96K context on every build. <span class="mono">nuemac bench --depth 32768</span>. Historical baseline, 21 Nov 2026 · Nuemac 0.4.0, on the oQ2.5e weights. Since then, Inkling 2 Mini Turbo v2 (0.8.0) reaches 27.3 tok/s solo with 94.2% agreement, and Nemotron-Cascade-3-30B-A3B (Nuemac v3), the main 16 GB model, reaches 36.3–38.0 tok/s solo.</p>
           </div>
           <a class="bench-receipt-link" href="https://github.com/TechGuardCoders/nuemac/tree/main/results">results/ ↗</a>
         </div>
@@ -437,7 +455,7 @@
         <div class="bench-summary">
           <div>
             <h3>Against mlx-serve on a 24 GB M4 Pro</h3>
-            <p>Same oQ3e weights, drafter off on mlx-serve because that was faster on this Mac. 23 Nov 2026. mlx-serve leads single-stream decode. Nuemac leads the agent session and the file rewrite.</p>
+            <p>Historical comparison, 23 Nov 2026 · Nuemac 0.7.0. Same oQ3e weights, drafter off on mlx-serve because that was faster on this Mac. mlx-serve leads single-stream decode. Nuemac leads the agent session and the file rewrite.</p>
           </div>
           <a class="bench-receipt-link" href="https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-11-23-nuemac-0.7.0-images-agents-vs-mlx-serve.json">JSON ↗</a>
         </div>
@@ -455,31 +473,32 @@
             </tbody>
           </table>
         </div>
-        <p class="bench-note">The two engines pick the same next token 98.8% of the time. Turbo on this Mac later reaches 71.5 tok/s total at 8 agents, past mlx-serve’s 70.4 at its 4-lane cap. Quality on that build: 12/12, KL 0.00053, 100% top-1 vs BF16.</p>
+        <p class="bench-note">The two engines pick the same next token 98.8% of the time. Turbo v2 (0.8.0) on this Mac now reaches 47.6 tok/s solo and 97.1–98.2 tok/s total at 8 slots (99.6 at 12 slots). Quality on that build: 12/12, KL 0.00053, 100% top-1 vs BF16.</p>
       </div>
 
       <div class="bench-panel" data-bench-panel="studio" hidden>
         <div class="bench-summary">
           <div>
             <h3>One 64 GB Mac Studio, 1 to 32 agents</h3>
-            <p>Qwen4-35B-A3B oQ4e, K8V4, 400-token replies, median of two runs. 8 Dec 2026. Baseline 0.7.4 stopped at 16 lanes and 256K.</p>
+            <p>Qwen4-35B-A3B oQ4e, K8V4, Nuemac Turbo v2 (0.8.0, oMLX 0.8.6rc2), 15 Dec 2026.</p>
           </div>
-          <a class="bench-receipt-link" href="https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-08-qwen4-studio-turbo/README.md">Report ↗</a>
+          <a class="bench-receipt-link" href="https://github.com/TechGuardCoders/nuemac/blob/main/results/2026-12-15-qwen4-studio-turbo-v2/README.md">Report ↗</a>
         </div>
         <div class="bar-metrics" id="bars-studio"></div>
         <div class="cmp-wrap">
           <table class="cmp">
             <thead><tr><th>Agents</th><th>Aggregate</th><th>Each</th><th>TTFT p95</th><th class="us">Unique GPU KV</th></tr></thead>
             <tbody>
-              <tr><td>1</td><td class="us">131.0 <em>/ 270.2 DFlash2</em></td><td>131.0</td><td>0.09 s</td><td class="us">~2.76M</td></tr>
-              <tr><td>4</td><td class="us">251.8</td><td>63.0</td><td>0.59 s</td><td class="us">~2.74M</td></tr>
-              <tr><td>8</td><td class="us">345.0</td><td>43.1</td><td>1.29 s</td><td class="us">~2.71M</td></tr>
-              <tr><td>16</td><td class="us">413.4</td><td>25.8</td><td>2.76 s</td><td class="us">~2.66M</td></tr>
-              <tr><td>32</td><td class="us">456.1</td><td>14.3</td><td>5.64 s</td><td class="us">~2.55M</td></tr>
+              <tr><td>1</td><td class="us">137.0 <em>/ 208.1 peak DFlash2 v2</em></td><td>137.0</td><td>0.08 s</td><td class="us">~4.10M</td></tr>
+              <tr><td>4</td><td class="us">250.5</td><td>62.6</td><td>0.50 s</td><td class="us">~4.08M</td></tr>
+              <tr><td>8</td><td class="us">342.8</td><td>42.9</td><td>0.90 s</td><td class="us">~4.06M</td></tr>
+              <tr><td>16</td><td class="us">424.9</td><td>26.6</td><td>1.67 s</td><td class="us">~4.04M</td></tr>
+              <tr><td>24</td><td class="us">456.2</td><td>19.0</td><td>2.48 s</td><td class="us">~4.02M</td></tr>
+              <tr><td>32</td><td class="us">475.1</td><td>14.8</td><td>3.65 s</td><td class="us">~4.00M</td></tr>
             </tbody>
           </table>
         </div>
-        <p class="bench-note">Shared prefixes shrink the pool 3.3×: 32 lanes × 6K shared tokens use 518.8 MiB instead of 1,720.3 MiB. Cold NVMe restore of a 4K prefix is 0.90 s. Tool calls 17/18, 9/9 native.</p>
+        <p class="bench-note">Turbo v2 keeps a 35.05 GiB live GPU KV pool (~4.00M unique tokens, 5M–7M+ with shared prefixes). Cold prefill is 1,612 tok/s (1,350 under 4 active decoders). Cold NVMe restore is 0.55 s. 12/12 QA, 3/3 strict JSON tools.</p>
       </div>
     </div>
   </section>
@@ -517,7 +536,7 @@
           </div>
           <div class="sim-stream" id="sim-stream" aria-live="polite">Press run. Tokens play back at a readable pace. The counter underneath is the measured rate for the Mac selected above.</div>
           <div class="sim-telemetry">
-            <div class="sim-metric"><small>Measured</small><b class="green" id="sim-rate">131 tok/s</b></div>
+            <div class="sim-metric"><small>Measured</small><b class="green" id="sim-rate">475.1 tok/s</b></div>
             <div class="sim-metric"><small>Played</small><b id="sim-played">0 tok</b></div>
             <div class="sim-metric"><small>Endpoint</small><b>loopback</b></div>
           </div>
@@ -527,7 +546,7 @@
       <figure class="infographic-frame">
         <img src="assets/infographic-turbo.png" alt="Nuemac Turbo across 16 GB, 24 GB, and 64 GB Apple Silicon: solo speed, concurrent agents, context, and KV pool." width="1600" height="960">
         <figcaption class="infographic-cap">
-          <span>Turbo card · 16 GB, 24 GB, 64 GB · December 2026</span>
+          <span>Historical Turbo v1 (0.7.4) card · 8 Dec 2026 — snapshot superseded by Nuemac v3 &amp; Turbo v2 (0.8.0) figures above</span>
           <a href="assets/infographic-turbo.png">Open the card ↗</a>
         </figcaption>
       </figure>
@@ -557,6 +576,7 @@
         <a href="https://github.com/jundot/omlx">jundot · oMLX</a>
         <a href="https://github.com/ml-explore/mlx">Apple · MLX</a>
         <a href="https://huggingface.co/Techguardai/Inkling-2-Mini-TG-MLX">Tech Guard quant</a>
+        <a href="https://huggingface.co/Techguardai/Nemotron-Cascade-3-30B-A3B-oQ2.7e-Cyber-TG-16G-MLX">Tech Guard · Nemotron-Cascade-3-30B-A3B quant</a>
         <a href="https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp">mlx-community · Qwen4</a>
         <a href="https://github.com/ddalcu/mlx-serve">David Dalcu · mlx-serve</a>
         <a href="https://github.com/ashhart/TensorFold">TensorFold</a>
@@ -581,7 +601,7 @@
         <a href="https://github.com/TechGuardCoders/nuemac/blob/main/docs/supported-models.md">Models</a>
         <a href="https://github.com/TechGuardCoders/nuemac/blob/main/docs/recipes/qwen4-35b-a3b.md">Turbo recipe</a>
       </nav>
-      <p class="footer-meta">Apache-2.0 · measured Nov 2026 (Inkling) and 8 Dec 2026 (Turbo) · run nuemac bench on your Mac</p>
+      <p class="footer-meta">Apache-2.0 · measured Turbo v2 · 15 Dec 2026 and Nuemac v3 · 22 Dec 2026 · run nuemac bench on your Mac</p>
     </div>
     <div class="footer-right">
       <a href="https://github.com/TechGuardCoders"><img src="assets/techguard-wordmark.png" alt="Tech Guard"></a>
