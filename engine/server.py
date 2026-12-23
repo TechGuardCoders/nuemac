@@ -877,6 +877,78 @@ class Engine:
                 self._finish(r, "stop")
                 return
 
+    def _mtp_batch_step(self, reqs):
+        """Batched B=2 Lightning MTP cycle (oMLX 0.8.8 ragged GDP/KV rollback)."""
+        if self.group is None or not hasattr(self.family, "mtp_verify_batch"):
+            return False
+        for r in reqs:
+            if r.drafter is None:
+                r.drafter = self.family.mtp_drafter(self.model, self.mtp_depth)
+            if r.drafter.at != len(r.tokens):
+                r.drafter.drafts = []
+        drafters = [r.drafter for r in reqs]
+        rooms = [min(r.max_tokens - len(r.out) - 3, r.max_len - len(r.tokens) - 3) for r in reqs]
+        drafts_list = [md.drafts[:max(0, rm)] for md, rm in zip(drafters, rooms)]
+        k = min(len(d) for d in drafts_list)
+        if k > 0 and getattr(self, "spec_policy", None) is not None:
+            k = min(self.spec_policy.decide(id(r), active_lanes=len(reqs), max_cap=k) for r in reqs)
+        drafts_list = [d[:k] for d in drafts_list]
+        self._use_decoder(None)
+        batch_cache, ordered = self.group.cache_for(reqs)
+        idx_map = {id(r): i for i, r in enumerate(reqs)}
+        order_idx = [idx_map[id(r)] for r in ordered]
+        reqs = ordered
+        drafters = [drafters[i] for i in order_idx]
+        drafts_list = [drafts_list[i] for i in order_idx]
+        tok0s = [r.y.item() for r in reqs]
+        t0 = time.perf_counter()
+        logits, hidden_states, gdn_states, k = self.family.mtp_verify_batch(
+            self.model, batch_cache, tok0s, drafts_list
+        )
+        sampled_rows = [r.sampler(logits[i]) for i, r in enumerate(reqs)]
+        mx.eval(*sampled_rows)
+        s_lists = [s.reshape(-1).tolist() for s in sampled_rows]
+        t1 = time.perf_counter()
+        accepted_list, next_toks = [], []
+        for d_row, s_row in zip(drafts_list, s_lists):
+            m = 0
+            while m < len(d_row) and d_row[m] == s_row[m]:
+                m += 1
+            accepted_list.append(m)
+            next_toks.append(s_row[m])
+        self.family.mtp_commit_batch(
+            self.model, batch_cache, drafters, hidden_states, gdn_states,
+            drafts_list, accepted_list, next_toks, k,
+        )
+        t2 = time.perf_counter()
+        for md, m in zip(drafters, accepted_list):
+            md.secs[0] += (t1 - t0) / len(reqs)
+            md.secs[1] += (t2 - t1) / len(reqs)
+        if getattr(self, "spec_policy", None) is not None:
+            for r, m in zip(reqs, accepted_list):
+                self.spec_policy.observe_round(id(r), k, m, (t2 - t0) * 1000.0)
+        finishing = []
+        for r, md, t0_tok, d_row, m, nxt in zip(reqs, drafters, tok0s, drafts_list, accepted_list, next_toks):
+            emitted = [t0_tok] + d_row[:m]
+            r.tokens.extend(emitted)
+            md.at = len(r.tokens)
+            r.y = mx.array([nxt], dtype=mx.int32)
+            for tok in emitted:
+                r.out.append(tok)
+                stop = (tok in self.stop_ids and not r.ignore_eos) or r.cancelled
+                if not stop and r.on_token is not None and r.on_token(tok) is False:
+                    stop = True
+                if stop or len(r.out) >= r.max_tokens:
+                    self.decoding.remove(r)
+                    finishing.append((r, "stop" if (stop or (tok in self.stop_ids and not r.ignore_eos)) else "length"))
+                    break
+        if finishing:
+            if hasattr(self.group, "release_many"):
+                self.group.release_many([r for r, _ in finishing])
+            for r, reason in finishing:
+                self._finish(r, reason)
+        return True
+
     GROW_MARGIN = 64                     # grow a cache this many keys before it fills (drafts need room too)
 
     def _grow(self):
@@ -950,6 +1022,20 @@ class Engine:
             self._mtp_step(self.decoding[0])
             self.decode_credit -= time.time() - t
             return
+        if (
+            self.mtp
+            and self.group is not None
+            and hasattr(self.family, "mtp_verify_batch")
+            and len(self.decoding) == 2
+            and len(running) == 2
+            and not self.prefilling
+            and not self.waiting
+            and all(len(r.out) + 3 < r.max_tokens for r in running)
+            and os.environ.get("NUEMAC_BATCH_MTP", "1") != "0"
+        ):
+            if self._mtp_batch_step(running):
+                self.decode_credit -= time.time() - t
+                return
         if alone and self.draft:
             if self._draft_step(self.decoding[0]):
                 self.decode_credit -= time.time() - t
@@ -1138,11 +1224,11 @@ class Engine:
                             and self.family.NAME in ("qwen4", "mistral5", "nemotron_h")):
                         elig = [r for r in self.prefilling
                                 if not r.images and not r.cancelled and r.cache is not None
-                                and len(r.tokens) <= 32768 and len(r.todo) >= 16
+                                and len(r.tokens) <= (16384 if self.family.NAME == "mistral5" else 32768) and len(r.todo) >= 16
                                 and (self.dflash2 is None or len(r.todo) > self.dflash2.draft.window)]
                         if len(elig) >= 2:
                             elig.sort(key=lambda r: len(r.todo))
-                            packed = elig[:16]
+                            packed = elig[:(4 if self.family.NAME == "mistral5" else 16)]
                     if packed is not None:
                         self._prefill_packed(packed)
                     else:

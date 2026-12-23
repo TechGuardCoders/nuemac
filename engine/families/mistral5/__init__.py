@@ -21,7 +21,7 @@ log = logging.getLogger("nuemac.mistral5")
 
 NAME = "mistral5"
 MODEL_TYPES = frozenset({"mistral_large5", "mistral5"})
-TESTED_OMLX = ("0.8.7",)
+TESTED_OMLX = ("0.8.7", "0.8.8")
 
 PREFILL_POOL_GB = 0.0
 PREFILL_CHUNK = 512
@@ -216,6 +216,9 @@ def load(model_path, options):
     has_mtp = ("mtp" in lm) or (getattr(lm, "mtp", None) is not None)
     if want_mtp and has_mtp:
         lm.configure_mtp(True, depth=int(options.get("mtp_depth", 3)))
+    from .kernels import install_nuemac_fast_kernels
+
+    install_nuemac_fast_kernels(lm, head_bits=int(options.get("head_bits", 8)))
     mx.eval(lm.parameters())
     n_layers = len(lm.model.layers)
     n_lin = sum(1 for l in lm.model.layers if getattr(l, "is_linear_attention", False))
@@ -569,6 +572,51 @@ class DecodeBatch:
 def decode_batch(model):
     del model
     return DecodeBatch()
+
+
+
+def mtp_verify_batch(model, batch_cache, tok0s, drafts_list):
+    """Batched B=2 Lightning MTP verification pass with exact per-row GDP snapshot capture."""
+    k = min(len(d) for d in drafts_list)
+    rows = [[int(t0)] + list(d[:k]) for t0, d in zip(tok0s, drafts_list)]
+    x = mx.array(rows, dtype=mx.int32)
+    out = model.lm(x, cache=batch_cache, return_hidden=True)
+    return out.logits, out.hidden_states, out.gdn_states, k
+
+
+def mtp_commit_batch(model, batch_cache, drafters, hidden_states, gdn_states, drafts_list, accepted_list, next_toks, k):
+    """Exact ragged per-row rollback on batch_cache + independent per-row MTP drafting."""
+    if gdn_states is not None:
+        model.lm.rollback_speculative_cache(batch_cache, gdn_states, accepted_list, k + 1)
+    for i, (md, d_row, m, nxt) in enumerate(zip(drafters, drafts_list, accepted_list, next_toks)):
+        if k:
+            md.stats[0] += 1
+            md.stats[1] += k
+            md.stats[2] += m
+        committed = list(d_row[:m]) + [int(nxt)]
+        logits, hh = md.lm.mtp_forward(
+            hidden_states[i : i + 1, : m + 1],
+            mx.array([committed], dtype=mx.int32),
+            md.head,
+            return_hidden=True,
+            logits_keep=1,
+        )
+        md.hist += m + 1
+        toks, h = [], hh[:, -1:]
+        for j in range(md.depth):
+            t = mx.argmax(logits[:, -1, :], axis=-1)
+            toks.append(t)
+            if j + 1 == md.depth:
+                break
+            logits, hh = md.lm.mtp_forward(h, t.reshape(1, 1), md.head, return_hidden=True)
+            h = hh[:, -1:]
+        out = mx.concatenate(toks)
+        mx.eval(out)
+        for c in md.head:
+            extra = int(getattr(c, "offset", 0)) - md.hist
+            if extra > 0 and hasattr(c, "trim"):
+                c.trim(extra)
+        md.drafts = out.tolist()
 
 
 def mtp_drafter(model, depth=3):
