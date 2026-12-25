@@ -512,6 +512,177 @@ _UNROT128_OUT_BODY = r"""
     y_out[off + 3u] = v.w;
 """
 
+# Kernel 7: MoE Gathered-Expert Fused Decode + A8 GEMV for mixed-code FITQ 2.0 checkpoints!
+# One threadgroup (128 threads = 8 half-simdgroups x 16 rows) handles 16 output rows of ONE active
+# (token_m = token_ids[p], local_expert_e = expert_ids[p]) pair within a code group `g`.
+# Grid: (Nt * 128, P, 1), Threadgroup: (128, 1, 1). Reads ONLY active experts, 0 [E,N,K] materialization!
+_GATHER_GEMV_A8_BODY = r"""
+    uint nt = threadgroup_position_in_grid.x;
+    uint p  = threadgroup_position_in_grid.y;
+    uint tid = thread_index_in_threadgroup;
+    uint h   = tid >> 4;
+    uint row = tid & 15u;
+
+    uint Kt       = params[0];
+    uint Nt       = params[1];
+    uint P        = params[2];
+    uint a8_shift = params[3];
+    uint n_blocks = params[4];
+    if (nt >= Nt || p >= P) return;
+
+    uint m = token_ids[p];
+    uint e = expert_ids[p];
+    uint K = Kt << 4;
+    uint N = Nt << 4;
+    uint r_idx = nt * 16u + row;
+    size_t expert_stream_base = (size_t)e * (size_t)Kt * (size_t)Nt * (size_t)W_WORDS;
+
+    threadgroup uint tw[8][W_WORDS];
+    float acc = 0.0f;
+
+    for (uint kt_base = 0u; kt_base < Kt; kt_base += 8u) {
+        uint kt = kt_base + h;
+        if (kt < Kt) {
+            size_t base = expert_stream_base + ((size_t)kt * Nt + nt) * (size_t)W_WORDS;
+            for (uint i = row; i < (uint)W_WORDS; i += 16u) {
+                tw[h][i] = streams[base + i];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (kt < Kt) {
+            uint q4[4];
+            fitq2_decode_tile_row<V_VAL, L_BITS, KS_C, WC_WORDS, F_BITS, SC_VAL, DELTA_VAL, FAM_ID>(tw[h], row, q4);
+            uint blk = (kt << 4) >> a8_shift;
+            uint k_off = kt << 4;
+            const device char4* xp4 = (const device char4*)(x_q + (size_t)m * K + k_off);
+            int d = 0;
+            for (uint q = 0u; q < 4u; ++q) {
+                uint w = q4[q];
+                char4 xv = xp4[q];
+                d += (int)(w & 0xFFu)          * (int)xv.x;
+                d += (int)((w >> 8u) & 0xFFu)  * (int)xv.y;
+                d += (int)((w >> 16u) & 0xFFu) * (int)xv.z;
+                d += (int)((w >> 24u) & 0xFFu) * (int)xv.w;
+            }
+            acc += float(d) * x_scale[(size_t)m * n_blocks + blk];
+        }
+    }
+
+    threadgroup float red[8][16];
+    red[h][row] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (h == 0u) {
+        float total = 0.0f;
+        for (uint hh = 0u; hh < 8u; ++hh) total += red[hh][row];
+        float centre = fparams[0];
+        float su = s_row[(size_t)e * N + r_idx] * units[e];
+        y_rot[(size_t)p * N + r_idx] = su * (total - centre * weighted_sum_a[m]);
+    }
+"""
+
+# Kernel 8: MoE Gathered-Expert Fused Decode + FP32 GEMV (A16/FP32 activations).
+_GATHER_GEMV_FP_BODY = r"""
+    uint nt = threadgroup_position_in_grid.x;
+    uint p  = threadgroup_position_in_grid.y;
+    uint tid = thread_index_in_threadgroup;
+    uint h   = tid >> 4;
+    uint row = tid & 15u;
+
+    uint Kt = params[0];
+    uint Nt = params[1];
+    uint P  = params[2];
+    if (nt >= Nt || p >= P) return;
+
+    uint m = token_ids[p];
+    uint e = expert_ids[p];
+    uint K = Kt << 4;
+    uint N = Nt << 4;
+    uint r_idx = nt * 16u + row;
+    size_t expert_stream_base = (size_t)e * (size_t)Kt * (size_t)Nt * (size_t)W_WORDS;
+
+    threadgroup uint tw[8][W_WORDS];
+    float acc = 0.0f;
+    float xsum = 0.0f;
+
+    for (uint kt_base = 0u; kt_base < Kt; kt_base += 8u) {
+        uint kt = kt_base + h;
+        if (kt < Kt) {
+            size_t base = expert_stream_base + ((size_t)kt * Nt + nt) * (size_t)W_WORDS;
+            for (uint i = row; i < (uint)W_WORDS; i += 16u) {
+                tw[h][i] = streams[base + i];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (kt < Kt) {
+            uint q4[4];
+            fitq2_decode_tile_row<V_VAL, L_BITS, KS_C, WC_WORDS, F_BITS, SC_VAL, DELTA_VAL, FAM_ID>(tw[h], row, q4);
+            uint k_off = kt << 4;
+            const device float4* xp4 = (const device float4*)(x_rot + (size_t)m * K + k_off);
+            float d = 0.0f;
+            float xs = 0.0f;
+            for (uint q = 0u; q < 4u; ++q) {
+                uint w = q4[q];
+                float4 xv = xp4[q];
+                d += float(w & 0xFFu) * xv.x + float((w >> 8u) & 0xFFu) * xv.y
+                   + float((w >> 16u) & 0xFFu) * xv.z + float((w >> 24u) & 0xFFu) * xv.w;
+                xs += (xv.x + xv.y) + (xv.z + xv.w);
+            }
+            acc += d;
+            xsum += xs;
+        }
+    }
+
+    threadgroup float red_acc[8][16];
+    threadgroup float red_xs[8][16];
+    red_acc[h][row] = acc;
+    red_xs[h][row] = xsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (h == 0u) {
+        float total = 0.0f, total_xs = 0.0f;
+        for (uint hh = 0u; hh < 8u; ++hh) {
+            total += red_acc[hh][row];
+            total_xs += red_xs[hh][row];
+        }
+        float centre = fparams[0];
+        float su = s_row[(size_t)e * N + r_idx] * units[e];
+        y_rot[(size_t)p * N + r_idx] = su * (total - centre * total_xs);
+    }
+"""
+
+# Kernel 9: MoE Gathered-Expert WHT-128 + per-expert out_signs unrotation in one simdgroup launch!
+# Grid: (n_blocks * 32, P, 1), Threadgroup: (32, 1, 1).
+_UNROT128_GATHER_OUT_BODY = r"""
+    uint blk  = threadgroup_position_in_grid.x;
+    uint p    = threadgroup_position_in_grid.y;
+    uint lane = thread_index_in_simdgroup;
+    uint n_blocks = params[0];
+    uint N = n_blocks * 128u;
+    uint n_words = N >> 5;
+    uint e = expert_ids[p];
+    uint idx0 = blk * 128u + lane * 4u;
+
+    size_t off = (size_t)p * N + idx0;
+    float4 v = float4(y_in[off + 0u], y_in[off + 1u], y_in[off + 2u], y_in[off + 3u]);
+
+    fitq2_wht128_simd(v, lane);
+
+    uint sw = out_sign_words[(size_t)e * n_words + (idx0 >> 5)];
+    uint b0 = idx0 & 31u;
+    if ((sw >> (b0 + 0u)) & 1u) v.x = -v.x;
+    if ((sw >> (b0 + 1u)) & 1u) v.y = -v.y;
+    if ((sw >> (b0 + 2u)) & 1u) v.z = -v.z;
+    if ((sw >> (b0 + 3u)) & 1u) v.w = -v.w;
+
+    y_out[off + 0u] = v.x;
+    y_out[off + 1u] = v.y;
+    y_out[off + 2u] = v.z;
+    y_out[off + 3u] = v.w;
+"""
+
 
 @lru_cache(maxsize=64)
 def _get_decode_u8_kernel():
@@ -576,6 +747,39 @@ def _get_unrot128_out_kernel():
         output_names=["y_out"],
         header=_FITQ2_HEADER,
         source=_UNROT128_OUT_BODY,
+    )
+
+
+@lru_cache(maxsize=64)
+def _get_gather_gemv_a8_kernel():
+    return mx.fast.metal_kernel(
+        name="fitq2_gather_gemv_a8",
+        input_names=["streams", "s_row", "units", "x_q", "x_scale", "weighted_sum_a", "token_ids", "expert_ids", "params", "fparams"],
+        output_names=["y_rot"],
+        header=_FITQ2_HEADER,
+        source=_GATHER_GEMV_A8_BODY,
+    )
+
+
+@lru_cache(maxsize=64)
+def _get_gather_gemv_fp_kernel():
+    return mx.fast.metal_kernel(
+        name="fitq2_gather_gemv_fp",
+        input_names=["streams", "s_row", "units", "x_rot", "token_ids", "expert_ids", "params", "fparams"],
+        output_names=["y_rot"],
+        header=_FITQ2_HEADER,
+        source=_GATHER_GEMV_FP_BODY,
+    )
+
+
+@lru_cache(maxsize=8)
+def _get_unrot128_gather_out_kernel():
+    return mx.fast.metal_kernel(
+        name="fitq2_unrot128_gather_out",
+        input_names=["y_in", "out_sign_words", "expert_ids", "params"],
+        output_names=["y_out"],
+        header=_FITQ2_HEADER,
+        source=_UNROT128_GATHER_OUT_BODY,
     )
 
 
@@ -758,6 +962,125 @@ def fitq2_unrot128_out_metal(y_rot: "mx.array", out_sign_words: "mx.array") -> "
         grid=(n_blocks * 32, M, 1),
         threadgroup=(32, 1, 1),
         output_shapes=[(M, N)],
+        output_dtypes=[mx.float32],
+    )
+    return y_out
+
+
+def fitq2_gather_gemv_a8_metal(
+    streams: "mx.array",
+    s_row: "mx.array",
+    units: "mx.array",
+    x_q: "mx.array",
+    x_scale: "mx.array",
+    weighted_sum_a: "mx.array",
+    token_ids: "mx.array",
+    expert_ids: "mx.array",
+    code: str,
+    a8_block_size: int = 128,
+) -> "mx.array":
+    """MoE Gathered-Expert Fused Decode + A8 GEMV for a FITQ 2.0 code group.
+
+    Args:
+      streams: `[E_g, Kt, Nt, W]` uint32 packed streams for all experts sharing `code`.
+      s_row: `[E_g, N]` float32 per-expert row scales.
+      units: `[E_g]` float32 per-expert code units.
+      x_q: `[M, K]` int8 rotated block-quantized activations.
+      x_scale: `[M, K // a8_block_size]` float32.
+      weighted_sum_a: `[M]` float32 precomputed `sum_b(x_scale[m,b] * x_bsum[m,b])`.
+      token_ids: `[P]` uint32 mapping each active work-item `p` -> token row `m`.
+      expert_ids: `[P]` uint32 mapping each active work-item `p` -> local expert `e` in `0..E_g-1`.
+    Returns:
+      `y_rot [P, N]` float32 (before output unrotation).
+    """
+    _Eg, Kt, Nt, _W = (int(x) for x in streams.shape)
+    P = int(expert_ids.shape[0])
+    K = int(x_q.shape[1])
+    if K != Kt * 16:
+        raise ValueError(f"K mismatch: x_q has {K}, streams has {Kt * 16}")
+    N = Nt * 16
+    a8_shift = int(math.log2(a8_block_size))
+    n_blocks = K // a8_block_size
+    centre = FITQ2_CODE_SPEC[code][10]
+    params = mx.array([Kt, Nt, P, a8_shift, n_blocks], dtype=mx.uint32)
+    fparams = mx.array([float(centre)], dtype=mx.float32)
+    kern = _get_gather_gemv_a8_kernel()
+    (y_rot,) = kern(
+        inputs=[
+            streams,
+            s_row.astype(mx.float32),
+            units.astype(mx.float32),
+            x_q.astype(mx.int8),
+            x_scale.astype(mx.float32),
+            weighted_sum_a.astype(mx.float32),
+            token_ids.astype(mx.uint32),
+            expert_ids.astype(mx.uint32),
+            params,
+            fparams,
+        ],
+        template=_code_templates(code),
+        grid=(Nt * 128, P, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(P, N)],
+        output_dtypes=[mx.float32],
+    )
+    return y_rot
+
+
+def fitq2_gather_gemv_fp_metal(
+    streams: "mx.array",
+    s_row: "mx.array",
+    units: "mx.array",
+    x_rot: "mx.array",
+    token_ids: "mx.array",
+    expert_ids: "mx.array",
+    code: str,
+) -> "mx.array":
+    """MoE Gathered-Expert Fused Decode + FP32 GEMV for a FITQ 2.0 code group (A16/FP32)."""
+    _Eg, Kt, Nt, _W = (int(x) for x in streams.shape)
+    P = int(expert_ids.shape[0])
+    N = Nt * 16
+    centre = FITQ2_CODE_SPEC[code][10]
+    params = mx.array([Kt, Nt, P], dtype=mx.uint32)
+    fparams = mx.array([float(centre)], dtype=mx.float32)
+    kern = _get_gather_gemv_fp_kernel()
+    (y_rot,) = kern(
+        inputs=[
+            streams,
+            s_row.astype(mx.float32),
+            units.astype(mx.float32),
+            x_rot.astype(mx.float32),
+            token_ids.astype(mx.uint32),
+            expert_ids.astype(mx.uint32),
+            params,
+            fparams,
+        ],
+        template=_code_templates(code),
+        grid=(Nt * 128, P, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(P, N)],
+        output_dtypes=[mx.float32],
+    )
+    return y_rot
+
+
+def fitq2_unrot128_gather_out_metal(
+    y_rot: "mx.array",
+    out_sign_words: "mx.array",
+    expert_ids: "mx.array",
+) -> "mx.array":
+    """Fused WHT-128 + per-expert out_signs unrotation for gathered MoE outputs `[P, N]`."""
+    P, N = int(y_rot.shape[0]), int(y_rot.shape[1])
+    if N % 128 != 0:
+        raise ValueError(f"fitq2_unrot128_gather_out_metal requires N % 128 == 0, got N={N}")
+    n_blocks = N // 128
+    params = mx.array([n_blocks], dtype=mx.uint32)
+    kern = _get_unrot128_gather_out_kernel()
+    (y_out,) = kern(
+        inputs=[y_rot.astype(mx.float32), out_sign_words.astype(mx.uint32), expert_ids.astype(mx.uint32), params],
+        grid=(n_blocks * 32, P, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(P, N)],
         output_dtypes=[mx.float32],
     )
     return y_out

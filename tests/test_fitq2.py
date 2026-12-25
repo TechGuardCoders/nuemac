@@ -398,6 +398,65 @@ class TestFITQ2MetalGPU(unittest.TestCase):
                 else:
                     os.environ["NUEMAC_FITQ2_METAL"] = prev
 
+    def test_metal_moe_switch_linear_mixed_codes_above_4bit(self):
+        """Verify mixed-code MoE FITQ2SwitchLinear (cold=fq1p5, mid=fq3, hot_cyber=fq5 > 4-bit) on Metal GPU."""
+        import mlx.core as mx
+
+        e2e_dir = os.path.join(_DEFAULT_VECTORS, "e2e_256x512")
+        fq = FITQ2Checkpoint(e2e_dir, verify_hashes=True)
+        # Build a 6-expert mixed-code MoE layer mixing 1.5 bpw, 3.0 bpw, 3.5 bpw, 4.5 bpw, 5.0 bpw, 6.0 bpw!
+        codes = ["fq1p5", "fq3", "fq3p5", "fq4p5", "fq5", "fq6"]
+        tnames = [f"model.language_model.layers.0.proj_{c}.weight" for c in codes]
+        with np.load(os.path.join(e2e_dir, "e2e_reference.npz")) as ref:
+            X4 = mx.array(ref["X"], dtype=mx.float32)
+            # Route each of the 4 tokens to 4 different experts spanning cold/mid/hot (>4-bit) codes
+            indices = mx.array([
+                [0, 2, 4, 5],
+                [1, 3, 4, 0],
+                [5, 4, 3, 2],
+                [0, 1, 2, 3],
+            ], dtype=mx.int32)
+
+            # A8 mode parity against exact golden y_a8 per expert
+            sw_a8 = fq.build_switch_linear(tnames, use_a8=True)
+            y_a8 = sw_a8(X4, indices)
+            mx.eval(y_a8)
+            y_a8_np = np.asarray(y_a8, dtype=np.float32)
+            self.assertEqual(y_a8_np.shape, (4, 4, 256))
+            self.assertTrue(np.isfinite(y_a8_np).all())
+            idx_np = np.asarray(indices)
+            for m in range(4):
+                for k_i in range(4):
+                    e = int(idx_np[m, k_i])
+                    expected_row = ref[f"y_a8__{codes[e]}"][m]
+                    err = float(np.abs(y_a8_np[m, k_i] - expected_row).max())
+                    self.assertLessEqual(err, 1e-4, f"MoE A8 mismatch m={m} k={k_i} code={codes[e]} err={err}")
+
+            # A16 FP mode parity against exact golden y_fp32 per expert
+            sw_fp = fq.build_switch_linear(tnames, use_a8=False)
+            y_fp = sw_fp(X4, indices)
+            mx.eval(y_fp)
+            y_fp_np = np.asarray(y_fp, dtype=np.float32)
+            for m in range(4):
+                for k_i in range(4):
+                    e = int(idx_np[m, k_i])
+                    expected_row = ref[f"y_fp32__{codes[e]}"][m]
+                    err = float(np.abs(y_fp_np[m, k_i] - expected_row).max())
+                    self.assertLessEqual(err, 1e-4, f"MoE FP mismatch m={m} k={k_i} code={codes[e]} err={err}")
+
+            # Kill-switch fallback parity (NUEMAC_FITQ2_METAL=0)
+            prev = os.environ.get("NUEMAC_FITQ2_METAL")
+            try:
+                os.environ["NUEMAC_FITQ2_METAL"] = "0"
+                y_fb = sw_a8(X4, indices)
+                mx.eval(y_fb)
+                np.testing.assert_allclose(np.asarray(y_fb, dtype=np.float32), y_a8_np, rtol=0.0, atol=1e-4)
+            finally:
+                if prev is None:
+                    os.environ.pop("NUEMAC_FITQ2_METAL", None)
+                else:
+                    os.environ["NUEMAC_FITQ2_METAL"] = prev
+
 
 if __name__ == "__main__":
     unittest.main()

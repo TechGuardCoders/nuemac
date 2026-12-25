@@ -1213,6 +1213,69 @@ class FITQ2Checkpoint:
             raise ValueError(f"{name!r} is kind={kind!r}, expected embedding/table kind")
         return FITQ2Embedding(self, name)
 
+    def build_switch_linear(
+        self,
+        expert_tensor_names: list[str],
+        *,
+        use_a8: bool | None = None,
+    ) -> "FITQ2SwitchLinear":
+        """Instantiate a mixed-code MoE ``FITQ2SwitchLinear`` module from per-expert FITQ 2.0 tensors.
+
+        Supports heterogeneous per-expert `fq` codes (e.g. cold experts at `fq1p5`, mid at `fq3`,
+        hot cyber experts at `fq4p5`–`fq5` from `fitq convert --personalize`) bucketed into compact
+        code groups (`<= 3` Metal launches per MoE layer under `--max-expert-codes 3`).
+        """
+        import mlx.core as mx
+
+        if not expert_tensor_names:
+            raise ValueError("expert_tensor_names must be non-empty")
+        first = self.tensors[expert_tensor_names[0]]
+        N, K = int(first["shape"][0]), int(first["shape"][1])
+        rot_in = int(first["rot_in"])
+        rot_out = int(first["rot_out"])
+        sign_in_name = first["sign_in"]
+        in_sign_words = mx.array(self.get_sign_words(sign_in_name), dtype=mx.uint32) if sign_in_name else None
+        a8_bs = int(self.a8_block_size or 128)
+        if use_a8 is None:
+            use_a8 = self.a8_block_size is not None
+
+        experts_spec = []
+        for idx, tname in enumerate(expert_tensor_names):
+            rec = self.tensors[tname]
+            if rec["kind"] != "packed":
+                raise ValueError(f"FITQ2SwitchLinear expects kind='packed', got {rec['kind']!r} for {tname!r}")
+            if rec["shape"] != [N, K] or rec["rot_in"] != rot_in or rec["rot_out"] != rot_out:
+                raise ValueError(f"Mismatched shape/rotation on expert {idx} ({tname!r})")
+            ct = CODE_TYPES_V2[rec["code"]]
+            streams_np = np.array(
+                self.part_bytes(tname, "streams").view("<u4").reshape(K // 16, N // 16, ct.W),
+                copy=True,
+            )
+            s_row_np = np.array(self.part_bytes(tname, "s_row").view("<f4"), copy=True)
+            out_sw_np = (
+                np.array(self.part_bytes(tname, "out_signs").view("<u4"), copy=True)
+                if rot_out > 1 else None
+            )
+            experts_spec.append({
+                "code": rec["code"],
+                "unit": float(rec["unit"]),
+                "streams": streams_np,
+                "s_row": s_row_np,
+                "out_signs": out_sw_np,
+            })
+
+        return FITQ2SwitchLinear(
+            num_experts=len(expert_tensor_names),
+            out_features=N,
+            in_features=K,
+            experts_spec=experts_spec,
+            rot_in=rot_in,
+            rot_out=rot_out,
+            in_sign_words=in_sign_words,
+            a8_block_size=a8_bs,
+            use_a8=bool(use_a8),
+        )
+
 
 # ---- MLX Runtime Modules (lazy-imported so CPU-only Linux hosts never require mlx) ----
 
@@ -1394,3 +1457,179 @@ class FITQ2Embedding:
 
         idx_np = np.asarray(indices, dtype=np.int64)
         return mx.array(self.lookup_numpy(idx_np), dtype=mx.float32)
+
+
+class FITQ2SwitchLinear:
+    """Drop-in mixed-code MoE gathered-expert FITQ 2.0 linear projection for Apple Silicon MLX.
+
+    Buckets routed experts by `fq` code (at most 3 code groups under FITQ 2.0 `--max-expert-codes 3`,
+    e.g., cold experts at `fq1p5`, mid experts at `fq3`, hot cyber experts at `fq4p5`–`fq5`), rotates &
+    A8-quantizes `x` ONCE per token, and launches ONE Metal gather-GEMV kernel per active code group.
+    """
+
+    def __init__(
+        self,
+        *,
+        num_experts: int,
+        out_features: int,
+        in_features: int,
+        experts_spec: list[dict[str, Any]],
+        rot_in: int = 1,
+        rot_out: int = 1,
+        in_sign_words: Any = None,
+        a8_block_size: int = 128,
+        use_a8: bool = True,
+    ):
+        import mlx.core as mx
+
+        self.num_experts = int(num_experts)
+        self.out_features = int(out_features)
+        self.in_features = int(in_features)
+        self.rot_in = int(rot_in)
+        self.rot_out = int(rot_out)
+        self.in_sign_words = in_sign_words
+        self.a8_block_size = int(a8_block_size)
+        self.use_a8 = bool(use_a8)
+        self._in_sign_f32 = (
+            FITQ2Linear._unpack_signs_mlx(in_sign_words, in_features, mx) if in_sign_words is not None else None
+        )
+
+        # Bucket experts by fq code for compact single-launch dispatch per code group
+        buckets: dict[str, list[int]] = {}
+        for g_idx, sp in enumerate(experts_spec):
+            buckets.setdefault(sp["code"], []).append(g_idx)
+
+        self.code_groups: list[dict[str, Any]] = []
+        self._expert_to_group = np.empty(self.num_experts, dtype=np.int32)
+        self._expert_to_local = np.empty(self.num_experts, dtype=np.int32)
+
+        for gid, (code, member_ids) in enumerate(sorted(buckets.items())):
+            streams_arr = np.stack([experts_spec[i]["streams"] for i in member_ids], axis=0)
+            s_row_arr = np.stack([experts_spec[i]["s_row"] for i in member_ids], axis=0)
+            units_arr = np.array([experts_spec[i]["unit"] for i in member_ids], dtype=np.float32)
+            out_sw_list = [experts_spec[i]["out_signs"] for i in member_ids]
+            has_out_signs = rot_out > 1 and all(x is not None for x in out_sw_list)
+            out_sw_mx = mx.array(np.stack(out_sw_list, axis=0), dtype=mx.uint32) if has_out_signs else None
+            out_sign_f32_mx = (
+                mx.array(
+                    np.stack([np.where(sign_bits_np(x, out_features), -1.0, 1.0).astype(np.float32) for x in out_sw_list], axis=0),
+                    dtype=mx.float32,
+                )
+                if has_out_signs else None
+            )
+            for loc_i, g_idx in enumerate(member_ids):
+                self._expert_to_group[g_idx] = gid
+                self._expert_to_local[g_idx] = loc_i
+            self.code_groups.append({
+                "code": code,
+                "streams": mx.array(streams_arr, dtype=mx.uint32),
+                "s_row": mx.array(s_row_arr, dtype=mx.float32),
+                "units": mx.array(units_arr, dtype=mx.float32),
+                "out_signs": out_sw_mx,
+                "out_sign_f32": out_sign_f32_mx,
+                "streams_np": streams_arr,
+                "s_row_np": s_row_arr,
+                "units_np": units_arr,
+            })
+
+    def __call__(self, x, indices):
+        """Run routed MoE projection on `x [..., K]` with `indices [..., top_k]` -> `[..., top_k, N]`."""
+        import mlx.core as mx
+        from nuekernels import fitq2 as fk
+
+        orig_dtype = x.dtype
+        prefix_shape = x.shape[:-1]
+        x2d = x.reshape(-1, self.in_features)
+        M = int(x2d.shape[0])
+        idx2d = np.asarray(indices, dtype=np.int32).reshape(M, -1)
+        top_k = int(idx2d.shape[1])
+        total_slots = M * top_k
+        use_metal = fk.metal_enabled()
+
+        # Rotate (+ A8 quantize) input ONCE across all top_k experts!
+        if self.use_a8:
+            if use_metal and self.rot_in == 128 and self.a8_block_size == 128 and self.in_sign_words is not None:
+                x_q, x_scale, x_bsum = fk.fitq2_rot128_a8_metal(x2d, self.in_sign_words)
+            else:
+                x_rot = x2d.astype(mx.float32) if self.rot_in <= 1 else fk.fitq2_fwht_mlx(
+                    x2d.astype(mx.float32) * self._in_sign_f32[None, :], self.rot_in
+                )
+                x_q, x_scale, x_bsum = fk.fitq2_a8_quantize_mlx(x_rot, self.a8_block_size)
+            weighted_sum_a = mx.sum(x_scale.astype(mx.float32) * x_bsum.astype(mx.float32), axis=-1)
+        else:
+            x_rot = x2d.astype(mx.float32) if self.rot_in <= 1 else fk.fitq2_fwht_mlx(
+                x2d.astype(mx.float32) * self._in_sign_f32[None, :], self.rot_in
+            )
+
+        flat_experts = idx2d.reshape(-1)
+        flat_tokens = np.repeat(np.arange(M, dtype=np.uint32), top_k)
+        slot_groups = self._expert_to_group[flat_experts]
+        slot_locals = self._expert_to_local[flat_experts].astype(np.uint32)
+
+        # Single-group fast path avoids scatter copy completely when all active experts share one code group
+        out_chunks: list[Any] = []
+        slot_order: list[np.ndarray] = []
+
+        for gid, grp in enumerate(self.code_groups):
+            mask = np.nonzero(slot_groups == gid)[0]
+            if mask.size == 0:
+                continue
+            tok_ids_np = flat_tokens[mask]
+            loc_ids_np = slot_locals[mask]
+            if use_metal:
+                tok_mx = mx.array(tok_ids_np, dtype=mx.uint32)
+                loc_mx = mx.array(loc_ids_np, dtype=mx.uint32)
+                if self.use_a8:
+                    y_rot = fk.fitq2_gather_gemv_a8_metal(
+                        grp["streams"], grp["s_row"], grp["units"],
+                        x_q, x_scale, weighted_sum_a, tok_mx, loc_mx,
+                        grp["code"], a8_block_size=self.a8_block_size,
+                    )
+                else:
+                    y_rot = fk.fitq2_gather_gemv_fp_metal(
+                        grp["streams"], grp["s_row"], grp["units"],
+                        x_rot, tok_mx, loc_mx, grp["code"],
+                    )
+                if self.rot_out == 128 and grp["out_signs"] is not None:
+                    y_g = fk.fitq2_unrot128_gather_out_metal(y_rot, grp["out_signs"], loc_mx)
+                elif self.rot_out > 1 and grp["out_sign_f32"] is not None:
+                    y_g = fk.fitq2_fwht_mlx(y_rot, self.rot_out) * mx.take(grp["out_sign_f32"], loc_mx, axis=0)
+                else:
+                    y_g = y_rot
+            else:
+                # NUEMAC_FITQ2_METAL=0 exact fallback
+                ct = CODE_TYPES_V2[grp["code"]]
+                if self.use_a8:
+                    nb = self.in_features // self.a8_block_size
+                    x_eff_np = np.asarray(
+                        (x_q.astype(mx.float32).reshape(M, nb, self.a8_block_size) * x_scale[:, :, None]).reshape(M, self.in_features),
+                        dtype=np.float32,
+                    )
+                else:
+                    x_eff_np = np.asarray(x_rot, dtype=np.float32)
+                ys = []
+                for m_i, loc_i in zip(tok_ids_np, loc_ids_np):
+                    q_np = decode_packed_matrix_np(grp["streams_np"][loc_i], self.out_features, self.in_features, ct)
+                    w_np = q_to_weight_np(q_np, ct, float(grp["units_np"][loc_i]), grp["s_row_np"][loc_i])
+                    ys.append(x_eff_np[int(m_i)] @ w_np.T)
+                y_rot = mx.array(np.stack(ys, axis=0), dtype=mx.float32)
+                if self.rot_out > 1 and grp["out_sign_f32"] is not None:
+                    y_g = fk.fitq2_fwht_mlx(y_rot, self.rot_out) * mx.take(
+                        grp["out_sign_f32"], mx.array(loc_ids_np, dtype=mx.uint32), axis=0
+                    )
+                else:
+                    y_g = y_rot
+
+            out_chunks.append(y_g)
+            slot_order.append(mask)
+
+        if len(out_chunks) == 1 and slot_order[0].size == total_slots and np.array_equal(slot_order[0], np.arange(total_slots)):
+            y_all = out_chunks[0]
+        else:
+            cat_y = mx.concatenate(out_chunks, axis=0)
+            inv_perm = np.empty(total_slots, dtype=np.int32)
+            inv_perm[np.concatenate(slot_order)] = np.arange(total_slots, dtype=np.int32)
+            y_all = mx.take(cat_y, mx.array(inv_perm, dtype=mx.int32), axis=0)
+
+        y_out = y_all.reshape(*prefix_shape, top_k, self.out_features)
+        return y_out.astype(orig_dtype) if orig_dtype in (mx.float16, mx.bfloat16, mx.float32) else y_out
