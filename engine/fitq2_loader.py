@@ -1532,21 +1532,50 @@ class FITQ2SwitchLinear:
                 "units_np": units_arr,
             })
 
-    def __call__(self, x, indices):
-        """Run routed MoE projection on `x [..., K]` with `indices [..., top_k]` -> `[..., top_k, N]`."""
+    def __call__(self, x, indices, sorted_indices: bool = False):
+        """Run routed MoE projection on `x` with `indices`.
+
+        Supports both:
+          - Shared-input broadcast (e.g., `w1` / `gate_up`): `x` has `M` rows and `indices`
+            has `M * top_k` expert IDs (`indices.size == M * top_k`), rotating/quantizing `x` ONCE per token.
+          - Per-slot 1-to-1 (e.g., `w2` / `down` after activation): `x` has `S` rows matching
+            `indices.size == S` (1 activation vector per routed expert slot).
+        """
+        del sorted_indices
         import mlx.core as mx
         from nuekernels import fitq2 as fk
 
         orig_dtype = x.dtype
-        prefix_shape = x.shape[:-1]
         x2d = x.reshape(-1, self.in_features)
         M = int(x2d.shape[0])
-        idx2d = np.asarray(indices, dtype=np.int32).reshape(M, -1)
-        top_k = int(idx2d.shape[1])
-        total_slots = M * top_k
+        idx_arr = np.asarray(indices, dtype=np.int32)
+        total_slots = int(idx_arr.size)
+        if M == 0 or total_slots == 0:
+            return mx.zeros((*idx_arr.shape, self.out_features), dtype=orig_dtype)
+        if total_slots == M:
+            # Per-slot 1-to-1 (e.g. w2 / down_proj): each row of x maps to its own expert slot
+            per_slot = True
+            flat_experts = idx_arr.reshape(-1)
+            flat_tokens = np.arange(M, dtype=np.uint32)
+            out_shape = (*x.shape[:-1], self.out_features)
+        else:
+            per_slot = False
+            if total_slots % M != 0:
+                raise ValueError(f"FITQ2SwitchLinear shape mismatch: x rows={M}, indices.size={total_slots}")
+            top_k = total_slots // M
+            flat_experts = idx_arr.reshape(-1)
+            flat_tokens = np.repeat(np.arange(M, dtype=np.uint32), top_k)
+            out_shape = (*x.shape[:-1], top_k, self.out_features) if x.ndim >= 2 and x.shape[-2] != 1 else (*idx_arr.shape, 1, self.out_features)
+            if x.ndim == idx_arr.ndim + 1 and x.shape[:-1] == idx_arr.shape:
+                out_shape = (*idx_arr.shape, self.out_features)
+            elif x.ndim == idx_arr.ndim:
+                out_shape = (*x.shape[:-1], top_k, self.out_features)
+            elif x.ndim == idx_arr.ndim + 2 and x.shape[-2] == 1 and x.shape[-3] == 1:
+                # SwitchClampedReLU2MLP convention: x [B, T, 1, 1, K], indices [B, T, top_k] -> [B, T, top_k, 1, N]
+                out_shape = (*idx_arr.shape, 1, self.out_features)
         use_metal = fk.metal_enabled()
 
-        # Rotate (+ A8 quantize) input ONCE across all top_k experts!
+        # Rotate (+ A8 quantize) input ONCE across all tokens/slots!
         if self.use_a8:
             if use_metal and self.rot_in == 128 and self.a8_block_size == 128 and self.in_sign_words is not None:
                 x_q, x_scale, x_bsum = fk.fitq2_rot128_a8_metal(x2d, self.in_sign_words)
@@ -1561,8 +1590,6 @@ class FITQ2SwitchLinear:
                 x2d.astype(mx.float32) * self._in_sign_f32[None, :], self.rot_in
             )
 
-        flat_experts = idx2d.reshape(-1)
-        flat_tokens = np.repeat(np.arange(M, dtype=np.uint32), top_k)
         slot_groups = self._expert_to_group[flat_experts]
         slot_locals = self._expert_to_local[flat_experts].astype(np.uint32)
 
@@ -1631,5 +1658,6 @@ class FITQ2SwitchLinear:
             inv_perm[np.concatenate(slot_order)] = np.arange(total_slots, dtype=np.int32)
             y_all = mx.take(cat_y, mx.array(inv_perm, dtype=mx.int32), axis=0)
 
-        y_out = y_all.reshape(*prefix_shape, top_k, self.out_features)
+        del per_slot
+        y_out = y_all.reshape(out_shape)
         return y_out.astype(orig_dtype) if orig_dtype in (mx.float16, mx.bfloat16, mx.float32) else y_out

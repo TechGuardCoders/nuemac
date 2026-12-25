@@ -183,9 +183,156 @@ def _install_memory_guard():
     log.info("mistral5: installed non-NAX DSA long-context scratch guard (100K-256K safe)")
 
 
+def _load_fitq2_mistral5(model_path, options):
+    """Load a FITQ 2.0 Container v2 Mistral 5 Nano checkpoint (supports both 512 and REAP-pruned experts)."""
+    import os
+    from fitq2_loader import FITQ2Checkpoint, FITQ2Embedding, FITQ2Linear, FITQ2SwitchLinear
+    from omlx.patches.mistral_large5.config import ModelConfig
+    from omlx.patches.mistral_large5.model import Model
+    from omlx.patches.mistral_large5.processing import load_processor
+
+    _install_memory_guard()
+    verify_hashes = os.environ.get("NUEMAC_FITQ2_VERIFY_HASHES", "1").strip() != "0"
+    ckpt = FITQ2Checkpoint(str(model_path), verify_hashes=verify_hashes)
+    raw_cfg = json.loads((Path(model_path) / "config.json").read_text(encoding="utf-8"))
+    cfg = ModelConfig.from_dict(raw_cfg)
+    cfg.vision_config = None  # Text-only on 24 GB M4 Pro (0 GiB vision)
+    model = Model(cfg)
+    lm = model.language_model
+    a8_blk = int(ckpt.meta.get("a8_block_size") or 128)
+    use_a8 = os.environ.get("NUEMAC_FITQ2_A8", "1").strip() != "0"
+
+    def _find_rec(candidates):
+        for name in candidates:
+            if name in ckpt.tensors:
+                return name
+        return None
+
+    def _swap_linear(parent, attr, candidates):
+        tname = _find_rec(candidates)
+        if tname is None:
+            return False
+        rec = ckpt.tensors[tname]
+        if rec["kind"] in ("packed", "plain8"):
+            setattr(parent, attr, ckpt.build_linear(tname, use_a8=use_a8))
+            return True
+        return False
+
+    # Embedding & LM head
+    emb_name = _find_rec(("tok_embeddings.weight", "language_model.model.embed_tokens.weight"))
+    if emb_name and ckpt.tensors[emb_name]["kind"] in ("int8row", "packedrow", "exact"):
+        lm.model.embed_tokens = FITQ2Embedding(ckpt, emb_name)
+    _swap_linear(lm, "lm_head", ("output.weight", "language_model.lm_head.weight"))
+
+    # Per-layer dense projections + mixed-code MoE SwitchLinear replacement
+    n_experts = int(getattr(cfg.text_config, "n_routed_experts", 512))
+    exact_updates = []
+    for li, layer in enumerate(lm.model.layers):
+        attn = layer.self_attn
+        for attr, m5_key in (
+            ("q_proj", "attention.wq"), ("k_proj", "attention.wk"), ("v_proj", "attention.wv"),
+            ("o_proj", "attention.wo"), ("o_gate_proj", "attention.wo_gate"),
+            ("wq", "attention.wq"), ("wk", "attention.wk"), ("wv", "attention.wv"),
+            ("wo", "attention.wo"), ("wo_gate", "attention.wo_gate"),
+        ):
+            if hasattr(attn, attr):
+                _swap_linear(attn, attr, (f"layers.{li}.{m5_key}.weight", f"language_model.model.layers.{li}.self_attn.{attr}.weight"))
+        if getattr(attn, "indexer", None) is not None:
+            for attr, ikey in (("wq_b", "attention.indexer.wq_b"), ("wk", "attention.indexer.wk")):
+                if hasattr(attn.indexer, attr):
+                    _swap_linear(attn.indexer, attr, (f"layers.{li}.{ikey}.weight",))
+
+        mlp = getattr(layer, "mlp", None)
+        if mlp is None:
+            continue
+        if hasattr(mlp, "switch_mlp"):
+            # Latent MoE dense projections
+            for attr, skey in (
+                ("routed_expert_down_proj", "routed_expert_down_proj"),
+                ("routed_expert_up_proj", "routed_expert_up_proj"),
+            ):
+                if hasattr(mlp, attr):
+                    _swap_linear(mlp, attr, (f"layers.{li}.{skey}.weight",))
+            if hasattr(mlp, "shared_experts"):
+                for attr in ("w1", "w2"):
+                    _swap_linear(mlp.shared_experts, attr, (f"layers.{li}.shared_experts.{attr}.weight",))
+            # Mixed-code routed experts -> FITQ2SwitchLinear (handles 512 or REAP-pruned 288 experts!)
+            for attr in ("w1", "w2"):
+                ex_specs = []
+                rot_in = rot_out = 1
+                sign_in_w = None
+                out_f = in_f = 0
+                ok = True
+                for e in range(n_experts):
+                    tname = f"layers.{li}.experts.{e}.{attr}.weight"
+                    if tname not in ckpt.tensors:
+                        ok = False
+                        break
+                    rec = ckpt.tensors[tname]
+                    if rec["kind"] != "packed":
+                        ok = False
+                        break
+                    out_f, in_f = int(rec["shape"][0]), int(rec["shape"][1])
+                    rot_in = int(rec.get("rot_in", 1))
+                    rot_out = int(rec.get("rot_out", 1))
+                    if sign_in_w is None and rec.get("sign_in"):
+                        sign_in_w = ckpt.read_part_u32(rec["sign_in"], "bits")
+                    ex_specs.append({
+                        "code": rec["code"],
+                        "streams": ckpt.read_part_u32(tname, "streams"),
+                        "s_row": ckpt.read_part_f32(tname, "s_row"),
+                        "unit": float(rec["unit"]),
+                        "out_signs": ckpt.read_part_u32(tname, "out_signs") if "out_signs" in rec.get("parts", {}) else None,
+                    })
+                if ok and ex_specs:
+                    setattr(
+                        mlp.switch_mlp,
+                        attr,
+                        FITQ2SwitchLinear(
+                            num_experts=n_experts,
+                            out_features=out_f,
+                            in_features=in_f,
+                            experts_spec=ex_specs,
+                            rot_in=rot_in,
+                            rot_out=rot_out,
+                            in_sign_words=sign_in_w,
+                            a8_block_size=a8_blk,
+                            use_a8=use_a8,
+                        ),
+                    )
+        else:
+            for attr in ("w1", "w2"):
+                if hasattr(mlp, attr):
+                    _swap_linear(mlp, attr, (f"layers.{li}.ffn.ffn.{attr}.weight",))
+
+    # Load exact tensors (norms, routers, router_biases, wide-residual logits, conv1d, decay)
+    for tname, rec in ckpt.tensors.items():
+        if rec["kind"] == "exact":
+            arr = ckpt.read_exact_mlx(tname)
+            exact_updates.append((tname, arr))
+    if exact_updates:
+        exact_dict = model.sanitize(dict(exact_updates))
+        model.load_weights(list(exact_dict.items()), strict=False)
+
+    mx.eval(lm.parameters())
+    model.eval()
+    processor = load_processor(Path(model_path), trust_remote_code=True)
+    log.info(
+        "mistral5: loaded FITQ 2.0 checkpoint (%d experts/layer, %.2f GiB resident, a8=%s)",
+        n_experts,
+        mx.get_active_memory() / 2**30,
+        use_a8,
+    )
+    return TextModel(lm, model.config, None), Tokenizer(processor, model_path)
+
+
 def load(model_path, options):
-    """Load a Tech Guard / oMLX Mistral 5 Nano checkpoint (`load_vision=False`, optional MTP, oQh trellis)."""
+    """Load a Tech Guard / oMLX Mistral 5 Nano checkpoint (`load_vision=False`, optional MTP, oQh or FITQ 2.0)."""
     check_omlx(options.get("expect_omlx") or TESTED_OMLX)
+    from fitq2_loader import is_fitq2_checkpoint
+
+    if is_fitq2_checkpoint(str(model_path)):
+        return _load_fitq2_mistral5(model_path, options)
     try:
         from omlx.oqh.loading import install_load_hook
 
