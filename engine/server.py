@@ -218,6 +218,25 @@ class Engine:
         # 512 MB of them squeezed macOS into swap or pushed tight wired limits over OOM; 128 MB keeps the reuse that matters.
         mx.set_cache_limit((128 if small else 512) * 2**20)
         self.family = for_model(model_path)
+        self.fitq2_info = None
+        if os.path.isfile(os.path.join(model_path, "fitq_manifest.json")):
+            from fitq2_loader import FITQ2Checkpoint
+            from nuekernels import fitq2 as fitq2_kernels
+
+            verify_hashes = os.environ.get("NUEMAC_FITQ2_VERIFY_HASHES", "1").strip().lower() not in ("0", "false", "off")
+            fq = FITQ2Checkpoint(model_path, verify_hashes=verify_hashes)
+            self.fitq2_info = fq.summary_info()
+            log.info(
+                "FITQ 2.0 Container v%d verified: snapshot=%s shards=%d tensors=%d a8_block=%s weights_sha256=%s metal=%s",
+                self.fitq2_info["version"],
+                self.fitq2_info["snapshot"],
+                self.fitq2_info["shards"],
+                self.fitq2_info["tensors"],
+                self.fitq2_info["a8_block_size"],
+                self.fitq2_info["weights_sha256"][:12],
+                "on" if fitq2_kernels.metal_enabled() else "off",
+            )
+            options = dict(options, fitq2_checkpoint=fq)
         # While a prompt is read, a family may keep a bigger pool of freed buffers between chunks instead of clearing
         # it after each one: on Qwen4-35B-A3B (64 GB Studio) re-allocating each chunk's workspaces cost ~40% of the
         # prompt time. Only with a GPU limit of 20 GiB or more; the pool is counted in the memory plan below.
