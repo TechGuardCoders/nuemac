@@ -16,7 +16,8 @@ HOST="${1:?usage: hkv_canary_stage.sh <ssh-host> <qwen4|mistral5> <slots> <ctx>}
 FAMILY="${2:?qwen4 or mistral5}"
 SLOTS="${3:?target slots, e.g. 16 or 24}"
 CTX="${4:-262144}"
-REFRESH="${5:-4}"
+REFRESH="${5:-}"
+HOT_WINDOW="${6:-}"
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 STAGE_SUB="nuemac-${FAMILY}-hkv"
@@ -26,11 +27,15 @@ case "$FAMILY" in
     LIVE_ENGINE_SUB="nuemac-qwen4-v31"
     LIVE_SERVE_NAME="qwen4-v3-serve.sh"
     VENV_SUB="venv-v3"
+    REFRESH="${REFRESH:-4}"
+    HOT_WINDOW="${HOT_WINDOW:-512}"
     ;;
   mistral5)
     LIVE_ENGINE_SUB="nuemac-mistral5-v31"
     LIVE_SERVE_NAME="mistral5-serve.sh"
     VENV_SUB="venv-v3-088"
+    REFRESH="${REFRESH:-16}"
+    HOT_WINDOW="${HOT_WINDOW:-2048}"
     ;;
   *)
     echo "Unsupported family: $FAMILY (use qwen4 or mistral5)" >&2
@@ -66,7 +71,7 @@ ssh "$HOST" "cd ~/.nuemac/${STAGE_SUB} && ~/.nuemac/${VENV_SUB}/bin/python -m un
 
 echo "[4/4] Backing up live serve script & generating opt-in canary serve script..."
 TS="$(date -u +%Y%m%d-%H%M%S)"
-ssh "$HOST" bash -s "$LIVE_SERVE_NAME" "$LIVE_ENGINE_SUB" "$STAGE_SUB" "$FAMILY" "$SLOTS" "$CTX" "$REFRESH" "$TS" <<'EOF'
+ssh "$HOST" bash -s "$LIVE_SERVE_NAME" "$LIVE_ENGINE_SUB" "$STAGE_SUB" "$FAMILY" "$SLOTS" "$CTX" "$REFRESH" "$HOT_WINDOW" "$TS" <<'EOF'
 set -euo pipefail
 LIVE_SERVE="$HOME/.nuemac/$1"
 LIVE_SUB="$2"
@@ -75,7 +80,8 @@ FAMILY="$4"
 SLOTS="$5"
 CTX="$6"
 REFRESH="$7"
-TS="$8"
+HOT_WINDOW="$8"
+TS="$9"
 
 if [ ! -f "$LIVE_SERVE" ]; then
   echo "ERROR: live serve script not found at $LIVE_SERVE" >&2
@@ -88,12 +94,12 @@ cp -p "$LIVE_SERVE" "$BAK"
 CANARY="$HOME/.nuemac/${FAMILY}-hkv-canary-serve.sh"
 cp -p "$LIVE_SERVE" "$CANARY"
 
-python3 - "$CANARY" "$LIVE_SUB" "$STAGE_SUB" "$FAMILY" "$SLOTS" "$CTX" "$REFRESH" <<'PY'
+python3 - "$CANARY" "$LIVE_SUB" "$STAGE_SUB" "$FAMILY" "$SLOTS" "$CTX" "$REFRESH" "$HOT_WINDOW" <<'PY'
 import re, sys
 from pathlib import Path
 
 p = Path(sys.argv[1])
-live_sub, stage_sub, family, slots, ctx, refresh = sys.argv[2:]
+live_sub, stage_sub, family, slots, ctx, refresh, hot_window = sys.argv[2:]
 txt = p.read_text(encoding="utf-8")
 txt = txt.replace(live_sub, stage_sub)
 txt = re.sub(r"--slots\s+\d+", f"--slots {slots}", txt)
@@ -104,7 +110,7 @@ txt = re.sub(r"--peer-cache-url\s+\"[^\"]+\"\s*\\\\?\n?", "", txt)
 env_block = (
     f"export NUEMAC_HKV_L4=1\n"
     f"export NUEMAC_HKV_DIR=\"$HOME/.nuemac/hkv-l4-{family}\"\n"
-    f"export NUEMAC_HKV_HOT_WINDOW=512\n"
+    f"export NUEMAC_HKV_HOT_WINDOW={hot_window}\n"
     f"export NUEMAC_HKV_REFRESH_INTERVAL={refresh}\n"
 )
 txt = txt.replace("set -euo pipefail\n", "set -euo pipefail\n" + env_block, 1)

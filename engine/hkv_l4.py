@@ -1316,6 +1316,22 @@ if _HAS_MLX:
             if kv_len <= int(indexer.token_budget):
                 if cache.hot_k is not None and cache.hot_start == 0 and int(cache.hot_k.shape[2]) == kv_len:
                     k_all, v_all = cache.hot_k, cache.hot_v
+                elif S <= 4:
+                    # Cache pre-hot blocks in _dec_k/_dec_v so 513..token_budget decode never re-reads NVMe every step
+                    if cache._dec_k is None or (kv_len - 1 - cache._dec_max_pos) > cache.hot_window:
+                        n_pre_blks = min(offset // r, cache.n_blocks)
+                        blks_pre = np.arange(n_pre_blks, dtype=np.int32)
+                        k_pg, v_pg = cache.read_kv_blocks_mx(blks_pre)
+                        cache._dec_k = mx.contiguous(k_pg)
+                        cache._dec_v = mx.contiguous(v_pg)
+                        cache._dec_max_pos = n_pre_blks * r - 1
+                        cache._dec_age = 0
+                    n_new_since = kv_len - 1 - cache._dec_max_pos
+                    if n_new_since > 0 and cache.hot_k is not None:
+                        k_all = mx.concatenate([cache._dec_k, cache.hot_k[:, :, -n_new_since:, :]], axis=2)
+                        v_all = mx.concatenate([cache._dec_v, cache.hot_v[:, :, -n_new_since:, :]], axis=2)
+                    else:
+                        k_all, v_all = cache._dec_k, cache._dec_v
                 else:
                     blks_all = np.arange(cache.n_blocks, dtype=np.int32)
                     k_all, v_all = cache.read_kv_blocks_mx(blks_all)
@@ -1649,6 +1665,22 @@ if _HAS_MLX:
             if kv_len <= topk:
                 if cache.hot_k is not None and cache.hot_start == 0 and int(cache.hot_k.shape[2]) == kv_len:
                     k_all, v_all = cache.hot_k, cache.hot_v
+                elif S <= 4:
+                    # Cache pre-hot blocks in _dec_k/_dec_v so prompts <= topk never re-read NVMe every decode step
+                    if cache._dec_k is None or (kv_len - 1 - cache._dec_max_pos) > cache.hot_window:
+                        n_pre = min(offset, cache.n_blocks)
+                        blks_pre = np.arange(n_pre, dtype=np.int32)
+                        k_pg, v_pg = cache.read_kv_blocks_mx(blks_pre)
+                        cache._dec_k = mx.contiguous(k_pg)
+                        cache._dec_v = mx.contiguous(v_pg)
+                        cache._dec_max_pos = n_pre - 1
+                        cache._dec_age = 0
+                    n_new = kv_len - 1 - cache._dec_max_pos
+                    if n_new > 0 and cache.hot_k is not None:
+                        k_all = mx.concatenate([cache._dec_k, cache.hot_k[:, :, -n_new:, :]], axis=2)
+                        v_all = mx.concatenate([cache._dec_v, cache.hot_v[:, :, -n_new:, :]], axis=2)
+                    else:
+                        k_all, v_all = cache._dec_k, cache._dec_v
                 else:
                     blks_all = np.arange(cache.n_blocks, dtype=np.int32)
                     k_all, v_all = cache.read_kv_blocks_mx(blks_all)

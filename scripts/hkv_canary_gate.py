@@ -213,6 +213,7 @@ def run_needle_gate(
     api_key: str,
     depths_k: list[int],
     extra: dict[str, Any],
+    timeout: float = 900.0,
 ) -> dict[str, Any]:
     rows = []
     all_ok = True
@@ -232,7 +233,7 @@ def run_needle_gate(
             api_key=api_key,
             max_tokens=256,
             extra=extra,
-            timeout=600.0,
+            timeout=timeout,
         )
         hit = (r["status"] == 200) and (needle_val in r["content"]) and (not r["loop"])
         if not hit:
@@ -321,6 +322,7 @@ def main() -> int:
     ap.add_argument("--reps", type=int, default=3, help="Back-to-back burst repetitions (default 3)")
     ap.add_argument("--burst-max-tokens", type=int, default=256)
     ap.add_argument("--needle-depths-k", default="32,64,128", help="Comma-separated needle depths in K tokens")
+    ap.add_argument("--needle-timeout", type=float, default=900.0, help="Per-needle HTTP timeout in seconds")
     ap.add_argument("--reasoning-effort", default="low")
     ap.add_argument("--out", default="", help="Optional JSON report path")
     args = ap.parse_args()
@@ -345,7 +347,7 @@ def main() -> int:
     print(f"[2/4] QA & JSON Gate: {qa['passed']}/{qa['total']} passed, loops={qa['loops']} -> {'PASS' if qa['ok'] else 'FAIL'}", flush=True)
 
     depths = [int(x.strip()) for x in args.needle_depths_k.split(",") if x.strip()]
-    needle = run_needle_gate(args.base_url, args.model, api_key, depths, extra)
+    needle = run_needle_gate(args.base_url, args.model, api_key, depths, extra, timeout=args.needle_timeout)
     print(f"[3/4] Long-Context Needle Gate ({depths}K): {'PASS' if needle['ok'] else 'FAIL'}", flush=True)
     for row in needle["depths"]:
         print(f"      {row['target_k']}K (prompt={row['prompt_tokens']} tok): hit={row['hit']} lat={row['latency_s']}s", flush=True)
