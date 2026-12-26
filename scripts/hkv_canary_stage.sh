@@ -44,7 +44,12 @@ ssh "$HOST" "mkdir -p ~/.nuemac/${STAGE_SUB} && rsync -a --delete ~/.nuemac/${LI
 echo "[2/4] Overlaying verified feat/hkv-nvme-l4 files onto ${HOST}:~/.nuemac/${STAGE_SUB}..."
 scp -q \
   "${REPO_DIR}/engine/hkv_l4.py" \
-  "${HOST}:~/.nuemac/${STAGE_SUB}/engine/hkv_l4.py"
+  "${REPO_DIR}/engine/fitq2_loader.py" \
+  "${HOST}:~/.nuemac/${STAGE_SUB}/engine/"
+ssh "$HOST" "mkdir -p ~/.nuemac/${STAGE_SUB}/engine/nuekernels"
+scp -q \
+  "${REPO_DIR}/engine/nuekernels/fitq2.py" \
+  "${HOST}:~/.nuemac/${STAGE_SUB}/engine/nuekernels/fitq2.py"
 scp -q \
   "${REPO_DIR}/engine/families/qwen4/__init__.py" \
   "${HOST}:~/.nuemac/${STAGE_SUB}/engine/families/qwen4/__init__.py"
