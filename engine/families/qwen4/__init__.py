@@ -57,12 +57,13 @@ class TextModel:
     them through. model(x, cache=cache) returns logits for every row (draft verification).
     """
 
-    def __init__(self, lm, config, owner=None, kv_bits=16, dflash2=None):
+    def __init__(self, lm, config, owner=None, kv_bits=16, dflash2=None, hkv_cfg=None):
         self.lm = lm
         self.config = config
         self.owner = owner      # the outer model carries the MTP head; lm only holds a weak reference to it
         self.kv_bits = kv_bits  # 8: the attention layers' K/V is stored 8-bit (q8kv.py)
         self.dflash2 = dflash2  # DFlash2DraftModel when loaded
+        self.hkv_cfg = hkv_cfg  # Opt-in HorizonKV NVMe Direct-I/O L4 config (NUEMAC_HKV_L4=1)
 
     def model(self, ids, cache, input_embeddings=None, need_logits=True):
         if ids is None and input_embeddings is None:
@@ -266,8 +267,19 @@ def load(model_path, options):
         from . import ple_fast
 
         ple_fast.install()
+    from hkv_l4 import HKVConfig, patch_qwen4_hkv
+
+    hkv_cfg = HKVConfig.from_env(default_subdir="nuemac-hkv-qwen4")
     kv_bits = int(options.get("kv_bits") or KV_BITS)
-    if kv_bits in (4, 8):
+    if hkv_cfg.enabled:
+        patch_qwen4_hkv(lm.model)
+        log.info(
+            "qwen4: HKV NVMe Direct-I/O L4 ENABLED (dir=%s, hot_window=%d, refresh_interval=%d)",
+            hkv_cfg.disk_dir or "ram-fallback",
+            hkv_cfg.hot_window,
+            hkv_cfg.refresh_interval,
+        )
+    elif kv_bits in (4, 8):
         # Compact K8V8 (kv_bits=8) or K8V4 (kv_bits=4: 8-bit K + 4-bit V) with compacted rolling-tail indexer
         # and zero-copy shared-prefix pool (see q8kv.py)
         from . import q8kv
@@ -294,8 +306,17 @@ def load(model_path, options):
 
         draft_model = DFlash2DraftModel(str(cand_path), lm)
 
-    return (TextModel(lm, model.config, model if mtp is not None else None, kv_bits, dflash2=draft_model),
-            Tokenizer(processor, model_path))
+    return (
+        TextModel(
+            lm,
+            model.config,
+            model if mtp is not None else None,
+            kv_bits,
+            dflash2=draft_model,
+            hkv_cfg=hkv_cfg if hkv_cfg.enabled else None,
+        ),
+        Tokenizer(processor, model_path),
+    )
 
 
 class MTPDrafter:
@@ -421,7 +442,8 @@ class DecodeBatch:
                         arrs.append(v)
                     elif isinstance(v, (tuple, list)):
                         arrs.extend(a for a in v if isinstance(a, mx.array))
-                for attr in ("_tail_k", "_tail_p", "_pooled_index_keys", "_ix_tail_k", "_ix_tail_p", "_ix_bank"):
+                for attr in ("_tail_k", "_tail_p", "_pooled_index_keys", "_ix_tail_k", "_ix_tail_p", "_ix_bank",
+                             "hot_k", "hot_v", "kv_tail_k", "kv_tail_v", "idx_tail", "_dec_k", "_dec_v"):
                     v = getattr(c, attr, None)
                     if isinstance(v, mx.array):
                         arrs.append(v)
@@ -489,10 +511,35 @@ def mtp_drafter(model, depth=1):
 
 def make_cache(model, ctx):
     """One cache per layer from the model itself: ArraysCache (conv + recurrent state, plus the n-gram window on
-    PLE layers) for linear layers, QSAKVCache (K/V + indexer keys) for full-attention layers. `ctx` is advisory:
-    the QSA caches grow as keys arrive. Their sparse-attention indexer is sized for `ctx` keys up front (as oMLX's
-    scheduler does before a prefill), so it isn't regrown by doubling while a prompt is read."""
+    PLE layers) for linear layers, QSAKVCache (or HKVQwen4LayerCache when NUEMAC_HKV_L4=1) for full-attention layers."""
     cache = model.lm.make_cache()
+    hkv_cfg = getattr(model, "hkv_cfg", None)
+    if hkv_cfg is not None and hkv_cfg.enabled:
+        from hkv_l4 import HKVQwen4LayerCache, make_slot_disk_dir
+
+        text = getattr(model.config, "text_config", model.config)
+        slot_dir = make_slot_disk_dir(hkv_cfg, prefix="qwen4")
+        out = []
+        for li, c in enumerate(cache):
+            if _is_kv(c):
+                dp = (slot_dir / f"L{li:02d}") if slot_dir is not None else None
+                out.append(
+                    HKVQwen4LayerCache(
+                        n_kv_heads=int(getattr(text, "num_key_value_heads", 2)),
+                        head_dim=int(getattr(text, "head_dim", 256)),
+                        idx_dim=int(getattr(text, "indexer_head_dim", 128)),
+                        compress_ratio=int(getattr(text, "indexer_compress_ratio", 4)),
+                        disk_path=dp,
+                        hot_window=hkv_cfg.hot_window,
+                        refresh_interval=hkv_cfg.refresh_interval,
+                        max_fetch_blocks=hkv_cfg.max_fetch_blocks,
+                        chunk_blocks=hkv_cfg.chunk_blocks,
+                        io_workers=hkv_cfg.io_workers,
+                    )
+                )
+            else:
+                out.append(c)
+        return out
     if getattr(model, "kv_bits", 16) in (4, 8):
         from . import q8kv
 
@@ -524,7 +571,7 @@ def snapshot(cache):
 def restore(cache, state):
     for c, s in zip(cache, state):
         if _is_kv(c):
-            if hasattr(c, "restore_indexer_snapshot") and isinstance(s, tuple):
+            if hasattr(c, "restore_indexer_snapshot") and isinstance(s, (tuple, dict)):
                 c.restore_indexer_snapshot(s)
             elif c.offset > s:
                 c.trim(c.offset - s)
@@ -543,10 +590,21 @@ def tag_shared_prefix(cache, key_hash, prefix_len):
 def clone_cache(model, src_cache, max_len, *, shared_pid=None):
     """Deep-copy a single-sequence Qwen4 cache (Q8Cache + GDN/PLE ArraysCache) into a fresh cache
     reserved to `max_len`. Preserves compacted rolling-tail indexer & tags shared_pid for batch dedup."""
+    from hkv_l4 import HKVQwen4LayerCache
+
     dst = make_cache(model, max_len)
     eval_list = []
-    for s, d in zip(src_cache, dst):
-        if _is_kv(s):
+    for li, (s, d) in enumerate(zip(src_cache, dst)):
+        if isinstance(s, HKVQwen4LayerCache):
+            cloned = s.clone()
+            if isinstance(d, HKVQwen4LayerCache):
+                d.close()
+            dst[li] = cloned
+            for attr in ("hot_k", "hot_v", "kv_tail_k", "kv_tail_v", "idx_tail"):
+                v = getattr(cloned, attr, None)
+                if isinstance(v, mx.array):
+                    eval_list.append(v)
+        elif _is_kv(s):
             n = int(s.offset)
             if n > 0 and s.keys is not None:
                 if isinstance(s.keys, tuple):
@@ -750,6 +808,12 @@ def cache_bytes(model, max_len):
         state = (n_layers - n_full) * text.linear_num_value_heads * text.linear_key_head_dim * text.linear_value_head_dim * 4
     except AttributeError:
         state = 64 * 2**20
+    hkv_cfg = getattr(model, "hkv_cfg", None)
+    if hkv_cfg is not None and hkv_cfg.enabled:
+        k_elems = text.num_key_value_heads * text.head_dim
+        # O(1) GPU working set: hot_window + 2048 cached decode tokens (bf16 K+V) per full-attn layer
+        hkv_gpu = n_full * (hkv_cfg.hot_window + 2048) * 2 * k_elems * 2
+        return int(hkv_gpu) + state
     return int((kv + ix) * max_len) + state
 
 

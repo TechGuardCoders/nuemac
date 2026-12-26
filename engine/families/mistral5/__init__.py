@@ -43,12 +43,13 @@ def check_omlx(expect):
 class TextModel:
     """Nuemac engine adapter over `omlx.patches.mistral_large5.language.LanguageModel`."""
 
-    def __init__(self, lm, config, owner=None):
+    def __init__(self, lm, config, owner=None, hkv_cfg=None):
         self.lm = lm
         self.config = config
         self.owner = owner
         self.kv_bits = 16
         self.dflash2 = None
+        self.hkv_cfg = hkv_cfg
 
     def model(self, ids, cache, input_embeddings=None, need_logits=True):
         if ids is None and input_embeddings is None:
@@ -257,15 +258,21 @@ def _load_fitq2_mistral5(model_path, options):
                 for attr in ("w1", "w2"):
                     _swap_linear(mlp.shared_experts, attr, (f"layers.{li}.shared_experts.{attr}.weight",))
             # Mixed-code routed experts -> FITQ2SwitchLinear (handles 512 or REAP-pruned 288 experts!)
-            for attr in ("w1", "w2"):
+            # Accept both Mistral-5 (`w1`/`w2`) and generic FITQ (`gate_up`/`down`) expert tensor naming.
+            for attr, alt_attr in (("w1", "gate_up"), ("w2", "down")):
                 ex_specs = []
                 rot_in = rot_out = 1
                 sign_in_w = None
                 out_f = in_f = 0
                 ok = True
                 for e in range(n_experts):
-                    tname = f"layers.{li}.experts.{e}.{attr}.weight"
-                    if tname not in ckpt.tensors:
+                    tname = _find_rec((
+                        f"layers.{li}.experts.{e}.{attr}.weight",
+                        f"layers.{li}.experts.{e}.{alt_attr}.weight",
+                        f"layers.{li}.feed_forward.experts.{e}.{attr}.weight",
+                        f"layers.{li}.feed_forward.experts.{e}.{alt_attr}.weight",
+                    ))
+                    if tname is None:
                         ok = False
                         break
                     rec = ckpt.tensors[tname]
@@ -314,6 +321,17 @@ def _load_fitq2_mistral5(model_path, options):
         exact_dict = model.sanitize(dict(exact_updates))
         model.load_weights(list(exact_dict.items()), strict=False)
 
+    from hkv_l4 import HKVConfig, patch_mistral5_hkv
+
+    hkv_cfg = HKVConfig.from_env(default_subdir="nuemac-hkv-mistral5")
+    if hkv_cfg.enabled:
+        patch_mistral5_hkv(lm.model)
+        log.info(
+            "mistral5: HKV NVMe Direct-I/O L4 ENABLED on FITQ 2.0 (dir=%s, hot_window=%d, refresh_interval=%d)",
+            hkv_cfg.disk_dir or "ram-fallback",
+            hkv_cfg.hot_window,
+            hkv_cfg.refresh_interval,
+        )
     mx.eval(lm.parameters())
     model.eval()
     processor = load_processor(Path(model_path), trust_remote_code=True)
@@ -323,7 +341,7 @@ def _load_fitq2_mistral5(model_path, options):
         mx.get_active_memory() / 2**30,
         use_a8,
     )
-    return TextModel(lm, model.config, None), Tokenizer(processor, model_path)
+    return TextModel(lm, model.config, None, hkv_cfg=hkv_cfg if hkv_cfg.enabled else None), Tokenizer(processor, model_path)
 
 
 def load(model_path, options):
@@ -366,6 +384,17 @@ def load(model_path, options):
     from .kernels import install_nuemac_fast_kernels
 
     install_nuemac_fast_kernels(lm, head_bits=int(options.get("head_bits", 8)))
+    from hkv_l4 import HKVConfig, patch_mistral5_hkv
+
+    hkv_cfg = HKVConfig.from_env(default_subdir="nuemac-hkv-mistral5")
+    if hkv_cfg.enabled:
+        patch_mistral5_hkv(lm.model)
+        log.info(
+            "mistral5: HKV NVMe Direct-I/O L4 ENABLED (dir=%s, hot_window=%d, refresh_interval=%d)",
+            hkv_cfg.disk_dir or "ram-fallback",
+            hkv_cfg.hot_window,
+            hkv_cfg.refresh_interval,
+        )
     mx.eval(lm.parameters())
     n_layers = len(lm.model.layers)
     n_lin = sum(1 for l in lm.model.layers if getattr(l, "is_linear_attention", False))
@@ -378,7 +407,10 @@ def load(model_path, options):
         has_mtp,
         mx.get_active_memory() / 2**30,
     )
-    return TextModel(lm, model.config, model if has_mtp else None), Tokenizer(processor, model_path)
+    return (
+        TextModel(lm, model.config, model if has_mtp else None, hkv_cfg=hkv_cfg if hkv_cfg.enabled else None),
+        Tokenizer(processor, model_path),
+    )
 
 
 def _detach_arr(a):
@@ -392,7 +424,40 @@ def _detach_arr(a):
 
 def make_cache(model, max_len):
     del max_len
-    return model.lm.make_cache()
+    cache = model.lm.make_cache()
+    hkv_cfg = getattr(model, "hkv_cfg", None)
+    if hkv_cfg is not None and hkv_cfg.enabled:
+        from hkv_l4 import HKVMistral5DSALayerCache, make_slot_disk_dir
+
+        tc = getattr(model.config, "text_config", model.config)
+        n_kv = int(getattr(tc, "num_key_value_heads", getattr(tc, "n_kv_heads", 1)) or 1)
+        hdim = int(getattr(tc, "head_dim", 256) or 256)
+        vdim = int(getattr(tc, "v_head_dim", hdim) or hdim)
+        idim = int(getattr(tc, "index_head_dim", 128) or 128)
+        slot_dir = make_slot_disk_dir(hkv_cfg, prefix="mistral5")
+        out = []
+        for li, c in enumerate(cache):
+            if hasattr(c, "caches") or hasattr(c, "keys"):
+                dp = (slot_dir / f"L{li:02d}") if slot_dir is not None else None
+                out.append(
+                    HKVMistral5DSALayerCache(
+                        n_kv_heads=n_kv,
+                        head_dim=hdim,
+                        v_head_dim=vdim,
+                        idx_dim=idim,
+                        compress_ratio=1,
+                        disk_path=dp,
+                        hot_window=hkv_cfg.hot_window,
+                        refresh_interval=hkv_cfg.refresh_interval,
+                        max_fetch_blocks=max(hkv_cfg.max_fetch_blocks, 4096),
+                        chunk_blocks=hkv_cfg.chunk_blocks,
+                        io_workers=hkv_cfg.io_workers,
+                    )
+                )
+            else:
+                out.append(c)
+        return out
+    return cache
 
 
 def fit_cache(cache, max_len):
@@ -401,9 +466,13 @@ def fit_cache(cache, max_len):
 
 def snapshot(cache):
     """Cheap prompt-end state for restore(); GDP ArraysCache states are detached copies."""
+    from hkv_l4 import HKVMistral5DSALayerCache
+
     snap = []
     for c in cache:
-        if hasattr(c, "caches"):  # CacheList(main_kv, indexer_kv)
+        if isinstance(c, HKVMistral5DSALayerCache):
+            snap.append(("hkv", c.snapshot_state()))
+        elif hasattr(c, "caches"):  # CacheList(main_kv, indexer_kv)
             snap.append(("list", [int(sub.offset) for sub in c.caches]))
         elif hasattr(c, "keys"):  # KVCache
             snap.append(("kv", int(c.offset)))
@@ -414,7 +483,9 @@ def snapshot(cache):
 
 def restore(cache, state):
     for c, (kind, val) in zip(cache, state):
-        if kind == "list":
+        if kind == "hkv":
+            c.restore_state(val)
+        elif kind == "list":
             for sub, off in zip(c.caches, val):
                 delta = int(sub.offset) - off
                 if delta > 0:
@@ -430,12 +501,20 @@ def restore(cache, state):
 def clone_cache(model, cache, max_len=None, **kwargs):
     """Independent deep copy of a single-sequence Mistral 5 cache (zero Metal buffer aliasing)."""
     del model, max_len, kwargs
+    from hkv_l4 import HKVMistral5DSALayerCache
     from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 
     out = []
     evals = []
     for c in cache:
-        if hasattr(c, "caches"):
+        if isinstance(c, HKVMistral5DSALayerCache):
+            cloned = c.clone()
+            for attr in ("hot_k", "hot_v", "kv_tail_k", "kv_tail_v", "idx_tail"):
+                v = getattr(cloned, attr, None)
+                if isinstance(v, mx.array):
+                    evals.append(v)
+            out.append(cloned)
+        elif hasattr(c, "caches"):
             subs = []
             for sub in c.caches:
                 d = KVCache()
@@ -551,8 +630,17 @@ def cache_bytes(model, max_len):
     kv, ix = _per_token(model)
     layers = model.lm.model.layers
     n_lin = sum(1 for l in layers if getattr(l, "is_linear_attention", False))
+    n_dsa = sum(1 for l in layers if getattr(l, "has_indexer", False))
     # 32 GDP layers: 24 heads * 128 * 64 * 4B fp32 state (~0.75 MiB/layer) + conv1d
     gdp_fixed = n_lin * (24 * 128 * 64 * 4 + 32 * 1024)
+    hkv_cfg = getattr(model, "hkv_cfg", None)
+    if hkv_cfg is not None and hkv_cfg.enabled:
+        tc = getattr(model.config, "text_config", model.config)
+        n_kv = int(getattr(tc, "num_key_value_heads", getattr(tc, "n_kv_heads", 1)) or 1)
+        hdim = int(getattr(tc, "head_dim", 256) or 256)
+        # O(1) GPU working set: hot_window + 2048 cached decode tokens (bf16 K+V) per DSA layer
+        hkv_gpu = n_dsa * (hkv_cfg.hot_window + 2048) * 2 * n_kv * hdim * 2
+        return int(hkv_gpu) + gdp_fixed
     return int((kv + ix) * max_len) + gdp_fixed
 
 
@@ -687,6 +775,11 @@ class DecodeBatch:
                         arrs.append(v)
             elif hasattr(c, "cache") and isinstance(c.cache, list):
                 arrs.extend(a for a in c.cache if isinstance(a, mx.array))
+            else:
+                for attr in ("hot_k", "hot_v", "kv_tail_k", "kv_tail_v", "idx_tail", "_dec_k", "_dec_v"):
+                    v = getattr(c, attr, None)
+                    if isinstance(v, mx.array):
+                        arrs.append(v)
         return arrs
 
     def release(self, r):
