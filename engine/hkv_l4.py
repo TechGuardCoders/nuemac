@@ -842,15 +842,17 @@ class _HKVLayerBase:
             else:
                 self.kv_tail_k = self.kv_tail_v = self.idx_tail = self.idx_pos_tail = None
             self.store.trim_blocks(new_blks)
-        elif rem == 0:
-            self.kv_tail_k = self.kv_tail_v = self.idx_tail = self.idx_pos_tail = None
         elif self.kv_tail_k is not None:
-            self.kv_tail_k = _detach_mx(self.kv_tail_k[:, :, :rem, :])
-            self.kv_tail_v = _detach_mx(self.kv_tail_v[:, :, :rem, :])
-            if self.idx_tail is not None:
-                self.idx_tail = _detach_mx(self.idx_tail[:, :rem, :])
-            if self.idx_pos_tail is not None:
-                self.idx_pos_tail = _detach_mx(self.idx_pos_tail[..., :rem])
+            keep_tail = new_off - self.n_blocks * self.r
+            if keep_tail <= 0:
+                self.kv_tail_k = self.kv_tail_v = self.idx_tail = self.idx_pos_tail = None
+            else:
+                self.kv_tail_k = _detach_mx(self.kv_tail_k[:, :, :keep_tail, :])
+                self.kv_tail_v = _detach_mx(self.kv_tail_v[:, :, :keep_tail, :])
+                if self.idx_tail is not None:
+                    self.idx_tail = _detach_mx(self.idx_tail[:, :keep_tail, :])
+                if self.idx_pos_tail is not None:
+                    self.idx_pos_tail = _detach_mx(self.idx_pos_tail[..., :keep_tail])
 
         # Trim hot window
         if self.hot_k is not None:
@@ -949,7 +951,9 @@ class _HKVLayerBase:
             self.hot_k = mx.contiguous(comb_k)
             self.hot_v = mx.contiguous(comb_v)
             self.hot_start = new_offset - tot
-        mx.eval(self.hot_k, self.hot_v)
+        # Do NOT call mx.eval() here! Calling mx.eval() inside every attention layer forces
+        # 8-10 synchronous CPU<->GPU Metal flushes per token (~4x decode slowdown). Keeping
+        # hot_k/hot_v lazy lets MLX pipeline all 40/72 layers in a single async command buffer.
 
     def clone(self, new_disk_path: Optional[Path] = None) -> "_HKVLayerBase":
         """Deep, independent clone (isolated NVMe FDs + detached MLX tensors)."""
@@ -1252,8 +1256,12 @@ if _HAS_MLX:
                 all_pos_tail = mx.concatenate([tp, np_], axis=-1)
 
             l_tot = int(all_raw_idx.shape[1])
-            n_new_blks = l_tot // r
-            rem = l_tot % r
+            # Spill to NVMe in >= 32-block (128-token) batches during decode so 127/128 decode tokens
+            # execute with ZERO per-layer mx.eval() GPU sync stalls! Always spill full blocks during prefill (S > 4).
+            min_flush_blks = 1 if S > 4 else max(1, min(32, cache.hot_window // (2 * r)))
+            n_avail_blks = l_tot // r
+            n_new_blks = n_avail_blks if n_avail_blks >= min_flush_blks else 0
+            rem = l_tot - n_new_blks * r
 
             if n_new_blks > 0:
                 n_fl = n_new_blks * r
@@ -1557,7 +1565,19 @@ if _HAS_MLX:
                 k_idx = mx.zeros((1, S, cache.idx_dim), dtype=keys.dtype)
                 topk = 2048
 
-            cache.append_blocks_mx(keys, values, k_idx)
+            # Spill to NVMe in >= 128-token batches during decode (zero per-layer mx.eval() stalls!)
+            all_k_tail = keys if cache.kv_tail_k is None else mx.concatenate([cache.kv_tail_k, keys], axis=2)
+            all_v_tail = values if cache.kv_tail_v is None else mx.concatenate([cache.kv_tail_v, values], axis=2)
+            all_idx_tail = k_idx if cache.idx_tail is None else mx.concatenate([cache.idx_tail, k_idx], axis=1)
+            l_tot = int(all_idx_tail.shape[1])
+            min_flush = 1 if S > 4 else max(1, min(128, cache.hot_window // 2))
+            if l_tot >= min_flush:
+                cache.append_blocks_mx(all_k_tail, all_v_tail, all_idx_tail)
+                cache.kv_tail_k = cache.kv_tail_v = cache.idx_tail = None
+            else:
+                cache.kv_tail_k = all_k_tail
+                cache.kv_tail_v = all_v_tail
+                cache.idx_tail = all_idx_tail
             kv_len = offset + S
             cache.update_hot_mx(keys, values, kv_len)
             cache.offset = kv_len
@@ -1569,6 +1589,9 @@ if _HAS_MLX:
                 else:
                     blks_all = np.arange(cache.n_blocks, dtype=np.int32)
                     k_all, v_all = cache.read_kv_blocks_mx(blks_all)
+                    if cache.kv_tail_k is not None:
+                        k_all = mx.concatenate([k_all, cache.kv_tail_k], axis=2)
+                        v_all = mx.concatenate([v_all, cache.kv_tail_v], axis=2)
                 out = mx.fast.scaled_dot_product_attention(
                     queries, k_all, v_all, scale=attn.scale, mask="causal" if S > 1 else None
                 )

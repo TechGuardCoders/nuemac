@@ -156,7 +156,7 @@ def run_qa_gate(base_url: str, model: str, api_key: str, extra: dict[str, Any]) 
             model,
             [{"role": "user", "content": prompt}],
             api_key=api_key,
-            max_tokens=384,
+            max_tokens=1024,
             extra=extra,
         )
         ok = (r["status"] == 200) and (not r["loop"]) and check(r["content"])
