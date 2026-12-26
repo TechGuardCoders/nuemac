@@ -671,8 +671,10 @@ def _select_qwen4_decode_blocks(
 
 def _detach_mx(a: Any) -> Any:
     """Detach a 1-row MLX array via `mx.take` so it never aliases a parent B-lane Metal buffer."""
-    if not _HAS_MLX or a is None:
+    if a is None:
         return None
+    if not _HAS_MLX:
+        return np.ascontiguousarray(a) if isinstance(a, np.ndarray) else a
     if isinstance(a, mx.array) and a.ndim >= 1 and a.shape[0] == 1 and a.size > 0:
         return mx.take(a, mx.array([0], dtype=mx.int32), axis=0)
     return mx.contiguous(a) if isinstance(a, mx.array) else a
@@ -823,12 +825,20 @@ class _HKVLayerBase:
             self.invalidate_decode_working_set()
 
         if new_blks < self.n_blocks:
-            # Recover any remaining partial block tokens before truncating NVMe blocks
+            # Recover any remaining partial block tokens BEFORE truncating NVMe blocks so
+            # invariant `n_blocks * r + len(kv_tail) == len(idx_tail) + n_blocks * r == offset` ALWAYS holds!
             if rem > 0:
                 k_blk, v_blk = self.read_kv_blocks_mx(np.array([new_blks], dtype=np.int32))
                 self.kv_tail_k = _detach_mx(k_blk[:, :, :rem, :])
                 self.kv_tail_v = _detach_mx(v_blk[:, :, :rem, :])
-                self.idx_tail = self.idx_pos_tail = None
+                idx_rec = self.store.read_idx_range(new_blks, new_blks + 1)["bk"]  # (1, Di) fp16
+                if _HAS_MLX:
+                    bk_rep = mx.broadcast_to(mx.array(idx_rec, dtype=self.dtype)[None, :, :], (1, rem, self.idx_dim))
+                    self.idx_tail = mx.contiguous(bk_rep)
+                    self.idx_pos_tail = mx.arange(new_blks * self.r, new_blks * self.r + rem, dtype=mx.int32)[None, :]
+                else:
+                    self.idx_tail = np.broadcast_to(idx_rec[None, :, :], (1, rem, self.idx_dim)).copy()
+                    self.idx_pos_tail = np.arange(new_blks * self.r, new_blks * self.r + rem, dtype=np.int32)[None, :]
             else:
                 self.kv_tail_k = self.kv_tail_v = self.idx_tail = self.idx_pos_tail = None
             self.store.trim_blocks(new_blks)
@@ -1313,8 +1323,8 @@ if _HAS_MLX:
                     q_i = _rot_q_idx()
                     # Score query token 0 (the committed decode step) for block selection
                     ids, best = self._score_indexer_streaming_mx(indexer, q_i[:, :, :1, :], cache, offset, S=1)
-                    # Only include blocks strictly before `offset` in cached `_dec_k` so current S tokens come from `hot_k`
-                    n_pre_blks = offset // r
+                    # Only include blocks strictly before `offset` (and <= cache.n_blocks) so current S tokens come from `hot_k`
+                    n_pre_blks = min(offset // r, cache.n_blocks)
                     u_blks = _select_qwen4_decode_blocks(
                         np.asarray(ids[0, 0], dtype=np.int32),
                         np.asarray(best[0, 0], dtype=np.float32),
@@ -1577,18 +1587,21 @@ if _HAS_MLX:
                         topk_out = ids
                         ids_np = np.asarray(ids[0, 0], dtype=np.int32)
                         best_np = np.asarray(best[0, 0], dtype=np.float32)
-                        picked = ids_np[np.isfinite(best_np) & (ids_np >= 0) & (ids_np < offset)]
+                        n_pre = min(offset, cache.n_blocks)
+                        picked = ids_np[np.isfinite(best_np) & (ids_np >= 0) & (ids_np < n_pre)]
                     elif shared_topk_idx is not None:
+                        n_pre = min(offset, cache.n_blocks)
                         ids_np = np.asarray(shared_topk_idx[0, 0], dtype=np.int32)
-                        picked = ids_np[(ids_np >= 0) & (ids_np < offset)]
+                        picked = ids_np[(ids_np >= 0) & (ids_np < n_pre)]
                     else:
-                        picked = np.arange(max(0, offset - topk), offset, dtype=np.int32)
-                    loc = np.arange(max(0, offset - 64), offset, dtype=np.int32)
+                        n_pre = min(offset, cache.n_blocks)
+                        picked = np.arange(max(0, n_pre - topk), n_pre, dtype=np.int32)
+                    loc = np.arange(max(0, n_pre - 64), n_pre, dtype=np.int32)
                     u_toks = np.unique(np.concatenate([picked, loc])).astype(np.int32)
                     k_pg, v_pg = cache.read_kv_blocks_mx(u_toks)
                     cache._dec_k = mx.contiguous(k_pg)
                     cache._dec_v = mx.contiguous(v_pg)
-                    cache._dec_max_pos = offset - 1
+                    cache._dec_max_pos = n_pre - 1
                     cache._dec_age = 0
 
                 n_new = kv_len - 1 - cache._dec_max_pos

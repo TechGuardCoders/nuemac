@@ -342,6 +342,16 @@ class TestMultiSlotConcurrencyAndColdResume(unittest.TestCase):
             self.assertEqual(reloaded[2].n_blocks, 40)
             self.assertEqual(reloaded[2].offset, 40)
 
+            # MTP cross-block trim invariant test (compress_ratio=4):
+            # Trim 1 token off 64 -> 63 (15 blocks + 3 tail tokens); idx_tail MUST have length 3 matching kv_tail_k!
+            reloaded[1].trim(1)
+            self.assertEqual(reloaded[1].offset, 63)
+            self.assertEqual(reloaded[1].n_blocks, 15)
+            self.assertIsNotNone(reloaded[1].kv_tail_k)
+            self.assertIsNotNone(reloaded[1].idx_tail)
+            self.assertEqual(int(reloaded[1].kv_tail_k.shape[2]), 3)
+            self.assertEqual(int(reloaded[1].idx_tail.shape[1]), 3)
+
             close_hkv_cache(reloaded)
 
     def test_env_config_defaults_disabled(self):
