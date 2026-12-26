@@ -271,6 +271,13 @@ def load(model_path, options):
 
     hkv_cfg = HKVConfig.from_env(default_subdir="nuemac-hkv-qwen4")
     kv_bits = int(options.get("kv_bits") or KV_BITS)
+    if kv_bits in (4, 8):
+        # Always install q8kv classes first (required by batched MTP head cache even when main QSA layers use HKV L4!)
+        from . import q8kv
+
+        q8kv.install(v_bits=kv_bits)
+    elif kv_bits != 16:
+        raise ValueError(f"qwen4: kv_bits {kv_bits} (4, 8 or 16)")
     if hkv_cfg.enabled:
         patch_qwen4_hkv(lm.model)
         log.info(
@@ -279,14 +286,6 @@ def load(model_path, options):
             hkv_cfg.hot_window,
             hkv_cfg.refresh_interval,
         )
-    elif kv_bits in (4, 8):
-        # Compact K8V8 (kv_bits=8) or K8V4 (kv_bits=4: 8-bit K + 4-bit V) with compacted rolling-tail indexer
-        # and zero-copy shared-prefix pool (see q8kv.py)
-        from . import q8kv
-
-        q8kv.install(v_bits=kv_bits)
-    elif kv_bits != 16:
-        raise ValueError(f"qwen4: kv_bits {kv_bits} (4, 8 or 16)")
     log.info("qwen4: %d layers (%d linear-attention), %.2f GiB resident", len(lm.model.layers),
              sum(1 for l in lm.model.layers if getattr(l, "is_linear", False)), mx.get_active_memory() / 2**30)
     if mtp is not None:

@@ -1156,18 +1156,20 @@ if _HAS_MLX:
             cache: HKVQwen4LayerCache,
             offset: int,
             S: int,
-            q_chunk: int = 128,
+            q_chunk: int = 32,
         ) -> tuple[mx.array, mx.array]:
             r = int(indexer.compress_ratio)
             n_blocks = cache.n_blocks
             k_top = min(int(indexer.block_topk), n_blocks)
             inv_sq = 1.0 / math.sqrt(int(indexer.head_dim))
+            # Cap per-chunk block width on multi-row prefill so transient Metal score buffers stay <= 4 MiB
+            blk_step = min(cache.chunk_blocks, 8192 if S > 4 else 32768)
 
             best_parts: list[Optional[mx.array]] = [None] * ((S + q_chunk - 1) // q_chunk)
             ids_parts: list[Optional[mx.array]] = [None] * len(best_parts)
 
-            for b0 in range(0, n_blocks, cache.chunk_blocks):
-                b1 = min(b0 + cache.chunk_blocks, n_blocks)
+            for b0 in range(0, n_blocks, blk_step):
+                b1 = min(b0 + blk_step, n_blocks)
                 recs = cache.store.read_idx_range(b0, b1)
                 kb = mx.array(recs["bk"]).astype(mx.float32)
                 kb_t = kb[None, None].swapaxes(-1, -2)
@@ -1355,9 +1357,15 @@ if _HAS_MLX:
                 out = mx.fast.scaled_dot_product_attention(q, k_att, v_att, scale=attn.scale, mask=sdpa_mask)
                 return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1) * mx.sigmoid(gate))
 
-            # Chunked prefill (S > 1, kv_len > token_budget)
+            # Chunked prefill (S > 4, kv_len > token_budget)
+            # Flush upstream GDN+MoE prefill scratch BEFORE allocating indexer scores / fetched NVMe K/V
+            # so 24 GB M4 Pro never exceeds its 21.5 GiB wired Metal limit at 32K-256K!
             cache.invalidate_decode_working_set()
             q_i = _rot_q_idx()
+            if S >= 64:
+                mx.eval(q, gate, q_i)
+                if kv_len >= 16384:
+                    mx.clear_cache()
             ids, best = self._score_indexer_streaming_mx(indexer, q_i, cache, offset, S=S)
             n_complete = (offset + 1 + mx.arange(S, dtype=mx.int32)) // r
             ids_full = mx.concatenate([ids, n_complete[None, :, None]], axis=-1)
@@ -1443,7 +1451,12 @@ if _HAS_MLX:
                 cache._dec_max_pos = kv_len - 1
                 cache._dec_age = 0
 
-            return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1) * mx.sigmoid(gate))
+            res = attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1) * mx.sigmoid(gate))
+            if S >= 64 and kv_len >= 8192:
+                mx.eval(res)
+                if kv_len >= 16384:
+                    mx.clear_cache()
+            return res
 
         def __call__(
             self,
@@ -1496,19 +1509,20 @@ if _HAS_MLX:
             cache: HKVMistral5DSALayerCache,
             offset: int,
             topk: int,
-            q_chunk: int = 64,
+            q_chunk: int = 32,
         ) -> tuple[mx.array, mx.array]:
             n_toks = cache.n_blocks
             S = int(q_idx.shape[1])
             k_top = min(int(topk), n_toks)
             q_h = q_idx.transpose(0, 2, 1, 3).astype(mx.float32)  # (1, H_idx, S, Di)
             w_h = weights.transpose(0, 2, 1)[..., None]            # (1, H_idx, S, 1)
+            blk_step = min(cache.chunk_blocks, 8192 if S > 4 else 32768)
 
             best_parts: list[Optional[mx.array]] = [None] * ((S + q_chunk - 1) // q_chunk)
             ids_parts: list[Optional[mx.array]] = [None] * len(best_parts)
 
-            for b0 in range(0, n_toks, cache.chunk_blocks):
-                b1 = min(b0 + cache.chunk_blocks, n_toks)
+            for b0 in range(0, n_toks, blk_step):
+                b1 = min(b0 + blk_step, n_toks)
                 recs = cache.store.read_idx_range(b0, b1)
                 kb = mx.array(recs["bk"]).astype(mx.float32)  # (cnt, Di)
                 kb_t = kb[None, None].swapaxes(-1, -2)        # (1, 1, Di, cnt)
@@ -1638,8 +1652,12 @@ if _HAS_MLX:
                 out = mx.fast.scaled_dot_product_attention(queries, k_att, v_att, scale=attn.scale, mask=sdpa_mask)
                 return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1)), topk_out
 
-            # Chunked prefill (S > 1, kv_len > topk)
+            # Chunked prefill (S > 4, kv_len > topk)
             cache.invalidate_decode_working_set()
+            if S >= 64:
+                mx.eval(queries)
+                if kv_len >= 16384:
+                    mx.clear_cache()
             if indexer is not None:
                 ids, best = self._score_dsa_streaming_mx(q_idx, weights, cache, offset, topk)
                 topk_out = ids
@@ -1700,7 +1718,12 @@ if _HAS_MLX:
                     cache._dec_max_pos = kv_len - 1
                     cache._dec_age = 0
 
-            return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1)), topk_out
+            res = attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1))
+            if S >= 64 and kv_len >= 8192:
+                mx.eval(res)
+                if kv_len >= 16384:
+                    mx.clear_cache()
+            return res, topk_out
 
         def __call__(
             self,
