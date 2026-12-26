@@ -1219,26 +1219,23 @@ if _HAS_MLX:
             best_out = best_parts[0] if len(best_parts) == 1 else mx.concatenate(best_parts, axis=1)
             return ids_out, best_out
 
-        def _forward_single(
+        def _forward_single_projected(
             self,
-            x: mx.array,
+            q: mx.array,
+            k: mx.array,
+            v: mx.array,
+            gate: mx.array,
+            q_idx: mx.array,
+            raw_k_idx: mx.array,
             cache: HKVQwen4LayerCache,
             position_ids: Optional[mx.array] = None,
+            apply_o_proj: bool = True,
         ) -> mx.array:
             attn = self._orig
             indexer = attn.indexer
-            _, S, _ = x.shape
+            S = int(q.shape[2])
             r = int(indexer.compress_ratio)
             offset = cache.offset
-            n_heads = int(getattr(attn, "num_attention_heads", getattr(attn, "n_heads", 16)))
-            n_kv_heads = int(getattr(attn, "num_key_value_heads", getattr(attn, "n_kv_heads", 2)))
-
-            # 1. Q/K/V + output gate + QK-norm + RoPE (supports both oMLX mlx_vlm MRoPE & mlx_lm rope)
-            q_raw = attn.q_proj(x).reshape(1, S, n_heads, 2, -1)
-            q = attn.q_norm(q_raw[:, :, :, 0, :]).transpose(0, 2, 1, 3)
-            gate = q_raw[:, :, :, 1, :].reshape(1, S, -1)
-            k = attn.k_norm(attn.k_proj(x).reshape(1, S, n_kv_heads, -1)).transpose(0, 2, 1, 3)
-            v = attn.v_proj(x).reshape(1, S, n_kv_heads, -1).transpose(0, 2, 1, 3)
 
             if hasattr(attn, "rotary_emb") and hasattr(attn.rotary_emb, "apply_rotary"):
                 if position_ids is None:
@@ -1257,12 +1254,6 @@ if _HAS_MLX:
                 q = attn.rope(q, offset=offset)
                 k = attn.rope(k, offset=offset)
 
-            # 2. Indexer projections + 4-token block pooling into NVMe Direct-I/O L4
-            qk_idx = indexer.index_qk_proj(x)
-            split = int(indexer.n_heads) * int(indexer.head_dim)
-            q_idx = qk_idx[..., :split].reshape(1, S, indexer.n_heads, indexer.head_dim)
-            raw_k_idx = qk_idx[..., split:].reshape(1, S, indexer.head_dim)
-
             all_raw_idx = raw_k_idx if cache.idx_tail is None else mx.concatenate([cache.idx_tail, raw_k_idx], axis=1)
             all_k_tail = k if cache.kv_tail_k is None else mx.concatenate([cache.kv_tail_k, k], axis=2)
             all_v_tail = v if cache.kv_tail_v is None else mx.concatenate([cache.kv_tail_v, v], axis=2)
@@ -1277,8 +1268,6 @@ if _HAS_MLX:
                 all_pos_tail = mx.concatenate([tp, np_], axis=-1)
 
             l_tot = int(all_raw_idx.shape[1])
-            # Spill to NVMe in >= 32-block (128-token) batches during decode so 127/128 decode tokens
-            # execute with ZERO per-layer mx.eval() GPU sync stalls! Always spill full blocks during prefill (S > 4).
             min_flush_blks = 1 if S > 4 else max(1, min(32, cache.hot_window // (2 * r)))
             n_avail_blks = l_tot // r
             n_new_blks = n_avail_blks if n_avail_blks >= min_flush_blks else 0
@@ -1287,7 +1276,6 @@ if _HAS_MLX:
             if n_new_blks > 0:
                 n_fl = n_new_blks * r
                 if hasattr(indexer, "_apply_rope"):
-                    # Exact oMLX 0.8.7 Qwen4ExpQSAIndexer order: k_layernorm -> MRoPE -> 4-token mean pool
                     nk = indexer.k_layernorm(all_raw_idx[:, :n_fl])[:, None, :, :]
                     nk = indexer._apply_rope(nk, all_pos_tail[..., :n_fl])[:, 0, :, :]
                     blk_keys = (
@@ -1321,8 +1309,11 @@ if _HAS_MLX:
             cache.update_hot_mx(k, v, kv_len)
             cache.offset = kv_len
 
+            def _finish(out_arr: mx.array) -> mx.array:
+                gated = out_arr.transpose(0, 2, 1, 3).reshape(1, S, -1) * mx.sigmoid(gate)
+                return attn.o_proj(gated) if apply_o_proj else gated
+
             if kv_len <= int(indexer.token_budget):
-                # Fast path: when entire sequence fits inside GPU hot_window, zero NVMe I/O!
                 if cache.hot_k is not None and cache.hot_start == 0 and int(cache.hot_k.shape[2]) == kv_len:
                     k_all, v_all = cache.hot_k, cache.hot_v
                 else:
@@ -1334,7 +1325,7 @@ if _HAS_MLX:
                 out = mx.fast.scaled_dot_product_attention(
                     q, k_all, v_all, scale=attn.scale, mask="causal" if S > 1 else None
                 )
-                return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1) * mx.sigmoid(gate))
+                return _finish(out)
 
             def _rot_q_idx() -> mx.array:
                 qn = indexer.q_layernorm(q_idx).transpose(0, 2, 1, 3)
@@ -1342,9 +1333,6 @@ if _HAS_MLX:
                     return indexer._apply_rope(qn, index_positions).astype(mx.float32)
                 return indexer.rope(qn, offset=offset).astype(mx.float32)
 
-            # Case B: Single-token decode (S == 1) AND Lightning MTP verification (S <= 4)!
-            # Keeps `_dec_k/_dec_v` strictly at committed prefix `<= offset - 1` so MTP rollback (`trim`)
-            # NEVER invalidates the cached L4 working set (zero redundant NVMe reads on MTP verify!).
             if S <= 4:
                 if (
                     cache._dec_k is None
@@ -1352,9 +1340,7 @@ if _HAS_MLX:
                     or (kv_len - 1 - cache._dec_max_pos) > cache.hot_window
                 ):
                     q_i = _rot_q_idx()
-                    # Score query token 0 (the committed decode step) for block selection
                     ids, best = self._score_indexer_streaming_mx(indexer, q_i[:, :, :1, :], cache, offset, S=1)
-                    # Only include blocks strictly before `offset` (and <= cache.n_blocks) so current S tokens come from `hot_k`
                     n_pre_blks = min(offset // r, cache.n_blocks)
                     u_blks = _select_qwen4_decode_blocks(
                         np.asarray(ids[0, 0], dtype=np.int32),
@@ -1376,11 +1362,9 @@ if _HAS_MLX:
                 cache._dec_age += 1
                 sdpa_mask = "causal" if S > 1 else None
                 out = mx.fast.scaled_dot_product_attention(q, k_att, v_att, scale=attn.scale, mask=sdpa_mask)
-                return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1) * mx.sigmoid(gate))
+                return _finish(out)
 
             # Chunked prefill (S > 4, kv_len > token_budget)
-            # Flush upstream GDN+MoE prefill scratch BEFORE allocating indexer scores / fetched NVMe K/V
-            # so 24 GB M4 Pro never exceeds its 21.5 GiB wired Metal limit at 32K-256K!
             cache.invalidate_decode_working_set()
             q_i = _rot_q_idx()
             if S >= 64:
@@ -1445,11 +1429,9 @@ if _HAS_MLX:
             if hasattr(attn, "_sparse_attention"):
                 out = attn._sparse_attention(q, k_cmp, v_cmp, mx.array(loc_tok_safe[None]), mx.array(valid_tok[None]))
             else:
-                # Single-launch fused FlashAttention over compact NVMe fetched K/V (zero mx.take copies!)
                 sel_mask = np.zeros((S, cmp_len), dtype=np.bool_)
                 rows_idx = np.broadcast_to(np.arange(S, dtype=np.int32)[:, None], loc_tok_safe.shape)
                 sel_mask[rows_idx[valid_tok], loc_tok_safe[valid_tok]] = True
-                # Guarantee at least one valid key per row (prevents all-false NaN softmax on edge tiles)
                 empty_rows = ~np.any(sel_mask, axis=1)
                 if np.any(empty_rows):
                     sel_mask[empty_rows, max(0, cmp_len - 1)] = True
@@ -1472,12 +1454,29 @@ if _HAS_MLX:
                 cache._dec_max_pos = kv_len - 1
                 cache._dec_age = 0
 
-            res = attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1) * mx.sigmoid(gate))
-            if S >= 64 and kv_len >= 8192:
+            res = _finish(out)
+            if S >= 64 and kv_len >= 8192 and apply_o_proj:
                 mx.eval(res)
                 if kv_len >= 16384:
                     mx.clear_cache()
             return res
+
+        def _project_qkv_idx(self, x: mx.array):
+            attn = self._orig
+            indexer = attn.indexer
+            B, S, _ = x.shape
+            n_heads = int(getattr(attn, "num_attention_heads", getattr(attn, "n_heads", 16)))
+            n_kv_heads = int(getattr(attn, "num_key_value_heads", getattr(attn, "n_kv_heads", 2)))
+            q_raw = attn.q_proj(x).reshape(B, S, n_heads, 2, -1)
+            q = attn.q_norm(q_raw[:, :, :, 0, :]).transpose(0, 2, 1, 3)
+            gate = q_raw[:, :, :, 1, :].reshape(B, S, -1)
+            k = attn.k_norm(attn.k_proj(x).reshape(B, S, n_kv_heads, -1)).transpose(0, 2, 1, 3)
+            v = attn.v_proj(x).reshape(B, S, n_kv_heads, -1).transpose(0, 2, 1, 3)
+            qk_idx = indexer.index_qk_proj(x)
+            split = int(indexer.n_heads) * int(indexer.head_dim)
+            q_idx = qk_idx[..., :split].reshape(B, S, indexer.n_heads, indexer.head_dim)
+            raw_k_idx = qk_idx[..., split:].reshape(B, S, indexer.head_dim)
+            return q, k, v, gate, q_idx, raw_k_idx
 
         def __call__(
             self,
@@ -1491,15 +1490,32 @@ if _HAS_MLX:
         ) -> mx.array:
             del position_embeddings, target_verify, kwargs
             if isinstance(cache, HKVQwen4LayerCache):
-                return self._forward_single(x, cache, position_ids=position_ids)
+                q, k, v, gate, q_idx, raw_k_idx = self._project_qkv_idx(x)
+                return self._forward_single_projected(
+                    q, k, v, gate, q_idx, raw_k_idx, cache, position_ids=position_ids, apply_o_proj=True
+                )
             if isinstance(cache, HKVBatchCache):
-                outs = []
+                # Run q_proj, k_proj, v_proj, index_qk_proj ONCE across [B, S, H] and o_proj ONCE at the end!
+                q, k, v, gate, q_idx, raw_k_idx = self._project_qkv_idx(x)
+                gated_outs = []
                 for i, slot in enumerate(cache.slots):
                     pid_i = None
                     if position_ids is not None:
                         pid_i = position_ids[:, i : i + 1, :] if position_ids.ndim == 3 else position_ids[i : i + 1, :]
-                    outs.append(self._forward_single(x[i : i + 1], slot, position_ids=pid_i))
-                return mx.concatenate(outs, axis=0)
+                    gated_outs.append(
+                        self._forward_single_projected(
+                            q[i : i + 1],
+                            k[i : i + 1],
+                            v[i : i + 1],
+                            gate[i : i + 1],
+                            q_idx[i : i + 1],
+                            raw_k_idx[i : i + 1],
+                            slot,
+                            position_ids=pid_i,
+                            apply_o_proj=False,
+                        )
+                    )
+                return self._orig.o_proj(mx.concatenate(gated_outs, axis=0))
             return self._orig(x, mask=mask, cache=cache, position_ids=position_ids)
 
     class HKVMistral5DSAAttention(nn.Module):
@@ -1530,14 +1546,14 @@ if _HAS_MLX:
             cache: HKVMistral5DSALayerCache,
             offset: int,
             topk: int,
-            q_chunk: int = 32,
+            q_chunk: int = 64,
         ) -> tuple[mx.array, mx.array]:
             n_toks = cache.n_blocks
             S = int(q_idx.shape[1])
             k_top = min(int(topk), n_toks)
             q_h = q_idx.transpose(0, 2, 1, 3).astype(mx.float32)  # (1, H_idx, S, Di)
             w_h = weights.transpose(0, 2, 1)[..., None]            # (1, H_idx, S, 1)
-            blk_step = min(cache.chunk_blocks, 8192 if S > 4 else 32768)
+            blk_step = min(cache.chunk_blocks, 32768)
 
             best_parts: list[Optional[mx.array]] = [None] * ((S + q_chunk - 1) // q_chunk)
             ids_parts: list[Optional[mx.array]] = [None] * len(best_parts)
@@ -1573,32 +1589,41 @@ if _HAS_MLX:
             best_out = best_parts[0] if len(best_parts) == 1 else mx.concatenate(best_parts, axis=1)
             return ids_out, best_out
 
-        def _forward_single(
+        def _project_qkv_dsa(self, x: mx.array, idx_dim: int):
+            attn = self._orig
+            indexer = attn.indexer
+            B, S, _ = x.shape
+            qkv = attn.qkv_proj(x)
+            queries, keys, values = mx.split(qkv, [attn.q_size, attn.q_size + attn.k_size], axis=-1)
+            queries = queries.reshape(B, S, attn.num_heads, attn.head_dim).transpose(0, 2, 1, 3)
+            keys = keys.reshape(B, S, attn.num_kv_heads, attn.head_dim).transpose(0, 2, 1, 3)
+            values = values.reshape(B, S, attn.num_kv_heads, attn.v_head_dim).transpose(0, 2, 1, 3)
+            if indexer is not None:
+                q_idx = indexer.wq_b(indexer.q_input_norm(x)).reshape(B, S, indexer.n_heads, indexer.head_dim)
+                k_idx = indexer.k_norm(indexer.wk(x)).reshape(B, S, indexer.head_dim)
+                weights = indexer.weights_proj(x).astype(mx.float32) * float(indexer.weights_scale)
+            else:
+                q_idx = weights = None
+                k_idx = mx.zeros((B, S, idx_dim), dtype=keys.dtype)
+            return queries, keys, values, q_idx, k_idx, weights
+
+        def _forward_single_projected(
             self,
-            x: mx.array,
+            queries: mx.array,
+            keys: mx.array,
+            values: mx.array,
+            q_idx: Optional[mx.array],
+            k_idx: mx.array,
+            weights: Optional[mx.array],
             cache: HKVMistral5DSALayerCache,
             shared_topk_idx: Optional[mx.array] = None,
+            apply_o_proj: bool = True,
         ) -> tuple[mx.array, Optional[mx.array]]:
             attn = self._orig
             indexer = attn.indexer
-            _, S, _ = x.shape
+            S = int(queries.shape[2])
             offset = cache.offset
-
-            qkv = attn.qkv_proj(x)
-            queries, keys, values = mx.split(qkv, [attn.q_size, attn.q_size + attn.k_size], axis=-1)
-            queries = queries.reshape(1, S, attn.num_heads, attn.head_dim).transpose(0, 2, 1, 3)
-            keys = keys.reshape(1, S, attn.num_kv_heads, attn.head_dim).transpose(0, 2, 1, 3)
-            values = values.reshape(1, S, attn.num_kv_heads, attn.v_head_dim).transpose(0, 2, 1, 3)
-
-            if indexer is not None:
-                q_idx = indexer.wq_b(indexer.q_input_norm(x)).reshape(1, S, indexer.n_heads, indexer.head_dim)
-                k_idx = indexer.k_norm(indexer.wk(x)).reshape(1, S, indexer.head_dim)
-                weights = indexer.weights_proj(x).astype(mx.float32) * float(indexer.weights_scale)
-                topk = int(indexer.index_topk)
-            else:
-                q_idx = weights = None
-                k_idx = mx.zeros((1, S, cache.idx_dim), dtype=keys.dtype)
-                topk = 2048
+            topk = int(indexer.index_topk) if indexer is not None else 2048
 
             # Spill to NVMe in >= 128-token batches during decode (zero per-layer mx.eval() stalls!)
             all_k_tail = keys if cache.kv_tail_k is None else mx.concatenate([cache.kv_tail_k, keys], axis=2)
@@ -1617,7 +1642,10 @@ if _HAS_MLX:
             cache.update_hot_mx(keys, values, kv_len)
             cache.offset = kv_len
 
-            # Short sequence: fits inside topk budget -> exact dense causal SDPA (zero NVMe I/O when <= hot_window!)
+            def _finish(out_arr: mx.array) -> mx.array:
+                flat = out_arr.transpose(0, 2, 1, 3).reshape(1, S, -1)
+                return attn.o_proj(flat) if apply_o_proj else flat
+
             if kv_len <= topk:
                 if cache.hot_k is not None and cache.hot_start == 0 and int(cache.hot_k.shape[2]) == kv_len:
                     k_all, v_all = cache.hot_k, cache.hot_v
@@ -1630,9 +1658,8 @@ if _HAS_MLX:
                 out = mx.fast.scaled_dot_product_attention(
                     queries, k_all, v_all, scale=attn.scale, mask="causal" if S > 1 else None
                 )
-                return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1)), None
+                return _finish(out), None
 
-            # Decode (S == 1) AND Lightning MTP depth-3 verification (S <= 4) with NVMe L4 working-set caching
             if S <= 4:
                 topk_out: Optional[mx.array] = shared_topk_idx
                 if (
@@ -1671,7 +1698,7 @@ if _HAS_MLX:
                 cache._dec_age += 1
                 sdpa_mask = "causal" if S > 1 else None
                 out = mx.fast.scaled_dot_product_attention(queries, k_att, v_att, scale=attn.scale, mask=sdpa_mask)
-                return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1)), topk_out
+                return _finish(out), topk_out
 
             # Chunked prefill (S > 4, kv_len > topk)
             cache.invalidate_decode_working_set()
@@ -1717,7 +1744,6 @@ if _HAS_MLX:
             valid_tok = valid_np & (ids_np <= q_pos_np) & (loc_idx < cmp_len)
             loc_safe = np.clip(loc_idx, 0, max(0, cmp_len - 1)).astype(np.int32)
 
-            # Single-launch fused FlashAttention over compact NVMe fetched tokens (zero mx.take copies!)
             sel_mask = np.zeros((S, cmp_len), dtype=np.bool_)
             rows_idx = np.broadcast_to(np.arange(S, dtype=np.int32)[:, None], loc_safe.shape)
             sel_mask[rows_idx[valid_tok], loc_safe[valid_tok]] = True
@@ -1728,7 +1754,6 @@ if _HAS_MLX:
                 queries, k_cmp, v_cmp, scale=attn.scale, mask=mx.array(sel_mask[None, None, :, :])
             )
 
-            # Prime S==1 decode working set with last query token's selected keys
             if S <= 64 and cmp_len > 0:
                 last_loc = np.unique(loc_safe[-1][valid_tok[-1]]).astype(np.int32)
                 if last_loc.size > 0:
@@ -1739,8 +1764,8 @@ if _HAS_MLX:
                     cache._dec_max_pos = kv_len - 1
                     cache._dec_age = 0
 
-            res = attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1))
-            if S >= 64 and kv_len >= 8192:
+            res = _finish(out)
+            if S >= 64 and kv_len >= 8192 and apply_o_proj:
                 mx.eval(res)
                 if kv_len >= 16384:
                     mx.clear_cache()
@@ -1754,17 +1779,34 @@ if _HAS_MLX:
             shared_topk_idx: Optional[mx.array] = None,
         ) -> tuple[mx.array, Optional[mx.array]]:
             if isinstance(cache, HKVMistral5DSALayerCache):
-                return self._forward_single(x, cache, shared_topk_idx=shared_topk_idx)
+                queries, keys, values, q_idx, k_idx, weights = self._project_qkv_dsa(x, cache.idx_dim)
+                return self._forward_single_projected(
+                    queries, keys, values, q_idx, k_idx, weights, cache, shared_topk_idx=shared_topk_idx, apply_o_proj=True
+                )
             if isinstance(cache, HKVBatchCache):
+                # Run qkv_proj, indexer projections ONCE across [B, S, H] and o_proj ONCE at the end (24x less DRAM traffic!)
+                queries, keys, values, q_idx, k_idx, weights = self._project_qkv_dsa(x, cache.slots[0].idx_dim)
                 outs, topks = [], []
                 for i, slot in enumerate(cache.slots):
                     st = shared_topk_idx[i : i + 1] if shared_topk_idx is not None else None
-                    o, tk = self._forward_single(x[i : i + 1], slot, shared_topk_idx=st)
+                    qi = q_idx[i : i + 1] if q_idx is not None else None
+                    wi = weights[i : i + 1] if weights is not None else None
+                    o, tk = self._forward_single_projected(
+                        queries[i : i + 1],
+                        keys[i : i + 1],
+                        values[i : i + 1],
+                        qi,
+                        k_idx[i : i + 1],
+                        wi,
+                        slot,
+                        shared_topk_idx=st,
+                        apply_o_proj=False,
+                    )
                     outs.append(o)
                     if tk is not None:
                         topks.append(tk)
                 tk_all = mx.concatenate(topks, axis=0) if len(topks) == len(cache.slots) else None
-                return mx.concatenate(outs, axis=0), tk_all
+                return self._orig.o_proj(mx.concatenate(outs, axis=0)), tk_all
             return self._orig(x, mask=mask, cache=cache, shared_topk_idx=shared_topk_idx)
 
 
