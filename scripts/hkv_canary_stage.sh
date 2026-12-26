@@ -93,6 +93,9 @@ txt = p.read_text(encoding="utf-8")
 txt = txt.replace(live_sub, stage_sub)
 txt = re.sub(r"--slots\s+\d+", f"--slots {slots}", txt)
 txt = re.sub(r"--ctx\s+\d+", f"--ctx {ctx}", txt)
+txt = re.sub(r"--prefix-cache-dir\s+\"[^\"]+\"", f"--prefix-cache-dir \"$HOME/.nuemac/prefix-cache-{family}-hkv\"", txt)
+txt = re.sub(r"--prefix-cache-gb\s+\S+", "--prefix-cache-gb 0", txt)
+txt = re.sub(r"--peer-cache-url\s+\"[^\"]+\"\s*\\\\?\n?", "", txt)
 env_block = (
     f"export NUEMAC_HKV_L4=1\n"
     f"export NUEMAC_HKV_DIR=\"$HOME/.nuemac/hkv-l4-{family}\"\n"

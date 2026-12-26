@@ -653,6 +653,11 @@ def clone_cache(model, src_cache, max_len, *, shared_pid=None):
 
 def serialize_cache(cache):
     """Flatten a single-sequence Qwen4 cache for NVMe safetensors (compacted indexer + FP16 GDN state on disk)."""
+    from hkv_l4 import HKVQwen4LayerCache
+
+    if any(isinstance(c, HKVQwen4LayerCache) for c in cache):
+        # HKV L4 already streams K/V directly to NVMe (use RAM prefix cloning; skip redundant safetensors spill)
+        raise ValueError("hkv_l4: disk safetensors serialization disabled for NVMe-backed HKV caches")
     tensors = {}
     meta = {"n_layers": str(len(cache))}
     for li, c in enumerate(cache):
@@ -700,6 +705,9 @@ def serialize_cache(cache):
 
 def deserialize_cache(model, tensors, meta, max_len):
     """Reconstruct a single-sequence Qwen4 cache from NVMe safetensors tensors + metadata."""
+    hkv_cfg = getattr(model, "hkv_cfg", None)
+    if hkv_cfg is not None and hkv_cfg.enabled:
+        raise ValueError("hkv_l4: ignoring non-HKV safetensors prefix cache entry")
     dst = make_cache(model, max_len)
     if int(meta.get("n_layers", -1)) != len(dst):
         raise ValueError("prefix cache layer count mismatch")

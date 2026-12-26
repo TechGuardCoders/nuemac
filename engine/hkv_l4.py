@@ -731,6 +731,7 @@ class _HKVLayerBase:
 
         # O(1) GPU working state
         self.idx_tail: Any = None      # (1, <r, Di)
+        self.idx_pos_tail: Any = None  # (1, <r) or (3, 1, <r) int32 (for oMLX MRoPE block pooling)
         self.kv_tail_k: Any = None     # (1, G, <r, D)
         self.kv_tail_v: Any = None     # (1, G, <r, Dv)
         self.hot_k: Any = None         # (1, G, <=W, D)
@@ -795,6 +796,7 @@ class _HKVLayerBase:
             "kv_tail_k": _detach_mx(self.kv_tail_k),
             "kv_tail_v": _detach_mx(self.kv_tail_v),
             "idx_tail": _detach_mx(self.idx_tail),
+            "idx_pos_tail": _detach_mx(self.idx_pos_tail),
         }
 
     def restore_state(self, snap: dict[str, Any]) -> None:
@@ -806,6 +808,7 @@ class _HKVLayerBase:
         self.kv_tail_k = _detach_mx(snap["kv_tail_k"])
         self.kv_tail_v = _detach_mx(snap["kv_tail_v"])
         self.idx_tail = _detach_mx(snap["idx_tail"])
+        self.idx_pos_tail = _detach_mx(snap.get("idx_pos_tail"))
         self.invalidate_decode_working_set()
 
     def trim(self, n: int) -> int:
@@ -824,17 +827,19 @@ class _HKVLayerBase:
                 k_blk, v_blk = self.read_kv_blocks_mx(np.array([new_blks], dtype=np.int32))
                 self.kv_tail_k = _detach_mx(k_blk[:, :, :rem, :])
                 self.kv_tail_v = _detach_mx(v_blk[:, :, :rem, :])
-                self.idx_tail = None
+                self.idx_tail = self.idx_pos_tail = None
             else:
-                self.kv_tail_k = self.kv_tail_v = self.idx_tail = None
+                self.kv_tail_k = self.kv_tail_v = self.idx_tail = self.idx_pos_tail = None
             self.store.trim_blocks(new_blks)
         elif rem == 0:
-            self.kv_tail_k = self.kv_tail_v = self.idx_tail = None
+            self.kv_tail_k = self.kv_tail_v = self.idx_tail = self.idx_pos_tail = None
         elif self.kv_tail_k is not None:
             self.kv_tail_k = _detach_mx(self.kv_tail_k[:, :, :rem, :])
             self.kv_tail_v = _detach_mx(self.kv_tail_v[:, :, :rem, :])
             if self.idx_tail is not None:
                 self.idx_tail = _detach_mx(self.idx_tail[:, :rem, :])
+            if self.idx_pos_tail is not None:
+                self.idx_pos_tail = _detach_mx(self.idx_pos_tail[..., :rem])
 
         # Trim hot window
         if self.hot_k is not None:
@@ -958,6 +963,7 @@ class _HKVLayerBase:
         dst.kv_tail_k = _detach_mx(self.kv_tail_k)
         dst.kv_tail_v = _detach_mx(self.kv_tail_v)
         dst.idx_tail = _detach_mx(self.idx_tail)
+        dst.idx_pos_tail = _detach_mx(self.idx_pos_tail)
         return dst
 
 
@@ -1174,21 +1180,45 @@ if _HAS_MLX:
             best_out = best_parts[0] if len(best_parts) == 1 else mx.concatenate(best_parts, axis=1)
             return ids_out, best_out
 
-        def _forward_single(self, x: mx.array, cache: HKVQwen4LayerCache) -> mx.array:
+        def _forward_single(
+            self,
+            x: mx.array,
+            cache: HKVQwen4LayerCache,
+            position_ids: Optional[mx.array] = None,
+        ) -> mx.array:
             attn = self._orig
             indexer = attn.indexer
             _, S, _ = x.shape
             r = int(indexer.compress_ratio)
             offset = cache.offset
+            n_heads = int(getattr(attn, "num_attention_heads", getattr(attn, "n_heads", 16)))
+            n_kv_heads = int(getattr(attn, "num_key_value_heads", getattr(attn, "n_kv_heads", 2)))
 
-            q, gate = mx.split(attn.q_proj(x).reshape(1, S, attn.n_heads, -1), 2, axis=-1)
-            gate = gate.reshape(1, S, -1)
-            q = attn.q_norm(q).transpose(0, 2, 1, 3)
-            k = attn.k_norm(attn.k_proj(x).reshape(1, S, attn.n_kv_heads, -1)).transpose(0, 2, 1, 3)
-            v = attn.v_proj(x).reshape(1, S, attn.n_kv_heads, -1).transpose(0, 2, 1, 3)
-            q = attn.rope(q, offset=offset)
-            k = attn.rope(k, offset=offset)
+            # 1. Q/K/V + output gate + QK-norm + RoPE (supports both oMLX mlx_vlm MRoPE & mlx_lm rope)
+            q_raw = attn.q_proj(x).reshape(1, S, n_heads, 2, -1)
+            q = attn.q_norm(q_raw[:, :, :, 0, :]).transpose(0, 2, 1, 3)
+            gate = q_raw[:, :, :, 1, :].reshape(1, S, -1)
+            k = attn.k_norm(attn.k_proj(x).reshape(1, S, n_kv_heads, -1)).transpose(0, 2, 1, 3)
+            v = attn.v_proj(x).reshape(1, S, n_kv_heads, -1).transpose(0, 2, 1, 3)
 
+            if hasattr(attn, "rotary_emb") and hasattr(attn.rotary_emb, "apply_rotary"):
+                if position_ids is None:
+                    index_positions = mx.arange(offset, offset + S, dtype=mx.int32)[None, :]
+                    rope_positions = mx.tile(mx.expand_dims(index_positions, axis=0), (3, 1, 1))
+                else:
+                    index_positions = position_ids
+                    rope_positions = (
+                        mx.tile(mx.expand_dims(position_ids, axis=0), (3, 1, 1))
+                        if position_ids.ndim == 2
+                        else position_ids
+                    )
+                q, k = attn.rotary_emb.apply_rotary(q, k, rope_positions, unsqueeze_dim=1)
+            else:
+                index_positions = mx.arange(offset, offset + S, dtype=mx.int32)[None, :]
+                q = attn.rope(q, offset=offset)
+                k = attn.rope(k, offset=offset)
+
+            # 2. Indexer projections + 4-token block pooling into NVMe Direct-I/O L4
             qk_idx = indexer.index_qk_proj(x)
             split = int(indexer.n_heads) * int(indexer.head_dim)
             q_idx = qk_idx[..., :split].reshape(1, S, indexer.n_heads, indexer.head_dim)
@@ -1197,6 +1227,15 @@ if _HAS_MLX:
             all_raw_idx = raw_k_idx if cache.idx_tail is None else mx.concatenate([cache.idx_tail, raw_k_idx], axis=1)
             all_k_tail = k if cache.kv_tail_k is None else mx.concatenate([cache.kv_tail_k, k], axis=2)
             all_v_tail = v if cache.kv_tail_v is None else mx.concatenate([cache.kv_tail_v, v], axis=2)
+            if cache.idx_pos_tail is None:
+                all_pos_tail = index_positions
+            else:
+                tp, np_ = cache.idx_pos_tail, index_positions
+                if tp.ndim == 3 and np_.ndim == 2:
+                    np_ = mx.broadcast_to(np_[None], (tp.shape[0], *np_.shape))
+                elif tp.ndim == 2 and np_.ndim == 3:
+                    tp = mx.broadcast_to(tp[None], (np_.shape[0], *tp.shape))
+                all_pos_tail = mx.concatenate([tp, np_], axis=-1)
 
             l_tot = int(all_raw_idx.shape[1])
             n_new_blks = l_tot // r
@@ -1204,22 +1243,34 @@ if _HAS_MLX:
 
             if n_new_blks > 0:
                 n_fl = n_new_blks * r
-                pooled = (
-                    all_raw_idx[:, :n_fl]
-                    .reshape(1, n_new_blks, r, indexer.head_dim)
-                    .astype(mx.float32)
-                    .mean(axis=2)
-                    .astype(raw_k_idx.dtype)
-                )
-                blk_keys = indexer.block_rope(indexer.k_layernorm(pooled), offset=cache.n_blocks)
+                if hasattr(indexer, "_apply_rope"):
+                    # Exact oMLX 0.8.7 Qwen4ExpQSAIndexer order: k_layernorm -> MRoPE -> 4-token mean pool
+                    nk = indexer.k_layernorm(all_raw_idx[:, :n_fl])[:, None, :, :]
+                    nk = indexer._apply_rope(nk, all_pos_tail[..., :n_fl])[:, 0, :, :]
+                    blk_keys = (
+                        nk.reshape(1, n_new_blks, r, indexer.head_dim)
+                        .astype(mx.float32)
+                        .mean(axis=2)
+                        .astype(raw_k_idx.dtype)
+                    )
+                else:
+                    pooled = (
+                        all_raw_idx[:, :n_fl]
+                        .reshape(1, n_new_blks, r, indexer.head_dim)
+                        .astype(mx.float32)
+                        .mean(axis=2)
+                        .astype(raw_k_idx.dtype)
+                    )
+                    blk_keys = indexer.block_rope(indexer.k_layernorm(pooled), offset=cache.n_blocks)
                 cache.append_blocks_mx(all_k_tail[:, :, :n_fl, :], all_v_tail[:, :, :n_fl, :], blk_keys)
 
             if rem > 0:
                 cache.idx_tail = mx.contiguous(all_raw_idx[:, n_new_blks * r :, :])
+                cache.idx_pos_tail = mx.contiguous(all_pos_tail[..., n_new_blks * r :])
                 cache.kv_tail_k = mx.contiguous(all_k_tail[:, :, n_new_blks * r :, :])
                 cache.kv_tail_v = mx.contiguous(all_v_tail[:, :, n_new_blks * r :, :])
             else:
-                cache.idx_tail = cache.kv_tail_k = cache.kv_tail_v = None
+                cache.idx_tail = cache.idx_pos_tail = cache.kv_tail_k = cache.kv_tail_v = None
 
             kv_len = offset + S
             cache.update_hot_mx(k, v, kv_len)
@@ -1236,9 +1287,15 @@ if _HAS_MLX:
                 )
                 return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1) * mx.sigmoid(gate))
 
+            def _rot_q_idx() -> mx.array:
+                qn = indexer.q_layernorm(q_idx).transpose(0, 2, 1, 3)
+                if hasattr(indexer, "_apply_rope"):
+                    return indexer._apply_rope(qn, index_positions).astype(mx.float32)
+                return indexer.rope(qn, offset=offset).astype(mx.float32)
+
             if S == 1:
                 if cache._dec_k is None or cache._dec_age >= cache.refresh_interval:
-                    q_i = indexer.rope(indexer.q_layernorm(q_idx).transpose(0, 2, 1, 3), offset=offset).astype(mx.float32)
+                    q_i = _rot_q_idx()
                     ids, best = self._score_indexer_streaming_mx(indexer, q_i, cache, offset, S=1)
                     u_blks = _select_qwen4_decode_blocks(
                         np.asarray(ids[0, 0], dtype=np.int32),
@@ -1267,7 +1324,7 @@ if _HAS_MLX:
 
             # Chunked prefill (S > 1, kv_len > token_budget)
             cache.invalidate_decode_working_set()
-            q_i = indexer.rope(indexer.q_layernorm(q_idx).transpose(0, 2, 1, 3), offset=offset).astype(mx.float32)
+            q_i = _rot_q_idx()
             ids, best = self._score_indexer_streaming_mx(indexer, q_i, cache, offset, S=S)
             n_complete = (offset + 1 + mx.arange(S, dtype=mx.int32)) // r
             ids_full = mx.concatenate([ids, n_complete[None, :, None]], axis=-1)
@@ -1323,7 +1380,29 @@ if _HAS_MLX:
             valid_tok = np.repeat(pick_np, r, axis=-1) & (glob_tok <= q_pos_np) & (loc_tok < cmp_len)
             loc_tok_safe = np.clip(loc_tok, 0, max(0, cmp_len - 1)).astype(np.int32)
 
-            out = attn._sparse_attention(q, k_cmp, v_cmp, mx.array(loc_tok_safe[None]), mx.array(valid_tok[None]))
+            if hasattr(attn, "_sparse_attention"):
+                out = attn._sparse_attention(q, k_cmp, v_cmp, mx.array(loc_tok_safe[None]), mx.array(valid_tok[None]))
+            else:
+                # Universal GQA gathered sparse attention over compact NVMe fetched K/V (16-row micro-chunks)
+                g_rep = n_heads // n_kv_heads
+                k_kv = k_cmp[0]  # (G, cmp_len, D)
+                v_kv = v_cmp[0]  # (G, cmp_len, D)
+                outs = []
+                for s0 in range(0, S, 16):
+                    s1 = min(s0 + 16, S)
+                    qs = s1 - s0
+                    idx_c = mx.array(loc_tok_safe[s0:s1])  # (qs, K_sel)
+                    val_c = mx.array(valid_tok[s0:s1])     # (qs, K_sel)
+                    # Gather per KV head: (G, qs, K_sel, D) -> transpose to (qs, G, 1, K_sel, D)
+                    k_sel = mx.take(k_kv, idx_c, axis=1).transpose(1, 0, 2, 3)[:, :, None, :, :]
+                    v_sel = mx.take(v_kv, idx_c, axis=1).transpose(1, 0, 2, 3)[:, :, None, :, :]
+                    q_c = q[0, :, s0:s1, :].transpose(1, 0, 2).reshape(qs, n_kv_heads, g_rep, 1, -1)
+                    sc = mx.matmul(q_c, k_sel.swapaxes(-1, -2)).astype(mx.float32) * attn.scale  # (qs, G, g_rep, 1, K_sel)
+                    sc = mx.where(val_c[:, None, None, None, :], sc, -mx.inf)
+                    probs = mx.softmax(sc, axis=-1).astype(v_sel.dtype)
+                    y_c = mx.matmul(probs, v_sel).reshape(qs, n_heads, -1).transpose(1, 0, 2)[None]  # (1, H, qs, D)
+                    outs.append(y_c)
+                out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
 
             if S <= 64 and cmp_len > 0 and dec_prime_blks is not None and dec_prime_blks.size > 0:
                 q_loc_b = np.searchsorted(u_blks, dec_prime_blks)
@@ -1342,13 +1421,28 @@ if _HAS_MLX:
 
             return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1) * mx.sigmoid(gate))
 
-        def __call__(self, x: mx.array, mask: Any = None, cache: Any = None) -> mx.array:
+        def __call__(
+            self,
+            x: mx.array,
+            mask: Any = None,
+            cache: Any = None,
+            position_ids: Optional[mx.array] = None,
+            position_embeddings: Any = None,
+            target_verify: bool = False,
+            **kwargs: Any,
+        ) -> mx.array:
+            del position_embeddings, target_verify, kwargs
             if isinstance(cache, HKVQwen4LayerCache):
-                return self._forward_single(x, cache)
+                return self._forward_single(x, cache, position_ids=position_ids)
             if isinstance(cache, HKVBatchCache):
-                outs = [self._forward_single(x[i : i + 1], slot) for i, slot in enumerate(cache.slots)]
+                outs = []
+                for i, slot in enumerate(cache.slots):
+                    pid_i = None
+                    if position_ids is not None:
+                        pid_i = position_ids[:, i : i + 1, :] if position_ids.ndim == 3 else position_ids[i : i + 1, :]
+                    outs.append(self._forward_single(x[i : i + 1], slot, position_ids=pid_i))
                 return mx.concatenate(outs, axis=0)
-            return self._orig(x, mask=mask, cache=cache)
+            return self._orig(x, mask=mask, cache=cache, position_ids=position_ids)
 
     class HKVMistral5DSAAttention(nn.Module):
         """Zero-weight-copy Nuemac v3 wrapper over Mistral 5 NoPE `MistralSparseMQAAttention`.

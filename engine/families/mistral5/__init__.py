@@ -547,6 +547,10 @@ def clone_cache(model, cache, max_len=None, **kwargs):
 
 def serialize_cache(cache):
     """Extract active `[:offset]` slices and FP16-compressed GDP recurrent states for pure-host NVMe save."""
+    from hkv_l4 import HKVMistral5DSALayerCache
+
+    if any(isinstance(c, HKVMistral5DSALayerCache) for c in cache):
+        raise ValueError("hkv_l4: disk safetensors serialization disabled for NVMe-backed HKV caches")
     tensors = {}
     meta = {"n_layers": str(len(cache)), "family": NAME}
     for li, c in enumerate(cache):
@@ -582,6 +586,9 @@ def serialize_cache(cache):
 
 
 def deserialize_cache(model, tensors, meta, max_len):
+    hkv_cfg = getattr(model, "hkv_cfg", None)
+    if hkv_cfg is not None and hkv_cfg.enabled:
+        raise ValueError("hkv_l4: ignoring non-HKV safetensors prefix cache entry")
     dst = make_cache(model, max_len)
     if int(meta.get("n_layers", -1)) != len(dst):
         raise ValueError("mistral5 prefix cache layer count mismatch")
