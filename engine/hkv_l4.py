@@ -819,7 +819,8 @@ class _HKVLayerBase:
         new_off = self.offset - n
         new_blks = new_off // self.r
         rem = new_off % self.r
-        self.invalidate_decode_working_set()
+        if self._dec_k is not None and self._dec_max_pos >= new_off:
+            self.invalidate_decode_working_set()
 
         if new_blks < self.n_blocks:
             # Recover any remaining partial block tokens before truncating NVMe blocks
@@ -851,6 +852,9 @@ class _HKVLayerBase:
                 self.hot_k = _detach_mx(self.hot_k[:, :, :keep_hot, :])
                 self.hot_v = _detach_mx(self.hot_v[:, :, :keep_hot, :])
         self.offset = new_off
+        # Keep cached decode working set alive across speculative MTP rollback whenever it strictly precedes new_off!
+        if self._dec_k is not None and self._dec_max_pos >= new_off:
+            self.invalidate_decode_working_set()
         return n
 
     def append_blocks_mx(self, k_blk: Any, v_blk: Any, idx_blk: Any) -> None:
@@ -1277,11 +1281,15 @@ if _HAS_MLX:
             cache.offset = kv_len
 
             if kv_len <= int(indexer.token_budget):
-                blks_all = np.arange(cache.n_blocks, dtype=np.int32)
-                k_all, v_all = cache.read_kv_blocks_mx(blks_all)
-                if cache.kv_tail_k is not None:
-                    k_all = mx.concatenate([k_all, cache.kv_tail_k], axis=2)
-                    v_all = mx.concatenate([v_all, cache.kv_tail_v], axis=2)
+                # Fast path: when entire sequence fits inside GPU hot_window, zero NVMe I/O!
+                if cache.hot_k is not None and cache.hot_start == 0 and int(cache.hot_k.shape[2]) == kv_len:
+                    k_all, v_all = cache.hot_k, cache.hot_v
+                else:
+                    blks_all = np.arange(cache.n_blocks, dtype=np.int32)
+                    k_all, v_all = cache.read_kv_blocks_mx(blks_all)
+                    if cache.kv_tail_k is not None:
+                        k_all = mx.concatenate([k_all, cache.kv_tail_k], axis=2)
+                        v_all = mx.concatenate([v_all, cache.kv_tail_v], axis=2)
                 out = mx.fast.scaled_dot_product_attention(
                     q, k_all, v_all, scale=attn.scale, mask="causal" if S > 1 else None
                 )
@@ -1293,34 +1301,41 @@ if _HAS_MLX:
                     return indexer._apply_rope(qn, index_positions).astype(mx.float32)
                 return indexer.rope(qn, offset=offset).astype(mx.float32)
 
-            if S == 1:
-                if cache._dec_k is None or cache._dec_age >= cache.refresh_interval:
+            # Case B: Single-token decode (S == 1) AND Lightning MTP verification (S <= 4)!
+            # Keeps `_dec_k/_dec_v` strictly at committed prefix `<= offset - 1` so MTP rollback (`trim`)
+            # NEVER invalidates the cached L4 working set (zero redundant NVMe reads on MTP verify!).
+            if S <= 4:
+                if (
+                    cache._dec_k is None
+                    or cache._dec_age >= cache.refresh_interval
+                    or (kv_len - 1 - cache._dec_max_pos) > cache.hot_window
+                ):
                     q_i = _rot_q_idx()
-                    ids, best = self._score_indexer_streaming_mx(indexer, q_i, cache, offset, S=1)
+                    # Score query token 0 (the committed decode step) for block selection
+                    ids, best = self._score_indexer_streaming_mx(indexer, q_i[:, :, :1, :], cache, offset, S=1)
+                    # Only include blocks strictly before `offset` in cached `_dec_k` so current S tokens come from `hot_k`
+                    n_pre_blks = offset // r
                     u_blks = _select_qwen4_decode_blocks(
                         np.asarray(ids[0, 0], dtype=np.int32),
                         np.asarray(best[0, 0], dtype=np.float32),
-                        cache.n_blocks,
+                        n_pre_blks,
                     )
                     k_pg, v_pg = cache.read_kv_blocks_mx(u_blks)
-                    if cache.kv_tail_k is not None:
-                        k_pg = mx.concatenate([k_pg, cache.kv_tail_k], axis=2)
-                        v_pg = mx.concatenate([v_pg, cache.kv_tail_v], axis=2)
                     cache._dec_k = mx.contiguous(k_pg)
                     cache._dec_v = mx.contiguous(v_pg)
-                    cache._dec_max_pos = kv_len - 1
+                    cache._dec_max_pos = n_pre_blks * r - 1
                     cache._dec_age = 0
-                    k_att, v_att = cache._dec_k, cache._dec_v
+
+                n_new_since = kv_len - 1 - cache._dec_max_pos
+                if n_new_since > 0 and cache.hot_k is not None:
+                    k_att = mx.concatenate([cache._dec_k, cache.hot_k[:, :, -n_new_since:, :]], axis=2)
+                    v_att = mx.concatenate([cache._dec_v, cache.hot_v[:, :, -n_new_since:, :]], axis=2)
                 else:
-                    n_new_since = kv_len - 1 - cache._dec_max_pos
-                    if n_new_since > 0 and cache.hot_k is not None:
-                        k_att = mx.concatenate([cache._dec_k, cache.hot_k[:, :, -n_new_since:, :]], axis=2)
-                        v_att = mx.concatenate([cache._dec_v, cache.hot_v[:, :, -n_new_since:, :]], axis=2)
-                    else:
-                        k_att, v_att = cache._dec_k, cache._dec_v
+                    k_att, v_att = cache._dec_k, cache._dec_v
                 cache._dec_age += 1
-                out = mx.fast.scaled_dot_product_attention(q, k_att, v_att, scale=attn.scale, mask=None)
-                return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, 1, -1) * mx.sigmoid(gate))
+                sdpa_mask = "causal" if S > 1 else None
+                out = mx.fast.scaled_dot_product_attention(q, k_att, v_att, scale=attn.scale, mask=sdpa_mask)
+                return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1) * mx.sigmoid(gate))
 
             # Chunked prefill (S > 1, kv_len > token_budget)
             cache.invalidate_decode_working_set()
@@ -1383,26 +1398,17 @@ if _HAS_MLX:
             if hasattr(attn, "_sparse_attention"):
                 out = attn._sparse_attention(q, k_cmp, v_cmp, mx.array(loc_tok_safe[None]), mx.array(valid_tok[None]))
             else:
-                # Universal GQA gathered sparse attention over compact NVMe fetched K/V (16-row micro-chunks)
-                g_rep = n_heads // n_kv_heads
-                k_kv = k_cmp[0]  # (G, cmp_len, D)
-                v_kv = v_cmp[0]  # (G, cmp_len, D)
-                outs = []
-                for s0 in range(0, S, 16):
-                    s1 = min(s0 + 16, S)
-                    qs = s1 - s0
-                    idx_c = mx.array(loc_tok_safe[s0:s1])  # (qs, K_sel)
-                    val_c = mx.array(valid_tok[s0:s1])     # (qs, K_sel)
-                    # Gather per KV head: (G, qs, K_sel, D) -> transpose to (qs, G, 1, K_sel, D)
-                    k_sel = mx.take(k_kv, idx_c, axis=1).transpose(1, 0, 2, 3)[:, :, None, :, :]
-                    v_sel = mx.take(v_kv, idx_c, axis=1).transpose(1, 0, 2, 3)[:, :, None, :, :]
-                    q_c = q[0, :, s0:s1, :].transpose(1, 0, 2).reshape(qs, n_kv_heads, g_rep, 1, -1)
-                    sc = mx.matmul(q_c, k_sel.swapaxes(-1, -2)).astype(mx.float32) * attn.scale  # (qs, G, g_rep, 1, K_sel)
-                    sc = mx.where(val_c[:, None, None, None, :], sc, -mx.inf)
-                    probs = mx.softmax(sc, axis=-1).astype(v_sel.dtype)
-                    y_c = mx.matmul(probs, v_sel).reshape(qs, n_heads, -1).transpose(1, 0, 2)[None]  # (1, H, qs, D)
-                    outs.append(y_c)
-                out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
+                # Single-launch fused FlashAttention over compact NVMe fetched K/V (zero mx.take copies!)
+                sel_mask = np.zeros((S, cmp_len), dtype=np.bool_)
+                rows_idx = np.broadcast_to(np.arange(S, dtype=np.int32)[:, None], loc_tok_safe.shape)
+                sel_mask[rows_idx[valid_tok], loc_tok_safe[valid_tok]] = True
+                # Guarantee at least one valid key per row (prevents all-false NaN softmax on edge tiles)
+                empty_rows = ~np.any(sel_mask, axis=1)
+                if np.any(empty_rows):
+                    sel_mask[empty_rows, max(0, cmp_len - 1)] = True
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k_cmp, v_cmp, scale=attn.scale, mask=mx.array(sel_mask[None, None, :, :])
+                )
 
             if S <= 64 and cmp_len > 0 and dec_prime_blks is not None and dec_prime_blks.size > 0:
                 q_loc_b = np.searchsorted(u_blks, dec_prime_blks)
@@ -1546,48 +1552,55 @@ if _HAS_MLX:
             cache.update_hot_mx(keys, values, kv_len)
             cache.offset = kv_len
 
-            # Short sequence: fits inside topk budget -> exact dense causal SDPA
+            # Short sequence: fits inside topk budget -> exact dense causal SDPA (zero NVMe I/O when <= hot_window!)
             if kv_len <= topk:
-                blks_all = np.arange(cache.n_blocks, dtype=np.int32)
-                k_all, v_all = cache.read_kv_blocks_mx(blks_all)
+                if cache.hot_k is not None and cache.hot_start == 0 and int(cache.hot_k.shape[2]) == kv_len:
+                    k_all, v_all = cache.hot_k, cache.hot_v
+                else:
+                    blks_all = np.arange(cache.n_blocks, dtype=np.int32)
+                    k_all, v_all = cache.read_kv_blocks_mx(blks_all)
                 out = mx.fast.scaled_dot_product_attention(
                     queries, k_all, v_all, scale=attn.scale, mask="causal" if S > 1 else None
                 )
                 return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1)), None
 
-            # Single-token decode (S == 1) with NVMe L4 working-set caching
-            if S == 1:
+            # Decode (S == 1) AND Lightning MTP depth-3 verification (S <= 4) with NVMe L4 working-set caching
+            if S <= 4:
                 topk_out: Optional[mx.array] = shared_topk_idx
-                if cache._dec_k is None or cache._dec_age >= cache.refresh_interval:
+                if (
+                    cache._dec_k is None
+                    or cache._dec_age >= cache.refresh_interval
+                    or (kv_len - 1 - cache._dec_max_pos) > cache.hot_window
+                ):
                     if indexer is not None:
-                        ids, best = self._score_dsa_streaming_mx(q_idx, weights, cache, offset, topk)
+                        ids, best = self._score_dsa_streaming_mx(q_idx[:, :1], weights[:, :1], cache, offset, topk)
                         topk_out = ids
                         ids_np = np.asarray(ids[0, 0], dtype=np.int32)
                         best_np = np.asarray(best[0, 0], dtype=np.float32)
-                        picked = ids_np[np.isfinite(best_np) & (ids_np >= 0) & (ids_np < cache.n_blocks)]
+                        picked = ids_np[np.isfinite(best_np) & (ids_np >= 0) & (ids_np < offset)]
                     elif shared_topk_idx is not None:
                         ids_np = np.asarray(shared_topk_idx[0, 0], dtype=np.int32)
-                        picked = ids_np[(ids_np >= 0) & (ids_np < cache.n_blocks)]
+                        picked = ids_np[(ids_np >= 0) & (ids_np < offset)]
                     else:
-                        picked = np.arange(max(0, cache.n_blocks - topk), cache.n_blocks, dtype=np.int32)
-                    loc = np.arange(max(0, cache.n_blocks - 64), cache.n_blocks, dtype=np.int32)
+                        picked = np.arange(max(0, offset - topk), offset, dtype=np.int32)
+                    loc = np.arange(max(0, offset - 64), offset, dtype=np.int32)
                     u_toks = np.unique(np.concatenate([picked, loc])).astype(np.int32)
                     k_pg, v_pg = cache.read_kv_blocks_mx(u_toks)
                     cache._dec_k = mx.contiguous(k_pg)
                     cache._dec_v = mx.contiguous(v_pg)
-                    cache._dec_max_pos = kv_len - 1
+                    cache._dec_max_pos = offset - 1
                     cache._dec_age = 0
-                    k_att, v_att = cache._dec_k, cache._dec_v
+
+                n_new = kv_len - 1 - cache._dec_max_pos
+                if n_new > 0 and cache.hot_k is not None:
+                    k_att = mx.concatenate([cache._dec_k, cache.hot_k[:, :, -n_new:, :]], axis=2)
+                    v_att = mx.concatenate([cache._dec_v, cache.hot_v[:, :, -n_new:, :]], axis=2)
                 else:
-                    n_new = kv_len - 1 - cache._dec_max_pos
-                    if n_new > 0 and cache.hot_k is not None:
-                        k_att = mx.concatenate([cache._dec_k, cache.hot_k[:, :, -n_new:, :]], axis=2)
-                        v_att = mx.concatenate([cache._dec_v, cache.hot_v[:, :, -n_new:, :]], axis=2)
-                    else:
-                        k_att, v_att = cache._dec_k, cache._dec_v
+                    k_att, v_att = cache._dec_k, cache._dec_v
                 cache._dec_age += 1
-                out = mx.fast.scaled_dot_product_attention(queries, k_att, v_att, scale=attn.scale, mask=None)
-                return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, 1, -1)), topk_out
+                sdpa_mask = "causal" if S > 1 else None
+                out = mx.fast.scaled_dot_product_attention(queries, k_att, v_att, scale=attn.scale, mask=sdpa_mask)
+                return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(1, S, -1)), topk_out
 
             # Chunked prefill (S > 1, kv_len > topk)
             cache.invalidate_decode_working_set()
@@ -1629,23 +1642,16 @@ if _HAS_MLX:
             valid_tok = valid_np & (ids_np <= q_pos_np) & (loc_idx < cmp_len)
             loc_safe = np.clip(loc_idx, 0, max(0, cmp_len - 1)).astype(np.int32)
 
-            # Compact per-row sparse MQA over fetched NVMe tokens
-            k_flat = k_cmp[0, 0]  # (cmp_len, D)
-            v_flat = v_cmp[0, 0]  # (cmp_len, Dv)
-            outs = []
-            for s0 in range(0, S, 16):
-                s1 = min(s0 + 16, S)
-                qs = s1 - s0
-                q_c = queries[0, :, s0:s1, :].transpose(1, 0, 2)  # (qs, H, D)
-                idx_c = mx.array(loc_safe[s0:s1])                 # (qs, K)
-                val_c = mx.array(valid_tok[s0:s1])                # (qs, K)
-                k_sel = mx.take(k_flat, idx_c, axis=0)            # (qs, K, D)
-                v_sel = mx.take(v_flat, idx_c, axis=0)            # (qs, K, Dv)
-                sc = mx.matmul(q_c, k_sel.swapaxes(-1, -2)).astype(mx.float32) * attn.scale
-                sc = mx.where(val_c[:, None, :], sc, -mx.inf)
-                probs = mx.softmax(sc, axis=-1).astype(v_sel.dtype)
-                outs.append(mx.matmul(probs, v_sel).transpose(1, 0, 2)[None])  # (1, H, qs, Dv)
-            out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
+            # Single-launch fused FlashAttention over compact NVMe fetched tokens (zero mx.take copies!)
+            sel_mask = np.zeros((S, cmp_len), dtype=np.bool_)
+            rows_idx = np.broadcast_to(np.arange(S, dtype=np.int32)[:, None], loc_safe.shape)
+            sel_mask[rows_idx[valid_tok], loc_safe[valid_tok]] = True
+            empty_rows = ~np.any(sel_mask, axis=1)
+            if np.any(empty_rows):
+                sel_mask[empty_rows, max(0, cmp_len - 1)] = True
+            out = mx.fast.scaled_dot_product_attention(
+                queries, k_cmp, v_cmp, scale=attn.scale, mask=mx.array(sel_mask[None, None, :, :])
+            )
 
             # Prime S==1 decode working set with last query token's selected keys
             if S <= 64 and cmp_len > 0:
