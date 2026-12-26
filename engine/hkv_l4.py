@@ -951,9 +951,12 @@ class _HKVLayerBase:
             self.hot_k = mx.contiguous(comb_k)
             self.hot_v = mx.contiguous(comb_v)
             self.hot_start = new_offset - tot
-        # Do NOT call mx.eval() here! Calling mx.eval() inside every attention layer forces
-        # 8-10 synchronous CPU<->GPU Metal flushes per token (~4x decode slowdown). Keeping
-        # hot_k/hot_v lazy lets MLX pipeline all 40/72 layers in a single async command buffer.
+        # On decode (S <= 4), keep hot_k/hot_v lazy so MLX pipelines all 40/72 layers in one async
+        # command buffer (~4x faster decode). On prefill chunks (S > 4), hot_k/hot_v are NOT consumed
+        # by sparse prefill attention, so we MUST eval() here to sever the lazy graph — otherwise
+        # chaining 64+ prefill chunks pins multi-GiB upstream activation graphs in Metal memory!
+        if int(k_new.shape[2]) > 4:
+            mx.eval(self.hot_k, self.hot_v)
 
     def clone(self, new_disk_path: Optional[Path] = None) -> "_HKVLayerBase":
         """Deep, independent clone (isolated NVMe FDs + detached MLX tensors)."""
@@ -1293,6 +1296,8 @@ if _HAS_MLX:
                 cache.idx_pos_tail = mx.contiguous(all_pos_tail[..., n_new_blks * r :])
                 cache.kv_tail_k = mx.contiguous(all_k_tail[:, :, n_new_blks * r :, :])
                 cache.kv_tail_v = mx.contiguous(all_v_tail[:, :, n_new_blks * r :, :])
+                if S > 4:
+                    mx.eval(cache.idx_tail, cache.idx_pos_tail, cache.kv_tail_k, cache.kv_tail_v)
             else:
                 cache.idx_tail = cache.idx_pos_tail = cache.kv_tail_k = cache.kv_tail_v = None
 
