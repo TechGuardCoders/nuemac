@@ -1142,6 +1142,22 @@ class HKVBatchCache:
     def filter(self, keep: Sequence[int]) -> None:
         self.slots = [self.slots[int(i)] for i in keep]
 
+    def trim(self, n: int) -> int:
+        n = int(n)
+        if n <= 0:
+            return 0
+        trimmed = 0
+        for s in self.slots:
+            trimmed = s.trim(n)
+        return trimmed
+
+    def trim_right(self, right_padding: Sequence[int]) -> None:
+        """Per-row ragged tail rollback for batched Lightning MTP verification."""
+        for s, pad in zip(self.slots, right_padding):
+            p = int(pad)
+            if p > 0:
+                s.trim(p)
+
 
 if _HAS_MLX:
 
@@ -1769,13 +1785,15 @@ def patch_qwen4_hkv(lm_model: Any) -> int:
 
 
 def patch_mistral5_hkv(lm_model: Any) -> int:
-    """Wrap Mistral 5 DSA sparse-MQA layers with `HKVMistral5DSAAttention` (zero weight copy, idempotent)."""
+    """Wrap all Mistral 5 non-linear DSA sparse-MQA layers (both indexer-owning and shared_topk_idx)."""
     if not _HAS_MLX:
         raise RuntimeError("patch_mistral5_hkv requires MLX")
     patched = 0
     for layer in lm_model.layers:
-        is_dsa = bool(getattr(layer, "has_indexer", False)) or (
-            hasattr(layer, "self_attn") and getattr(layer.self_attn, "indexer", None) is not None
+        is_linear = getattr(layer, "is_linear_attention", None)
+        is_dsa = (not is_linear) if is_linear is not None else (
+            bool(getattr(layer, "has_indexer", False))
+            or (hasattr(layer, "self_attn") and getattr(layer.self_attn, "indexer", None) is not None)
         )
         if is_dsa and hasattr(layer, "self_attn"):
             if not isinstance(layer.self_attn, HKVMistral5DSAAttention):

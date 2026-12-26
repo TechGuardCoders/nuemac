@@ -254,11 +254,18 @@ class TestMultiSlotConcurrencyAndColdResume(unittest.TestCase):
             for sim in sims:
                 self.assertGreater(sim, 0.9998)
 
-            # Extract & filter continuous-batching lifecycle
+            # Extract & filter continuous-batching lifecycle + ragged MTP trim_right
+            batch.trim(2)
+            self.assertEqual(batch.slots[0].offset, 126)
+            batch.trim_right([0, 1, 2, 0, 0, 0, 0, 0])
+            self.assertEqual(batch.slots[0].offset, 126)
+            self.assertEqual(batch.slots[1].offset, 125)
+            self.assertEqual(batch.slots[2].offset, 124)
+
             extracted = batch.extract(3)
             batch.filter([i for i in range(8) if i != 3])
             self.assertEqual(len(batch), 7)
-            self.assertEqual(extracted.offset, 128)
+            self.assertEqual(extracted.offset, 126)
 
             close_hkv_cache([extracted, batch])
 
